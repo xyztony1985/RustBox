@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>RustBox</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand f" data-act="go" data-route="home" tabindex="0">
+      <span class="dot"></span>Rust<span class="rs">Box</span>
+    </div>
+    <nav id="nav">
+      <button class="f navbtn" data-act="go" data-route="home" data-nav="home">首页</button>
+      <button class="f navbtn" data-act="go" data-route="search" data-nav="search">搜索</button>
+      <button class="f navbtn" data-act="go" data-route="live" data-nav="live">直播</button>
+      <button class="f navbtn" data-act="go" data-route="fav" data-nav="fav">收藏</button>
+      <button class="f navbtn" data-act="go" data-route="settings" data-nav="settings">设置</button>
+    </nav>
+    <div id="clock"></div>
+  </header>
+
+  <main id="app"></main>
+
+  <div id="player" class="hidden">
+    <div id="player-stage">
+      <video id="video" class="f" tabindex="0" playsinline controls></video>
+      <div id="player-msg" class="hidden"></div>
+    </div>
+    <div id="player-bar">
+      <div id="player-info">
+        <div id="player-title"></div>
+        <div id="player-sub"></div>
+      </div>
+      <div id="player-btns">
+        <button class="f pbtn" data-act="p-prev">上一集</button>
+        <button class="f pbtn" data-act="p-toggle">播放 / 暂停</button>
+        <button class="f pbtn" data-act="p-next">下一集</button>
+        <button class="f pbtn" data-act="p-reparse">换解析</button>
+        <button class="f pbtn" data-act="p-close">返回</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="hidden"></div>
+  <noscript><div style="padding:40px;text-align:center">需要启用 JavaScript 才能使用 RustBox 界面。</div></noscript>
+  <script src="/static/hls.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1663 @@
+//! 播放器：解析 → 交给 libmpv 嵌入子窗口播放 → 进度轮询 → 失败/换集/换线路/换解析。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Stroke, Vec2};
+
+use super::theme;
+use super::{App, Msg};
+use crate::cms::PlaySource;
+use crate::dlna::CastDevice;
+use crate::live::LiveChannel;
+use crate::mpv::{self, Mpv, MpvEvent, REASON_EOF, REASON_ERROR};
+use crate::parse::{ResolveOutcome, Tried};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PlayerKind {
+    Vod,
+    Live,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PlayStatus {
+    Resolving,
+    Starting,
+    Playing,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PlayerBtn {
+    PrevEp,
+    Rew,
+    PlayPause,
+    Fwd,
+    NextEp,
+    Source,
+    Reparse,
+    Close,
+    PrevCh,
+    NextCh,
+    /// 进度条点击 / 拖动后跳转到绝对秒数
+    SeekTo(f64),
+    /// 打开投屏面板
+    Cast,
+    /// 进入 / 退出全屏播放
+    Fullscreen,
+}
+
+pub struct PlayerState {
+    pub kind: PlayerKind,
+    pub title: String,
+    pub site_key: String,
+    pub site_name: String,
+    pub poster: String,
+    // 点播
+    pub detail_id: String,
+    pub sources: Vec<PlaySource>,
+    pub src_idx: usize,
+    pub ep_idx: usize,
+    pub parse_force: Option<usize>,
+    pub raw_url: String,
+    pub resolved: String,
+    pub via: String,
+    pub seq: u64,
+    // 直播
+    pub live_group: usize,
+    pub live_ch: usize,
+    pub live_channels: Vec<LiveChannel>,
+    // 当前文件的请求头
+    pub ua: String,
+    pub referer: String,
+    // 运行状态
+    pub status: PlayStatus,
+    pub err: String,
+    pub tried: Vec<Tried>,
+    pub time: f64,
+    pub dur: f64,
+    pub paused: bool,
+    pub btn_focus: bool,
+    pub btn_idx: usize,
+    pub volume: f64,
+    pub started: Instant,
+}
+
+// ───────────────────────────── 窗口 / mpv ─────────────────────────────
+
+/// 取得主窗口句柄、创建承载 mpv 画面的子窗口（只执行一次）。
+pub fn bind_native(app: &mut App, frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(h) = frame.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(w) = h.as_raw() else {
+        return;
+    };
+    let hwnd = w.hwnd.get() as isize;
+    app.main_hwnd = Some(hwnd);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        let parent = hwnd as HWND;
+        crate::win::ensure_clip_children(parent);
+        if let Some(child) = crate::win::create_video_child(parent) {
+            app.video_hwnd = Some(child as isize);
+        }
+    }
+}
+
+fn ensure_mpv(app: &mut App) -> Result<(), String> {
+    if app.mpv.is_some() {
+        return Ok(());
+    }
+    let Some(hwnd) = app.video_hwnd else {
+        return Err("视频窗口尚未就绪，请稍后重试".to_string());
+    };
+    let m = Mpv::new(hwnd, "")?;
+    let arc = Arc::new(m);
+    let tx = app.tx.clone();
+    mpv::spawn_event_thread(arc.clone(), move |ev| {
+        let _ = tx.send(Msg::Mpv(ev));
+    });
+    app.mpv = Some(arc);
+    Ok(())
+}
+
+fn load_media(app: &mut App, url: &str, ua: &str, referer: &str) -> Result<(), String> {
+    ensure_mpv(app)?;
+    let vol = app.player.as_ref().map(|p| p.volume).unwrap_or(100.0);
+    if let Some(m) = &app.mpv {
+        m.set_prop("volume", &format!("{:.0}", vol));
+        m.loadfile(url, ua, referer);
+    }
+    Ok(())
+}
+
+pub fn hide_video(app: &mut App) {
+    if app.video_visible {
+        if let Some(h) = app.video_hwnd {
+            #[cfg(windows)]
+            crate::win::show_child(h as windows_sys::Win32::Foundation::HWND, false);
+        }
+    }
+    app.video_visible = false;
+}
+
+// ───────────────────────────── 播放入口 ─────────────────────────────
+
+/// 从详情页当前选中的线路 / 剧集开始播放。
+pub fn play_from_detail(app: &mut App) {
+    let Some(d) = app.detail.clone() else { return };
+    let Some(data) = d.data.clone() else { return };
+    if data.sources.is_empty() {
+        app.toast("该影片没有可播放线路");
+        return;
+    }
+    let src_idx = d.src_idx.min(data.sources.len() - 1);
+    let eps_len = data.sources[src_idx].episodes.len();
+    if eps_len == 0 {
+        app.toast("该线路没有剧集");
+        return;
+    }
+    let ep_idx = d.ep_idx.min(eps_len - 1);
+    if let Some(cur) = app.detail.as_mut() {
+        cur.src_idx = src_idx;
+        cur.ep_idx = ep_idx;
+    }
+    let referer = app
+        .sites
+        .iter()
+        .find(|s| s.key == d.site_key)
+        .map(|s| crate::util::origin_of(&s.api))
+        .unwrap_or_default();
+    let volume = app.native.volume;
+    app.player = Some(PlayerState {
+        kind: PlayerKind::Vod,
+        title: data.name.clone(),
+        site_key: d.site_key.clone(),
+        site_name: d.site_name.clone(),
+        poster: data.pic.clone(),
+        detail_id: d.id.clone(),
+        sources: data.sources.clone(),
+        src_idx,
+        ep_idx,
+        parse_force: None,
+        raw_url: String::new(),
+        resolved: String::new(),
+        via: String::new(),
+        seq: 0,
+        live_group: 0,
+        live_ch: 0,
+        live_channels: Vec::new(),
+        ua: String::new(),
+        referer,
+        status: PlayStatus::Resolving,
+        err: String::new(),
+        tried: Vec::new(),
+        time: 0.0,
+        dur: 0.0,
+        paused: false,
+        btn_focus: false,
+        btn_idx: 2,
+        volume,
+        started: Instant::now(),
+    });
+    start_current(app);
+}
+
+/// 从直播页播放某个频道。
+pub fn play_live(app: &mut App, g: usize, c: usize) {
+    let Some(group) = app.live.groups.get(g) else { return };
+    let Some(ch) = group.channels.get(c) else { return };
+    if ch.url.trim().is_empty() {
+        app.toast("该频道没有播放地址");
+        return;
+    }
+    let volume = app.native.volume;
+    app.player = Some(PlayerState {
+        kind: PlayerKind::Live,
+        title: ch.name.clone(),
+        site_key: String::new(),
+        site_name: String::new(),
+        poster: ch.logo.clone(),
+        detail_id: String::new(),
+        sources: Vec::new(),
+        src_idx: 0,
+        ep_idx: 0,
+        parse_force: None,
+        raw_url: ch.url.clone(),
+        resolved: ch.url.clone(),
+        via: "直播".to_string(),
+        seq: 0,
+        live_group: g,
+        live_ch: c,
+        live_channels: group.channels.clone(),
+        ua: ch.ua.clone(),
+        referer: ch.referer.clone(),
+        status: PlayStatus::Starting,
+        err: String::new(),
+        tried: Vec::new(),
+        time: 0.0,
+        dur: 0.0,
+        paused: false,
+        btn_focus: false,
+        btn_idx: 1,
+        volume,
+        started: Instant::now(),
+    });
+    start_current(app);
+}
+
+/// 播放当前 player 里选中的那一集 / 那个频道。
+pub fn start_current(app: &mut App) {
+    // 先把要播放的地址与上下文取出来，避免长借用
+    enum Job {
+        Vod {
+            seq: u64,
+            url: String,
+            parses: Vec<crate::config::ParseRule>,
+            force: Option<usize>,
+        },
+        Live {
+            url: String,
+            ua: String,
+            referer: String,
+        },
+        None,
+    }
+    let job = {
+        let Some(p) = app.player.as_mut() else { return };
+        p.seq += 1;
+        p.err.clear();
+        p.tried.clear();
+        p.time = 0.0;
+        p.dur = 0.0;
+        p.paused = false;
+        p.via.clear();
+        p.resolved.clear();
+        match p.kind {
+            PlayerKind::Live => {
+                let url = p.live_channels.get(p.live_ch).map(|c| c.url.clone()).unwrap_or_default();
+                p.raw_url = url.clone();
+                p.resolved = url.clone();
+                p.status = PlayStatus::Starting;
+                let ua = p.ua.clone();
+                let referer = p.referer.clone();
+                Job::Live { url, ua, referer }
+            }
+            PlayerKind::Vod => {
+                let url = p
+                    .sources
+                    .get(p.src_idx)
+                    .and_then(|s| s.episodes.get(p.ep_idx))
+                    .map(|e| e.url.clone())
+                    .unwrap_or_default();
+                p.raw_url = url.clone();
+                p.status = PlayStatus::Resolving;
+                let seq = p.seq;
+                let force = p.parse_force;
+                let parses = app.state.config().parses.clone();
+                Job::Vod {
+                    seq,
+                    url,
+                    parses,
+                    force,
+                }
+            }
+        }
+    };
+
+    match job {
+        Job::None => {}
+        Job::Live { url, ua, referer } => {
+            if url.trim().is_empty() {
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Failed;
+                    p.err = "该频道没有播放地址".to_string();
+                }
+                return;
+            }
+            if app.cast.active.is_some() {
+                // 正在投屏：直播地址直接交给电视播放，本机不再加载
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Playing;
+                    p.time = 0.0;
+                    p.dur = 0.0;
+                }
+                let title = app.player.as_ref().map(|p| p.title.clone()).unwrap_or_default();
+                app.cast_play_remote(&url, &title);
+            } else if let Err(e) = load_media(app, &url, &ua, &referer) {
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Failed;
+                    p.err = e;
+                }
+            }
+        }
+        Job::Vod {
+            seq,
+            url,
+            parses,
+            force,
+        } => {
+            if url.trim().is_empty() {
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Failed;
+                    p.err = "该剧集没有播放地址".to_string();
+                }
+                return;
+            }
+            let http = app.state.http.clone();
+            let tx = app.tx.clone();
+            app.rt.spawn(async move {
+                let out = crate::parse::resolve(&http, &url, &parses, force).await;
+                let _ = tx.send(Msg::Resolved { seq, out });
+            });
+        }
+    }
+
+    // 记录观看历史
+    if let Some(p) = app.player.as_ref() {
+        if p.kind == PlayerKind::Vod && !p.detail_id.is_empty() {
+            let (site_key, id, title, poster, ep, src) = (
+                p.site_key.clone(),
+                p.detail_id.clone(),
+                p.title.clone(),
+                p.poster.clone(),
+                p.ep_idx,
+                p.src_idx,
+            );
+            app.touch_history(&site_key, &id, &title, &poster, ep, src);
+        }
+    }
+}
+
+pub fn on_resolved(app: &mut App, seq: u64, out: ResolveOutcome) {
+    let load = {
+        let Some(p) = app.player.as_mut() else { return };
+        if p.seq != seq {
+            return;
+        }
+        if !out.ok {
+            p.status = PlayStatus::Failed;
+            p.err = if out.error.is_empty() {
+                "解析失败".to_string()
+            } else {
+                out.error.clone()
+            };
+            p.tried = out.tried.clone();
+            return;
+        }
+        p.resolved = out.raw_url.clone();
+        p.via = out.via.clone();
+        if app.cast.active.is_some() {
+            // 正在投屏：解析出的地址直接交给电视播放，本机不再加载
+            p.status = PlayStatus::Playing;
+            p.time = 0.0;
+            p.dur = 0.0;
+            p.paused = false;
+            None
+        } else {
+            p.status = PlayStatus::Starting;
+            Some((p.resolved.clone(), p.ua.clone(), p.referer.clone()))
+        }
+    };
+    match load {
+        Some((url, ua, referer)) => {
+            if let Err(e) = load_media(app, &url, &ua, &referer) {
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Failed;
+                    p.err = e;
+                }
+            }
+        }
+        None => {
+            if app.cast.active.is_some() {
+                let title = app.player.as_ref().map(|p| p.title.clone()).unwrap_or_default();
+                let url = out.raw_url.clone();
+                app.cast_play_remote(&url, &title);
+            }
+        }
+    }
+}
+
+pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
+    match ev {
+        MpvEvent::FileLoaded => {
+            if let Some(p) = app.player.as_mut() {
+                if matches!(p.status, PlayStatus::Starting) {
+                    p.status = PlayStatus::Playing;
+                }
+            }
+        }
+        MpvEvent::EndFile {
+            reason,
+            error,
+            error_text,
+        } => {
+            // STOP(2) / QUIT(3) 是我们主动切集或关闭造成的，忽略
+            if reason == 2 || reason == 3 {
+                return;
+            }
+            let mut auto_next = false;
+            {
+                let Some(p) = app.player.as_mut() else { return };
+                if matches!(p.status, PlayStatus::Resolving) {
+                    return;
+                }
+                if error != 0 || reason == REASON_ERROR {
+                    p.status = PlayStatus::Failed;
+                    p.err = if error_text.is_empty() {
+                        "播放失败（可能是地址失效或有防盗链）".to_string()
+                    } else {
+                        format!("播放失败：{}", error_text)
+                    };
+                } else if reason == REASON_EOF && p.kind == PlayerKind::Vod {
+                    let n = p
+                        .sources
+                        .get(p.src_idx)
+                        .map(|s| s.episodes.len())
+                        .unwrap_or(0);
+                    if p.ep_idx + 1 < n {
+                        p.ep_idx += 1;
+                        auto_next = true;
+                    }
+                }
+            }
+            if auto_next {
+                // 自动连播下一集后，同步详情页当前选中的剧集（退出播放器回到详情时高亮不会停在上一集）
+                if let Some(p) = app.player.as_ref() {
+                    let ep = p.ep_idx;
+                    if let Some(d) = app.detail.as_mut() {
+                        d.ep_idx = ep;
+                    }
+                }
+                start_current(app);
+            }
+        }
+        MpvEvent::Shutdown => {}
+    }
+}
+
+/// 切换窗口 / 播放器全屏，并刷新“最近操作时间”（全屏下控制条据此显示）。
+pub fn set_fullscreen(app: &mut App, ctx: &egui::Context, on: bool) {
+    if app.fullscreen != on {
+        app.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+    app.fs_last_activity = Instant::now();
+    app.fs_cursor = None;
+    ctx.request_repaint();
+}
+
+pub fn close_player(app: &mut App, ctx: &egui::Context) {
+    if let Some(m) = &app.mpv {
+        m.stop();
+    }
+    app.player = None;
+    hide_video(app);
+    // 关闭播放器时一并结束投屏、清掉投屏面板；若处于全屏则先退回窗口
+    app.cast_forget();
+    if app.fullscreen {
+        app.fullscreen = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+    }
+}
+
+// ───────────────────────────── 控制动作 ─────────────────────────────
+
+fn toggle_pause(app: &mut App) {
+    if app.cast.active.is_some() {
+        app.toast("投屏中由电视控制播放；在「投屏」面板可断开投屏");
+        return;
+    }
+    let target = app.player.as_ref().map(|p| !p.paused).unwrap_or(false);
+    if let Some(p) = app.player.as_mut() {
+        p.paused = target;
+    }
+    if let Some(m) = &app.mpv {
+        m.set_prop("pause", if target { "yes" } else { "no" });
+    }
+}
+
+fn seek_rel(app: &mut App, delta: f64) {
+    if let Some(p) = app.player.as_ref() {
+        if p.kind != PlayerKind::Vod {
+            return;
+        }
+        if p.dur <= 0.0 && delta > 0.0 {
+            return;
+        }
+    }
+    if let Some(m) = &app.mpv {
+        let _ = m.command(&["seek", &format!("{:.2}", delta), "relative"]);
+    }
+}
+
+/// 绝对跳转（进度条点击 / 拖动）：夹在 `[0, 时长 - 0.3s]`，并立即把 UI 时间更新到目标位置。
+fn seek_abs(app: &mut App, sec: f64) {
+    let target = {
+        let Some(p) = app.player.as_mut() else { return };
+        if p.kind != PlayerKind::Vod || p.dur <= 0.0 || !matches!(p.status, PlayStatus::Playing) {
+            return;
+        }
+        let t = sec.clamp(0.0, (p.dur - 0.3).max(0.0));
+        p.time = t;
+        t
+    };
+    if let Some(m) = &app.mpv {
+        let _ = m.command(&["seek", &format!("{:.3}", target), "absolute"]);
+    }
+}
+
+fn step_ep(app: &mut App, delta: i64) {
+    let mut new_ep: Option<usize> = None;
+    {
+        let Some(p) = app.player.as_mut() else { return };
+        if p.kind != PlayerKind::Vod {
+            return;
+        }
+        let n = p
+            .sources
+            .get(p.src_idx)
+            .map(|s| s.episodes.len())
+            .unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        let cur = p.ep_idx as i64;
+        let next = cur + delta;
+        if next < 0 {
+            app.toast("已经是第一集");
+        } else if next >= n as i64 {
+            app.toast("已经是最后一集");
+        } else {
+            p.ep_idx = next as usize;
+            new_ep = Some(p.ep_idx);
+        }
+    }
+    if let Some(ep) = new_ep {
+        if let Some(d) = app.detail.as_mut() {
+            d.ep_idx = ep;
+        }
+        start_current(app);
+    }
+}
+
+fn step_ch(app: &mut App, delta: i64) {
+    let mut target: Option<usize> = None;
+    {
+        let Some(p) = app.player.as_mut() else { return };
+        if p.kind != PlayerKind::Live {
+            return;
+        }
+        let n = p.live_channels.len();
+        let next = p.live_ch as i64 + delta;
+        if next < 0 || next >= n as i64 {
+            app.toast("没有更多频道了");
+            return;
+        }
+        let ni = next as usize;
+        if p.live_channels[ni].url.trim().is_empty() {
+            app.toast("该频道没有播放地址");
+            return;
+        }
+        p.live_ch = ni;
+        p.title = p.live_channels[ni].name.clone();
+        p.ua = p.live_channels[ni].ua.clone();
+        p.referer = p.live_channels[ni].referer.clone();
+        target = Some(ni);
+    }
+    if target.is_some() {
+        start_current(app);
+    }
+}
+
+fn switch_source(app: &mut App) {
+    let mut ok = false;
+    {
+        let Some(p) = app.player.as_mut() else { return };
+        if p.kind != PlayerKind::Vod || p.sources.len() < 2 {
+            return;
+        }
+        p.src_idx = (p.src_idx + 1) % p.sources.len();
+        let n = p.sources[p.src_idx].episodes.len();
+        if n > 0 && p.ep_idx >= n {
+            p.ep_idx = 0;
+        }
+        ok = true;
+    }
+    if ok {
+        if let Some(p) = app.player.as_ref() {
+            let (src, ep) = (p.src_idx, p.ep_idx);
+            if let Some(d) = app.detail.as_mut() {
+                d.src_idx = src;
+                d.ep_idx = ep;
+            }
+        }
+        start_current(app);
+    }
+}
+
+fn next_parse(app: &mut App) {
+    let n = app.state.config().parses.len();
+    if let Some(p) = app.player.as_mut() {
+        p.parse_force = match p.parse_force {
+            None => {
+                if n > 0 {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            Some(i) => {
+                if i + 1 < n {
+                    Some(i + 1)
+                } else {
+                    None
+                }
+            }
+        };
+    }
+    start_current(app);
+}
+
+pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
+    match btn {
+        PlayerBtn::PlayPause => toggle_pause(app),
+        PlayerBtn::Rew => seek_rel(app, -10.0),
+        PlayerBtn::Fwd => seek_rel(app, 10.0),
+        PlayerBtn::PrevEp => step_ep(app, -1),
+        PlayerBtn::NextEp => step_ep(app, 1),
+        PlayerBtn::Source => switch_source(app),
+        PlayerBtn::Reparse => next_parse(app),
+        PlayerBtn::Close => close_player(app, ctx),
+        PlayerBtn::PrevCh => step_ch(app, -1),
+        PlayerBtn::NextCh => step_ch(app, 1),
+        PlayerBtn::SeekTo(sec) => seek_abs(app, sec),
+        PlayerBtn::Cast => app.cast_open(),
+        PlayerBtn::Fullscreen => set_fullscreen(app, ctx, !app.fullscreen),
+    }
+}
+
+// ───────────────────────────── 键盘 ─────────────────────────────
+
+pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
+    let (left, right, up, down, enter, space, esc, full_key) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::ArrowDown),
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Space),
+            i.key_pressed(egui::Key::Escape),
+            i.key_pressed(egui::Key::F),
+        )
+    });
+    // 任意按键都算“有操作”：全屏隐藏控制条后按键会重新显示
+    let any_key = ctx.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+    });
+    if any_key {
+        app.fs_last_activity = Instant::now();
+    }
+    // 投屏面板优先：方向键选设备、Enter 连接、Esc 关闭面板
+    if app.cast.open {
+        if esc {
+            app.cast_close();
+            return;
+        }
+        let n = app.cast.devices.len();
+        if n > 0 {
+            if up {
+                app.cast.sel = app.cast.sel.saturating_sub(1);
+            }
+            if down {
+                app.cast.sel = (app.cast.sel + 1).min(n - 1);
+            }
+        }
+        if enter && !app.cast.busy && !app.cast.scanning {
+            if let Some(dev) = app.cast.devices.get(app.cast.sel).cloned() {
+                app.cast_connect(dev);
+            }
+        }
+        return;
+    }
+    if esc {
+        if app.fullscreen {
+            // 全屏播放时第一次 Esc 只退出全屏，再按一次才关闭播放器
+            set_fullscreen(app, ctx, false);
+        } else {
+            close_player(app, ctx);
+        }
+        return;
+    }
+    if full_key {
+        set_fullscreen(app, ctx, !app.fullscreen);
+    }
+
+    let mut act: Option<PlayerBtn> = None;
+    {
+        let Some(p) = app.player.as_mut() else { return };
+        let n = btn_list(p.kind, p.sources.len(), app.state.config().parses.len()).len();
+        if p.btn_idx >= n {
+            p.btn_idx = 0;
+        }
+        if up && !p.btn_focus {
+            p.btn_focus = true;
+            if p.kind == PlayerKind::Vod {
+                p.btn_idx = p.btn_idx.min(n.saturating_sub(1));
+            }
+        }
+        if down && p.btn_focus {
+            p.btn_focus = false;
+        }
+        if left {
+            if p.btn_focus && n > 0 {
+                p.btn_idx = (p.btn_idx + n - 1) % n;
+            } else {
+                act = Some(PlayerBtn::Rew);
+            }
+        }
+        if right {
+            if p.btn_focus && n > 0 {
+                p.btn_idx = (p.btn_idx + 1) % n;
+            } else {
+                act = Some(PlayerBtn::Fwd);
+            }
+        }
+        if space {
+            act = Some(PlayerBtn::PlayPause);
+        }
+        if enter {
+            let btns = btn_list(p.kind, p.sources.len(), app.state.config().parses.len());
+            if p.btn_focus {
+                act = btns.get(p.btn_idx).map(|b| b.0);
+            } else {
+                act = Some(PlayerBtn::PlayPause);
+            }
+        }
+    }
+    if let Some(b) = act {
+        on_btn(app, b, ctx);
+    }
+}
+
+// ───────────────────────────── 属性轮询 ─────────────────────────────
+
+pub fn poll_player(app: &mut App) {
+    if app.player.is_none() {
+        return;
+    }
+    if app.last_probe.elapsed() < Duration::from_millis(120) {
+        return;
+    }
+    app.last_probe = Instant::now();
+    let Some(m) = app.mpv.as_ref() else { return };
+    let time = m.get_prop_f64("time-pos");
+    let dur = m.get_prop_f64("duration");
+    let paused = m.get_prop_flag("pause");
+    if let Some(p) = app.player.as_mut() {
+        if let Some(t) = time {
+            if t.is_finite() && t >= 0.0 {
+                p.time = t;
+            }
+        }
+        if let Some(d) = dur {
+            if d.is_finite() && d > 0.0 {
+                p.dur = d;
+            }
+        }
+        if let Some(pa) = paused {
+            p.paused = pa;
+        }
+    }
+}
+
+// ───────────────────────────── 绘制 ─────────────────────────────
+
+fn btn_list(kind: PlayerKind, src_total: usize, parse_total: usize) -> Vec<(PlayerBtn, String, bool)> {
+    match kind {
+        PlayerKind::Vod => {
+            let mut v = vec![
+                (PlayerBtn::PrevEp, "上一集".to_string(), false),
+                (PlayerBtn::Rew, "« 10 秒".to_string(), false),
+                (PlayerBtn::PlayPause, String::new(), true),
+                (PlayerBtn::Fwd, "10 秒 »".to_string(), false),
+                (PlayerBtn::NextEp, "下一集".to_string(), false),
+            ];
+            if src_total > 1 {
+                v.push((PlayerBtn::Source, "换线路".to_string(), false));
+            }
+            if parse_total > 0 {
+                v.push((PlayerBtn::Reparse, "换解析".to_string(), false));
+            }
+            v.push((PlayerBtn::Cast, "投屏".to_string(), false));
+            v.push((PlayerBtn::Fullscreen, "全屏".to_string(), false));
+            v.push((PlayerBtn::Close, "退出".to_string(), false));
+            v
+        }
+        PlayerKind::Live => vec![
+            (PlayerBtn::PrevCh, "上一频道".to_string(), false),
+            (PlayerBtn::PlayPause, String::new(), true),
+            (PlayerBtn::NextCh, "下一频道".to_string(), false),
+            (PlayerBtn::Cast, "投屏".to_string(), false),
+            (PlayerBtn::Fullscreen, "全屏".to_string(), false),
+            (PlayerBtn::Close, "退出".to_string(), false),
+        ],
+    }
+}
+
+fn fmt_time(sec: f64) -> String {
+    if !sec.is_finite() || sec < 0.0 {
+        return "00:00".to_string();
+    }
+    let s = sec as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn fit_16_9(max: Vec2) -> (f32, f32) {
+    let mut w = max.x;
+    let mut h = w * 9.0 / 16.0;
+    if h > max.y {
+        h = max.y;
+        w = h * 16.0 / 9.0;
+    }
+    (w.max(16.0), h.max(9.0))
+}
+
+struct CastSnap {
+    scanning: bool,
+    busy: bool,
+    err: String,
+    devices: Vec<CastDevice>,
+    sel: usize,
+    active: Option<String>,
+    tick: u128,
+}
+
+enum CastIntent {
+    Scan,
+    Connect(usize),
+    Disconnect,
+    Close,
+}
+
+/// 绘制全屏播放覆盖层，返回被点击的按钮。
+pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
+    let screen = ctx.screen_rect();
+    let ppp = ctx.pixels_per_point();
+    let parse_total = app.state.config().parses.len();
+    // 播放层固定暗色（不随浅色主题变化）
+    let pal = theme::PLAYER_PAL;
+    let fullscreen = app.fullscreen;
+    let cast_name: Option<String> = app.cast.active.as_ref().map(|d| d.name.clone());
+
+    // 全屏播放时鼠标可能停在 mpv 子窗口上（父窗口收不到移动消息），直接轮询光标位置判断“有没有动”
+    if let Some(h) = app.main_hwnd {
+        if let Some(pos) = crate::win::client_cursor_pos(h as windows_sys::Win32::Foundation::HWND) {
+            if app.fs_cursor != Some(pos) {
+                app.fs_cursor = Some(pos);
+                app.fs_last_activity = Instant::now();
+            }
+        }
+    }
+    let cast_snap = if app.cast.open {
+        Some(CastSnap {
+            scanning: app.cast.scanning,
+            busy: app.cast.busy,
+            err: app.cast.err.clone(),
+            devices: app.cast.devices.clone(),
+            sel: app.cast.sel,
+            active: app.cast.active.as_ref().map(|d| d.name.clone()),
+            tick: app.started.elapsed().as_millis(),
+        })
+    } else {
+        None
+    };
+
+    struct Snap {
+        kind: PlayerKind,
+        title: String,
+        sub: String,
+        status: PlayStatus,
+        err: String,
+        tried: Vec<Tried>,
+        time: f64,
+        dur: f64,
+        paused: bool,
+        btn_focus: bool,
+        btn_idx: usize,
+        casting: bool,
+        cast_name: Option<String>,
+        btn_list: Vec<(PlayerBtn, String, bool)>,
+    }
+    let snap = {
+        let Some(p) = app.player.as_ref() else { return None };
+        let mut btns = btn_list(p.kind, p.sources.len(), parse_total);
+        for b in btns.iter_mut() {
+            match b.0 {
+                PlayerBtn::PlayPause => {
+                    b.1 = if p.paused { "播放".to_string() } else { "暂停".to_string() };
+                }
+                PlayerBtn::Cast => {
+                    b.1 = if cast_name.is_some() { "投屏中".to_string() } else { "投屏".to_string() };
+                }
+                PlayerBtn::Fullscreen => {
+                    b.1 = if fullscreen { "退出全屏".to_string() } else { "全屏".to_string() };
+                }
+                _ => {}
+            }
+        }
+        let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+        let ep_name = p
+            .sources
+            .get(p.src_idx)
+            .and_then(|s| s.episodes.get(p.ep_idx))
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let mut sub = match p.kind {
+            PlayerKind::Vod => {
+                let mut s = format!("{} / {} 集", p.ep_idx + 1, ep_total.max(1));
+                if !ep_name.is_empty() {
+                    s.push_str(&format!(" · {}", ep_name));
+                }
+                if !p.site_name.is_empty() {
+                    s.push_str(&format!(" · {}", p.site_name));
+                }
+                if !p.via.is_empty() {
+                    s.push_str(&format!(" · {}", p.via));
+                }
+                if p.parse_force.is_some() && parse_total > 0 {
+                    s.push_str(&format!(
+                        " · 解析#{}",
+                        p.parse_force.map(|i| i + 1).unwrap_or(0)
+                    ));
+                }
+                s
+            }
+            PlayerKind::Live => {
+                let mut s = format!("直播 · 第 {} / {} 台", p.live_ch + 1, p.live_channels.len().max(1));
+                if !p.live_channels.is_empty() {
+                    s.push_str(" · 频道列表来自当前直播源");
+                }
+                s
+            }
+        };
+        if let Some(cn) = &cast_name {
+            sub.push_str(&format!(" · 投屏中：{}", cn));
+        }
+        Snap {
+            kind: p.kind,
+            title: p.title.clone(),
+            sub,
+            status: p.status,
+            err: p.err.clone(),
+            tried: p.tried.clone(),
+            time: p.time,
+            dur: p.dur,
+            paused: p.paused,
+            btn_focus: p.btn_focus,
+            btn_idx: p.btn_idx,
+            casting: cast_name.is_some(),
+            cast_name: cast_name.clone(),
+            btn_list: btns,
+        }
+    };
+
+    // 布局：窗口模式 = 上方画面 + 底部 92px 控制条；
+    // 全屏模式 = 画面铺满窗口，控制条只在“有操作”时出现（盖在底部 70px，并把画面让出这 70px），
+    // 空闲 2.8 秒后自动隐藏，画面回到整屏。
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    let cursor_pt = app.fs_cursor.map(|(x, y)| (x as f32 / ppp, y as f32 / ppp));
+    let near_bottom = cursor_pt.map(|(_, y)| y > screen.bottom() - 120.0).unwrap_or(false);
+    let playing = matches!(snap.status, PlayStatus::Playing) && !snap.paused && !snap.casting;
+    let show_ctrl = !fullscreen
+        || !playing
+        || app.cast.open
+        || app.toast_visible()
+        || snap.btn_focus
+        || pointer_down
+        || near_bottom
+        || app.fs_last_activity.elapsed() < Duration::from_millis(2800);
+    let bar_h = if fullscreen {
+        if show_ctrl {
+            70.0
+        } else {
+            0.0
+        }
+    } else {
+        92.0
+    };
+    let bar_top = screen.bottom() - bar_h;
+    let video_rect = Rect::from_min_max(
+        screen.min,
+        Pos2::new(screen.right(), (screen.bottom() - bar_h).max(screen.top() + 10.0)),
+    );
+
+    // 同步 mpv 子窗口的位置与可见性（投屏中由电视播放，本机不显示视频子窗口）
+    if let Some(h) = app.video_hwnd {
+        let px = (
+            (video_rect.min.x * ppp).round() as i32,
+            (video_rect.min.y * ppp).round() as i32,
+            (video_rect.width() * ppp).round().max(1.0) as i32,
+            (video_rect.height() * ppp).round().max(1.0) as i32,
+        );
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            let hw = h as HWND;
+            // 投屏面板打开时也要隐藏视频子窗口：mpv 子 HWND 永远盖在 egui 画布之上，
+            // 不隐藏的话面板会被视频画面挡住（只在 egui 层画了遮罩和面板）
+            let want_visible = !snap.casting
+                && !app.cast.open
+                && matches!(snap.status, PlayStatus::Starting | PlayStatus::Playing);
+            if want_visible {
+                if px != app.video_rect_px {
+                    crate::win::set_child_rect(hw, px.0, px.1, px.2, px.3);
+                    app.video_rect_px = px;
+                }
+                if !app.video_visible {
+                    crate::win::show_child(hw, true);
+                    app.video_visible = true;
+                }
+            } else if app.video_visible {
+                crate::win::show_child(hw, false);
+                app.video_visible = false;
+            }
+        }
+    }
+
+    let mut clicked: Option<PlayerBtn> = None;
+    egui::Area::new(egui::Id::new("tvbox_player_ui"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let p = ui.painter().clone();
+            // 背景：遮住底下的页面，并吃掉鼠标点击
+            ui.interact(screen, ui.id().with("bg"), egui::Sense::click());
+            p.rect_filled(screen, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
+            p.rect_filled(video_rect, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
+
+            if bar_h > 0.0 {
+                let bar = Rect::from_min_max(Pos2::new(screen.left(), bar_top), screen.max);
+                p.rect_filled(bar, Rounding::ZERO, Color32::from_rgb(7, 9, 15));
+                p.line_segment(
+                    [Pos2::new(bar.left(), bar.top()), Pos2::new(bar.right(), bar.top())],
+                    Stroke::new(1.0, pal.line),
+                );
+
+                // 左侧信息
+                let left_pad = if fullscreen { 24.0 } else { 22.0 };
+                let left_w = if fullscreen {
+                    (screen.width() * 0.24).clamp(170.0, 320.0)
+                } else {
+                    (screen.width() * 0.30).clamp(240.0, 400.0)
+                };
+                let title_size = if fullscreen { 15.5 } else { 18.0 };
+                let title_y = if fullscreen { bar.top() + 38.0 } else { bar.top() + 12.0 };
+                let title = match (&snap.cast_name, fullscreen) {
+                    (Some(cn), true) => format!("{}  ·  投屏中：{}", snap.title, cn),
+                    _ => snap.title.clone(),
+                };
+                theme::text(
+                    &p,
+                    Pos2::new(bar.left() + left_pad, title_y),
+                    &theme::truncate(&title, left_w - 16.0, title_size),
+                    title_size,
+                    pal.text,
+                );
+                if !fullscreen {
+                    theme::text(
+                        &p,
+                        Pos2::new(bar.left() + left_pad, bar.top() + 40.0),
+                        &theme::truncate(&snap.sub, left_w - 30.0, 12.5),
+                        12.5,
+                        pal.dim,
+                    );
+                }
+
+                // 右侧按钮（字号统一 15，全屏控制条略矮）
+                let btns_cy = if fullscreen { bar.top() + 46.0 } else { bar.top() + 44.0 };
+                let bh = if fullscreen { 34.0 } else { 42.0 };
+                let time_w = 140.0;
+                let btn_area = if fullscreen {
+                    Rect::from_min_max(
+                        Pos2::new(bar.left() + left_pad + left_w, btns_cy - bh / 2.0),
+                        Pos2::new(bar.right() - 22.0 - time_w, btns_cy + bh / 2.0),
+                    )
+                } else {
+                    Rect::from_min_max(
+                        Pos2::new(bar.left() + left_w, btns_cy - bh / 2.0 - 2.0),
+                        Pos2::new(bar.right() - 16.0, btns_cy + bh / 2.0 + 2.0),
+                    )
+                };
+                let n = snap.btn_list.len();
+                let widths: Vec<f32> = snap
+                    .btn_list
+                    .iter()
+                    .map(|(_, l, _)| {
+                        let tw: f32 = l.chars().map(|c| if c.is_ascii() { 8.0 } else { 15.0 }).sum();
+                        (tw + if fullscreen { 22.0 } else { 30.0 })
+                            .clamp(if fullscreen { 48.0 } else { 56.0 }, if fullscreen { 118.0 } else { 132.0 })
+                    })
+                    .collect();
+                let gap = if fullscreen { 8.0 } else { 10.0 };
+                let total: f32 = widths.iter().sum::<f32>() + gap * (n.saturating_sub(1)) as f32;
+                let scale = (btn_area.width() / total.max(1.0)).min(1.0);
+                let mut x = btn_area.center().x - total * scale / 2.0;
+                for (i, (btn, label, primary)) in snap.btn_list.iter().enumerate() {
+                    let w = widths[i] * scale;
+                    let rect = Rect::from_min_size(Pos2::new(x, btns_cy - bh / 2.0), Vec2::new(w, bh));
+                    let resp = theme::hit(ui, rect, ("pbtn", i));
+                    let focused = snap.btn_focus && snap.btn_idx == i;
+                    theme::draw_button_with(&p, &pal, rect, focused, resp.hovered(), label, *primary);
+                    if resp.clicked() {
+                        clicked = Some(*btn);
+                    }
+                    x += w + gap;
+                }
+
+                // 进度条（可点击 / 拖动跳转） + 时间
+                let dur = snap.dur.max(0.0);
+                let can_seek = snap.kind == PlayerKind::Vod
+                    && dur > 0.0
+                    && matches!(snap.status, PlayStatus::Playing)
+                    && !snap.casting;
+                let cy = if fullscreen { bar.top() + 14.0 } else { screen.bottom() - 13.0 };
+                let track_pad = if fullscreen { 24.0 } else { 22.0 };
+                let track = Rect::from_min_max(
+                    Pos2::new(screen.left() + track_pad, cy - 2.0),
+                    Pos2::new(screen.right() - track_pad, cy + 2.0),
+                );
+                // 命中区比可见轨道大，方便鼠标点按 / 拖动（全屏时压在控制条上方的一小段内，不侵占按钮）
+                let hit = if fullscreen {
+                    Rect::from_min_max(
+                        Pos2::new(track.left() - 10.0, bar.top() + 1.0),
+                        Pos2::new(track.right() + 10.0, bar.top() + 30.0),
+                    )
+                } else {
+                    Rect::from_min_max(
+                        Pos2::new(track.left() - 10.0, cy - 13.0),
+                        Pos2::new(track.right() + 10.0, screen.bottom() - 1.0),
+                    )
+                };
+                let sresp = if can_seek {
+                    Some(
+                        ui.interact(hit, ui.id().with("pseek"), egui::Sense::click_and_drag())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand),
+                    )
+                } else {
+                    None
+                };
+                let mut drag_frac: Option<f32> = None;
+                let mut dragging = false;
+                if let Some(r) = &sresp {
+                    let holding = r.is_pointer_button_down_on() || r.dragged();
+                    let finished = r.clicked() || r.drag_stopped();
+                    if holding || finished {
+                        let pos = r
+                            .interact_pointer_pos()
+                            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+                        if let Some(pos) = pos {
+                            let f = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                            drag_frac = Some(f);
+                            dragging = holding;
+                            if finished {
+                                clicked = Some(PlayerBtn::SeekTo(f as f64 * dur));
+                            }
+                        }
+                    }
+                }
+                let hovered = sresp.as_ref().map(|r| r.hovered()).unwrap_or(false);
+                let frac = drag_frac.unwrap_or(if dur > 0.0 {
+                    (snap.time / dur).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                });
+                let thick = if dragging || hovered { 6.0 } else { 4.0 };
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(track.left(), cy - thick / 2.0),
+                    Pos2::new(track.right(), cy + thick / 2.0),
+                );
+                p.rect_filled(bar_rect, Rounding::same(thick / 2.0), Color32::from_rgb(40, 46, 60));
+                let knob_x = track.left() + track.width() * frac;
+                if frac > 0.0 {
+                    let fill = Rect::from_min_max(bar_rect.min, Pos2::new(knob_x, bar_rect.max.y));
+                    p.rect_filled(fill, Rounding::same(thick / 2.0), pal.accent);
+                }
+                if can_seek {
+                    // 可拖动时始终显示拖柄；悬停 / 拖动时放大
+                    p.circle_filled(
+                        Pos2::new(knob_x, cy),
+                        if dragging || hovered { 7.5 } else { 5.5 },
+                        pal.accent,
+                    );
+                    if dragging && !fullscreen {
+                        // 拖动中在拖柄上方显示目标时间（必须画在控制条区域内：视频子窗口是独立 HWND，会遮住控制条上方的画面区；
+                        // 全屏时控制条更矮，目标时间由右侧时间标签实时显示）
+                        let pv = fmt_time(frac as f64 * dur);
+                        let bx = knob_x.clamp(track.left() + 32.0, track.right() - 32.0);
+                        let bubble = Rect::from_center_size(Pos2::new(bx, cy - 25.0), Vec2::new(64.0, 24.0));
+                        p.rect_filled(bubble, Rounding::same(6.0), pal.toast_bg);
+                        p.rect_stroke(bubble, Rounding::same(6.0), Stroke::new(1.0, pal.accent));
+                        p.text(
+                            bubble.center(),
+                            egui::Align2::CENTER_CENTER,
+                            pv,
+                            egui::FontId::proportional(12.5),
+                            pal.text,
+                        );
+                    }
+                }
+                let tlabel = if snap.kind == PlayerKind::Vod && dur > 0.0 {
+                    let t = drag_frac.map(|f| f as f64 * dur).unwrap_or(snap.time);
+                    format!("{} / {}", fmt_time(t), fmt_time(dur))
+                } else if snap.kind == PlayerKind::Live {
+                    "直播".to_string()
+                } else {
+                    fmt_time(snap.time)
+                };
+                if fullscreen {
+                    p.text(
+                        Pos2::new(screen.right() - 22.0, btns_cy),
+                        egui::Align2::RIGHT_CENTER,
+                        &tlabel,
+                        egui::FontId::proportional(13.5),
+                        pal.dim,
+                    );
+                } else {
+                    p.text(
+                        Pos2::new(screen.right() - 26.0, bar.top() + 12.0),
+                        egui::Align2::RIGHT_TOP,
+                        &tlabel,
+                        egui::FontId::proportional(14.0),
+                        pal.dim,
+                    );
+                }
+            }
+
+            // 画面区域中的状态提示
+            if let Some(cn) = &snap.cast_name {
+                let c = video_rect.center();
+                p.circle_filled(c + Vec2::new(0.0, -34.0), 30.0, Color32::from_rgba_unmultiplied(255, 198, 64, 26));
+                theme::icon_cast(&p, c + Vec2::new(0.0, -34.0), 34.0, pal.accent);
+                theme::text_c(&p, c + Vec2::new(0.0, 14.0), &format!("正在投屏到 {}", cn), 20.0, pal.text);
+                theme::text_c(
+                    &p,
+                    c + Vec2::new(0.0, 46.0),
+                    "电视 / 盒子上正在播放；点「投屏中」可切换设备或断开，断开后本机接着播",
+                    13.5,
+                    pal.dim,
+                );
+            } else {
+                match snap.status {
+                    PlayStatus::Resolving | PlayStatus::Starting => {
+                        let msg = if snap.status == PlayStatus::Resolving {
+                            "正在解析播放地址…".to_string()
+                        } else {
+                            "正在连接视频流…".to_string()
+                        };
+                        theme::text_c(&p, video_rect.center(), &msg, 20.0, pal.dim);
+                        if snap.kind == PlayerKind::Vod && parse_total > 0 {
+                            let hint = match snap.status {
+                                PlayStatus::Resolving => "自动尝试配置里的解析器，也可以用 [换解析] 手动切换",
+                                _ => "如长时间无画面，可按 ↑ 选中 [换解析] 或 [换线路]",
+                            };
+                            theme::text_c(
+                                &p,
+                                video_rect.center() + Vec2::new(0.0, 30.0),
+                                hint,
+                                14.0,
+                                pal.faint,
+                            );
+                        }
+                    }
+                    PlayStatus::Failed => {
+                        let card_w = (video_rect.width() * 0.78).clamp(360.0, 760.0);
+                        let card_h = (video_rect.height() * 0.7).clamp(200.0, 320.0);
+                        let card = Rect::from_center_size(video_rect.center(), Vec2::new(card_w, card_h));
+                        p.rect_filled(card, Rounding::same(12.0), Color32::from_rgb(20, 24, 36));
+                        p.rect_stroke(card, Rounding::same(12.0), Stroke::new(1.0, pal.bad));
+                        let cx = card.left() + 22.0;
+                        p.text(
+                            Pos2::new(cx, card.top() + 18.0),
+                            egui::Align2::LEFT_TOP,
+                            "播放失败",
+                            egui::FontId::proportional(22.0),
+                            pal.bad,
+                        );
+                        let err = if snap.err.is_empty() { "未知错误".to_string() } else { snap.err.clone() };
+                        let r = Rect::from_min_size(
+                            Pos2::new(cx, card.top() + 56.0),
+                            Vec2::new(card.width() - 44.0, 50.0),
+                        );
+                        theme::wrapped(&p, r, &err, 14.0, pal.text, 2);
+
+                        let mut y = card.top() + 112.0;
+                        if !snap.tried.is_empty() {
+                            p.text(
+                                Pos2::new(cx, y),
+                                egui::Align2::LEFT_TOP,
+                                "解析器尝试记录：",
+                                egui::FontId::proportional(13.0),
+                                pal.dim,
+                            );
+                            y += 22.0;
+                            for t in snap.tried.iter().take(5) {
+                                let line = format!("· {}：{}", t.name, theme::truncate(&t.error, card.width() - 80.0, 12.5));
+                                p.text(
+                                    Pos2::new(cx, y),
+                                    egui::Align2::LEFT_TOP,
+                                    line,
+                                    egui::FontId::proportional(12.5),
+                                    pal.faint,
+                                );
+                                y += 19.0;
+                            }
+                        }
+                        let hint = if snap.kind == PlayerKind::Vod {
+                            "按 ↑ 选中按钮：换解析 / 换线路 重试，Esc 退出"
+                        } else {
+                            "按 ↑ 选中 [上一频道] / [下一频道] 或 Esc 退出"
+                        };
+                        p.text(
+                            Pos2::new(cx, card.bottom() - 26.0),
+                            egui::Align2::LEFT_TOP,
+                            hint,
+                            egui::FontId::proportional(13.0),
+                            pal.dim,
+                        );
+                    }
+                    PlayStatus::Playing => {}
+                }
+            }
+        });
+
+    // 投屏面板（独立前景层，盖在播放器之上）
+    if let Some(cs) = &cast_snap {
+        if let Some(intent) = draw_cast_modal(ctx, screen, cs) {
+            match intent {
+                CastIntent::Scan => app.cast_scan(),
+                CastIntent::Connect(i) => {
+                    if let Some(dev) = app.cast.devices.get(i).cloned() {
+                        app.cast_connect(dev);
+                    }
+                }
+                CastIntent::Disconnect => app.cast_stop(),
+                CastIntent::Close => app.cast_close(),
+            }
+        }
+    }
+
+    clicked
+}
+
+// ───────────────────────────── 投屏面板 ─────────────────────────────
+
+fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<CastIntent> {
+    let pal = theme::PLAYER_PAL;
+    let w = 566.0f32.min(screen.width() - 40.0);
+    let rows = s.devices.len().min(6);
+    let row_h = 44.0f32;
+    let row_step = 48.0f32;
+    let list_h = rows.max(1) as f32 * row_step - 4.0;
+    // 78（标题+状态） + 列表 + 10 + 36（按钮） + 9 + 16（提示） + 14（下边距）
+    let h = 163.0 + list_h;
+    let card = Rect::from_center_size(screen.center(), Vec2::new(w, h));
+    let list_top = card.top() + 78.0;
+    let btn_y = list_top + list_h + 10.0;
+    let mut intent: Option<CastIntent> = None;
+
+    egui::Area::new(egui::Id::new("rb_cast_modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(card.min)
+        .movable(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let p = ui.painter().clone();
+            // 整屏压暗遮罩；点空白处关闭
+            p.rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(150));
+            let outside = ui.interact(screen, ui.id().with("outside"), egui::Sense::click());
+            if outside.clicked() {
+                let inside = ctx.input(|i| i.pointer.interact_pos()).map(|pt| card.contains(pt)).unwrap_or(false);
+                if !inside {
+                    intent = Some(CastIntent::Close);
+                }
+            }
+            // 卡片
+            p.rect_filled(card.translate(Vec2::new(0.0, 6.0)), Rounding::same(18.0), Color32::from_black_alpha(70));
+            p.rect_filled(card, Rounding::same(16.0), Color32::from_rgb(18, 22, 33));
+            p.rect_stroke(card, Rounding::same(16.0), Stroke::new(1.0, Color32::from_rgb(54, 64, 86)));
+            ui.interact(card, ui.id().with("card"), egui::Sense::click());
+
+            // 标题 + 关闭按钮
+            p.text(
+                Pos2::new(card.left() + 24.0, card.top() + 18.0),
+                egui::Align2::LEFT_TOP,
+                "投屏到电视 / 盒子",
+                egui::FontId::proportional(18.0),
+                pal.text,
+            );
+            let xbtn = Rect::from_min_size(
+                Pos2::new(card.right() - 18.0 - 30.0, card.top() + 12.0),
+                Vec2::new(30.0, 30.0),
+            );
+            let xr = ui
+                .interact(xbtn, ui.id().with("cast_x"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("关闭（Esc）");
+            if xr.hovered() {
+                p.circle_filled(xbtn.center(), 15.0, Color32::from_rgb(34, 42, 60));
+            }
+            theme::icon_close(&p, xbtn.center(), 12.0, if xr.hovered() { pal.text } else { pal.dim });
+            if xr.clicked() {
+                intent = Some(CastIntent::Close);
+            }
+
+            // 状态行（有错误时优先显示错误）
+            let dots = ((s.tick / 380) % 4) as usize;
+            let (status, scolor) = if !s.err.is_empty() {
+                (s.err.clone(), pal.bad)
+            } else if let Some(a) = &s.active {
+                (format!("已投屏到：{}", a), pal.ok)
+            } else if s.scanning {
+                (
+                    format!("正在搜索局域网里的投屏设备{}", ".".repeat(dots)),
+                    pal.dim,
+                )
+            } else if s.devices.is_empty() {
+                ("未发现投屏设备，可点击「重新搜索」".to_string(), pal.dim)
+            } else if s.devices.len() > 6 {
+                (
+                    format!("发现 {} 台设备（显示前 6 台），点击设备或按 Enter 连接", s.devices.len()),
+                    pal.dim,
+                )
+            } else {
+                (
+                    format!("发现 {} 台设备，点击设备或按 Enter 连接", s.devices.len()),
+                    pal.dim,
+                )
+            };
+            p.text(
+                Pos2::new(card.left() + 24.0, card.top() + 50.0),
+                egui::Align2::LEFT_TOP,
+                &theme::truncate(&status, w - 48.0, 13.0),
+                egui::FontId::proportional(13.0),
+                scolor,
+            );
+
+            // 设备列表
+            if rows == 0 {
+                let r = Rect::from_min_size(
+                    Pos2::new(card.left() + 20.0, list_top),
+                    Vec2::new(w - 40.0, row_h),
+                );
+                p.rect_filled(r, Rounding::same(10.0), Color32::from_rgb(22, 27, 40));
+                p.rect_stroke(r, Rounding::same(10.0), Stroke::new(1.0, Color32::from_rgb(42, 50, 68)));
+                p.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if s.scanning { "搜索中…" } else { "暂无可用投屏设备" },
+                    egui::FontId::proportional(13.5),
+                    if s.scanning { pal.dim } else { pal.faint },
+                );
+            } else {
+                for i in 0..rows {
+                    let d = &s.devices[i];
+                    let r = Rect::from_min_size(
+                        Pos2::new(card.left() + 20.0, list_top + i as f32 * row_step),
+                        Vec2::new(w - 40.0, row_h),
+                    );
+                    let dr = ui
+                        .interact(r, ui.id().with(("cast_dev", i)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hov = dr.hovered();
+                    let selected = i == s.sel;
+                    let connected = s.active.as_deref().map(|a| a == d.name).unwrap_or(false);
+                    let fill = if connected {
+                        Color32::from_rgb(24, 50, 40)
+                    } else if selected {
+                        Color32::from_rgb(30, 38, 57)
+                    } else if hov {
+                        Color32::from_rgb(25, 31, 47)
+                    } else {
+                        Color32::from_rgb(22, 27, 40)
+                    };
+                    p.rect_filled(r, Rounding::same(10.0), fill);
+                    let border = if selected && !connected {
+                        pal.accent
+                    } else if connected {
+                        Color32::from_rgb(48, 120, 92)
+                    } else {
+                        Color32::from_rgb(42, 50, 68)
+                    };
+                    p.rect_stroke(
+                        r,
+                        Rounding::same(10.0),
+                        Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+                    );
+                    // 左侧投屏图标
+                    theme::icon_cast(&p, Pos2::new(r.left() + 24.0, r.center().y), 20.0, pal.accent);
+                    let name = theme::truncate(&d.name, r.width() - 150.0, 14.5);
+                    p.text(
+                        Pos2::new(r.left() + 46.0, r.top() + 5.0),
+                        egui::Align2::LEFT_TOP,
+                        name,
+                        egui::FontId::proportional(14.5),
+                        pal.text,
+                    );
+                    let sub = if d.model.is_empty() {
+                        d.addr.clone()
+                    } else {
+                        format!("{} · {}", d.addr, d.model)
+                    };
+                    p.text(
+                        Pos2::new(r.left() + 46.0, r.top() + 24.0),
+                        egui::Align2::LEFT_TOP,
+                        &theme::truncate(&sub, r.width() - 150.0, 11.5),
+                        egui::FontId::proportional(11.5),
+                        pal.dim,
+                    );
+                    if connected {
+                        p.text(
+                            Pos2::new(r.right() - 14.0, r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            "已投屏",
+                            egui::FontId::proportional(12.5),
+                            pal.ok,
+                        );
+                    } else if s.busy && selected {
+                        p.text(
+                            Pos2::new(r.right() - 14.0, r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            "连接中…",
+                            egui::FontId::proportional(12.5),
+                            pal.dim,
+                        );
+                    }
+                    if dr.clicked() && !s.busy && !s.scanning {
+                        intent = Some(CastIntent::Connect(i));
+                    }
+                }
+            }
+
+            // 底部按钮：重新搜索 / 断开投屏 …… 连接所选 / 关闭
+            let mk_btn = |ui: &mut egui::Ui,
+                          p: &egui::Painter,
+                          r: Rect,
+                          label: &str,
+                          primary: bool,
+                          enabled: bool,
+                          id: (&'static str, usize)|
+             -> bool {
+                let resp = theme::hit(ui, r, ("cast_btn", id));
+                let hov = resp.hovered() && enabled;
+                if enabled {
+                    theme::draw_button_with(p, &pal, r, false, hov, label, primary);
+                } else {
+                    // 禁用态：灰底灰字
+                    p.rect_filled(r, Rounding::same(theme::R_BTN), Color32::from_rgb(24, 29, 42));
+                    p.rect_stroke(r, Rounding::same(theme::R_BTN), Stroke::new(1.0, Color32::from_rgb(42, 50, 68)));
+                    p.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(14.0),
+                        pal.faint,
+                    );
+                }
+                enabled && resp.clicked()
+            };
+
+            let mut bx = card.left() + 20.0;
+            let rs_label = if s.scanning { "搜索中…" } else { "重新搜索" };
+            let rs_r = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(104.0, 36.0));
+            if mk_btn(ui, &p, rs_r, rs_label, false, !s.scanning, ("scan", 0)) {
+                intent = Some(CastIntent::Scan);
+            }
+            bx += 104.0 + 10.0;
+            if s.active.is_some() {
+                let dc_r = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(104.0, 36.0));
+                if mk_btn(ui, &p, dc_r, "断开投屏", false, true, ("stop", 0)) {
+                    intent = Some(CastIntent::Disconnect);
+                }
+            }
+            let cl_r = Rect::from_min_size(Pos2::new(card.right() - 20.0 - 82.0, btn_y), Vec2::new(82.0, 36.0));
+            if mk_btn(ui, &p, cl_r, "关闭", false, true, ("close", 0)) {
+                intent = Some(CastIntent::Close);
+            }
+            if rows > 0 {
+                let ok_label = if s.busy { "连接中…" } else { "连接所选" };
+                let ok_r = Rect::from_min_size(
+                    Pos2::new(cl_r.left() - 10.0 - 110.0, btn_y),
+                    Vec2::new(110.0, 36.0),
+                );
+                if mk_btn(ui, &p, ok_r, ok_label, true, !s.busy && !s.scanning, ("ok", 0)) {
+                    intent = Some(CastIntent::Connect(s.sel.min(rows - 1)));
+                }
+            }
+
+            // 提示
+            p.text(
+                Pos2::new(card.left() + 24.0, btn_y + 36.0 + 9.0),
+                egui::Align2::LEFT_TOP,
+                &theme::truncate(
+                    "电视与电脑需在同一局域网，且电视能直接访问片源地址（部分有防盗链的片源无法投屏）。",
+                    w - 48.0,
+                    11.5,
+                ),
+                egui::FontId::proportional(11.5),
+                pal.faint,
+            );
+        });
+    intent
+}

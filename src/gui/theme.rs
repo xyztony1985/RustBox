@@ -1,0 +1,1140 @@
+//! 原生界面的视觉主题（浅色 / 深色双调色板）、字体初始化、空间焦点导航与基础绘制辅助。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui, Vec2,
+};
+
+use super::Route;
+
+pub const TOP_H: f32 = 58.0;
+
+/// 统一的圆角半径：面板 / 卡片 / 按钮 / 芯片
+pub const R_PANEL: f32 = 14.0;
+pub const R_CARD: f32 = 12.0;
+pub const R_BTN: f32 = 10.0;
+pub const R_CHIP: f32 = 8.0;
+
+/// 语义化调色板：自绘代码一律通过 `theme::palette()` 取色，随浅色 / 深色切换。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    /// 页面背景
+    pub bg: Color32,
+    /// 顶栏、侧栏、面板容器
+    pub panel: Color32,
+    /// 卡片 / 芯片默认底色
+    pub card: Color32,
+    /// 卡片 / 芯片高亮（焦点）底色
+    pub card_hi: Color32,
+    pub line: Color32,
+    pub input_bg: Color32,
+    pub text: Color32,
+    /// 卡片标题（非焦点）
+    pub card_title: Color32,
+    /// 长文本（简介）
+    pub content: Color32,
+    pub dim: Color32,
+    pub faint: Color32,
+    pub chip_text: Color32,
+    pub btn_text: Color32,
+    /// 品牌色：焦点环 / 主按钮底 / 进度条 / 强调标题
+    pub accent: Color32,
+    /// 选中项底色（激活标签、激活芯片）
+    pub accent_deep: Color32,
+    /// 选中项文字
+    pub accent_soft: Color32,
+    /// 主按钮上的文字
+    pub accent_text: Color32,
+    /// 主按钮焦点亮环
+    pub ring_strong: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub bad: Color32,
+    pub poster_bg: Color32,
+    pub poster_fg: Color32,
+    pub toast_bg: Color32,
+    /// 叠加在内容上的半透明遮罩（如直播无地址）
+    pub overlay: Color32,
+    /// 文本选区底色与选区文字色
+    pub sel_bg: Color32,
+    pub sel_fg: Color32,
+    /// 海报 / 封面上的角标（两种主题一致）
+    pub tag_bg: Color32,
+    pub tag_fg: Color32,
+}
+
+/// 深色（电视暗色，v0.3.2 微调：层次更分明、边框更柔和）。
+pub const DARK_PAL: Palette = Palette {
+    bg: Color32::from_rgb(8, 10, 16),
+    panel: Color32::from_rgb(14, 18, 28),
+    card: Color32::from_rgb(20, 26, 40),
+    card_hi: Color32::from_rgb(31, 40, 60),
+    line: Color32::from_rgb(38, 47, 66),
+    input_bg: Color32::from_rgb(11, 15, 24),
+    text: Color32::from_rgb(234, 238, 246),
+    card_title: Color32::from_rgb(224, 230, 241),
+    content: Color32::from_rgb(198, 206, 221),
+    dim: Color32::from_rgb(142, 154, 175),
+    faint: Color32::from_rgb(94, 106, 128),
+    chip_text: Color32::from_rgb(198, 207, 222),
+    btn_text: Color32::from_rgb(210, 218, 231),
+    accent: Color32::from_rgb(255, 198, 64),
+    accent_deep: Color32::from_rgb(92, 68, 18),
+    accent_soft: Color32::from_rgb(255, 226, 156),
+    accent_text: Color32::from_rgb(26, 19, 6),
+    ring_strong: Color32::from_rgb(255, 242, 206),
+    ok: Color32::from_rgb(94, 214, 148),
+    warn: Color32::from_rgb(255, 198, 64),
+    bad: Color32::from_rgb(243, 106, 106),
+    poster_bg: Color32::from_rgb(26, 33, 50),
+    poster_fg: Color32::from_rgb(76, 92, 122),
+    toast_bg: Color32::from_rgb(34, 42, 60),
+    overlay: Color32::from_rgba_premultiplied(4, 5, 8, 140),
+    sel_bg: Color32::from_rgb(92, 68, 18),
+    sel_fg: Color32::from_rgb(255, 226, 156),
+    tag_bg: Color32::from_rgba_premultiplied(0, 0, 0, 175),
+    tag_fg: Color32::from_rgb(242, 244, 249),
+};
+
+/// 浅色（白底 + 深琥珀强调）。
+pub const LIGHT_PAL: Palette = Palette {
+    bg: Color32::from_rgb(241, 243, 248),
+    panel: Color32::from_rgb(253, 254, 255),
+    card: Color32::from_rgb(255, 255, 255),
+    card_hi: Color32::from_rgb(232, 238, 251),
+    line: Color32::from_rgb(223, 228, 238),
+    input_bg: Color32::from_rgb(255, 255, 255),
+    text: Color32::from_rgb(25, 31, 45),
+    card_title: Color32::from_rgb(38, 46, 62),
+    content: Color32::from_rgb(64, 74, 92),
+    dim: Color32::from_rgb(96, 108, 129),
+    faint: Color32::from_rgb(138, 149, 167),
+    chip_text: Color32::from_rgb(46, 56, 74),
+    btn_text: Color32::from_rgb(38, 46, 62),
+    accent: Color32::from_rgb(222, 130, 6),
+    accent_deep: Color32::from_rgb(255, 236, 196),
+    accent_soft: Color32::from_rgb(124, 72, 0),
+    accent_text: Color32::from_rgb(36, 24, 4),
+    ring_strong: Color32::from_rgb(150, 90, 0),
+    ok: Color32::from_rgb(20, 148, 90),
+    warn: Color32::from_rgb(188, 112, 0),
+    bad: Color32::from_rgb(206, 50, 50),
+    poster_bg: Color32::from_rgb(229, 234, 244),
+    poster_fg: Color32::from_rgb(158, 171, 190),
+    toast_bg: Color32::from_rgb(255, 255, 255),
+    overlay: Color32::from_rgba_premultiplied(228, 231, 238, 195),
+    sel_bg: Color32::from_rgb(255, 226, 160),
+    sel_fg: Color32::from_rgb(72, 46, 0),
+    tag_bg: Color32::from_rgba_premultiplied(12, 16, 24, 175),
+    tag_fg: Color32::from_rgb(242, 244, 249),
+};
+
+/// 全屏播放层固定使用暗色（不随浅色主题变亮）。
+pub const PLAYER_PAL: Palette = DARK_PAL;
+
+static IS_DARK: AtomicBool = AtomicBool::new(true);
+
+pub fn set_dark(dark: bool) {
+    IS_DARK.store(dark, Ordering::Relaxed);
+}
+
+pub fn is_dark() -> bool {
+    IS_DARK.load(Ordering::Relaxed)
+}
+
+/// 当前生效的调色板（每帧由 `App::update` 依据 `ctx.theme()` 同步明暗）。
+pub fn palette() -> Palette {
+    if is_dark() {
+        DARK_PAL
+    } else {
+        LIGHT_PAL
+    }
+}
+
+/// 外观偏好（持久化到 native.json：`"system" | "light" | "dark"`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePref::System => "跟随系统",
+            ThemePref::Light => "浅色",
+            ThemePref::Dark => "深色",
+        }
+    }
+
+    pub fn to_egui(self) -> egui::ThemePreference {
+        match self {
+            ThemePref::System => egui::ThemePreference::System,
+            ThemePref::Light => egui::ThemePreference::Light,
+            ThemePref::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}
+
+/// 焦点项触发的动作。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    Go(Route),
+    Back,
+    /// 选择点播频道（`sites` 下标）
+    PickSite(usize),
+    /// 按标签筛选频道（空串 = 全部）
+    PickSiteTag(String),
+    /// 切换频道排序（响应时间 / 默认顺序）
+    ToggleSiteSort,
+    /// 清空侧栏的文本筛选与标签筛选
+    ClearSiteFilter,
+    /// 把输入焦点交给侧栏频道筛选框
+    FocusSiteFilter,
+    /// 把输入焦点交给顶栏搜索框
+    FocusTopSearch,
+    /// 绕过缓存重新加载当前频道的首页
+    ReloadHome,
+    PickCategory { tid: String, name: String },
+    OpenDetail { site: String, id: String },
+    ListPage(i64),
+    DoSearch,
+    /// 用历史搜索词立即重搜
+    UseSearchHistory(String),
+    /// 切换外观偏好
+    SetTheme(ThemePref),
+    /// 右上角外观按钮：在浅色 / 深色之间切换（写死为显式偏好）
+    ToggleTheme,
+    /// 删除一条观看历史
+    RemoveHistory { site: String, id: String },
+    /// 清空全部观看历史
+    ClearHistory,
+    LiveSource(usize),
+    LiveGroup(usize),
+    PlayLive { g: usize, c: usize },
+    DetailSource(usize),
+    DetailEp(usize),
+    Favorite,
+    PlayDetail,
+    LoadSettingsConfig,
+    Retry,
+    NoOp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone)]
+pub struct FocusItem {
+    pub rect: Rect,
+    pub act: Act,
+}
+
+pub struct Focus {
+    pub cur: usize,
+    pub items: Vec<FocusItem>,
+    /// 当前焦点所属路由（变化时焦点回 0）
+    pub key: Option<String>,
+    /// 本帧焦点因按键 / 进入页面 / 落地定位而变化：只有这种帧才把焦点项滚进视野
+    pub moved: bool,
+    /// 本帧绘制结束后才设置焦点（如 `apply_landing`）时置位，下一帧 `begin` 转成 `moved` 生效
+    pub reveal_next: bool,
+    /// 本帧是否刚发生路由/数据变化（用于把焦点落到该页的合适位置）
+    pub entered: bool,
+}
+
+impl Focus {
+    pub fn new() -> Self {
+        Self {
+            cur: 0,
+            items: Vec::new(),
+            key: None,
+            moved: true,
+            reveal_next: false,
+            entered: true,
+        }
+    }
+
+    /// 每帧开始：清空上一帧的焦点项；路由/页面变化时把焦点归零。
+    /// `moved`（是否需要把焦点滚进视野）只由进入页面、上一帧尾的落地定位（`reveal_next`）或本帧按键产生，
+    /// 不会因为「焦点项暂时不在可视区」（例如用户用滚轮把列表滚走）而自动为真。
+    pub fn begin(&mut self, key: &str) {
+        self.entered = self.key.as_deref() != Some(key);
+        let carried = self.reveal_next;
+        self.reveal_next = false;
+        if self.entered {
+            self.key = Some(key.to_string());
+            self.cur = 0;
+            self.moved = true;
+        } else if carried {
+            self.moved = true;
+        }
+        self.items.clear();
+    }
+
+    /// 把焦点落到第一个满足条件的项上（通常在绘制结束后调用：本帧尾登记，下一帧滚进视野）。
+    pub fn focus_act(&mut self, pred: impl Fn(&Act) -> bool) -> bool {
+        if let Some(i) = self.items.iter().position(|it| pred(&it.act)) {
+            self.cur = i;
+            self.moved = true;
+            self.reveal_next = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把焦点重新定位到指定动作上（列表重排时跟随「同一个频道」而不是「同一个行号」）。
+    /// 只改索引、不触发滚动：测速结果陆续到达时不会把正在滚轮浏览的用户「拉回」焦点行。
+    pub fn reanchor(&mut self, act: &Act) -> bool {
+        if let Some(i) = self.items.iter().position(|it| &it.act == act) {
+            if i != self.cur {
+                self.cur = i;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 跳过顶部标签栏，落到内容区的第一项。
+    pub fn skip_tabs(&mut self) -> bool {
+        if let Some(i) = self.items.iter().position(|it| it.rect.top() >= TOP_H - 2.0) {
+            self.cur = i;
+            self.moved = true;
+            self.reveal_next = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 登记一个焦点项；返回它是否是当前焦点。
+    pub fn push(&mut self, rect: Rect, act: Act) -> bool {
+        self.items.push(FocusItem { rect, act });
+        self.items.len() - 1 == self.cur
+    }
+
+    pub fn clamp(&mut self) {
+        if self.cur >= self.items.len() {
+            self.cur = self.items.len().saturating_sub(1);
+        }
+    }
+
+    pub fn current(&self) -> Option<FocusItem> {
+        self.items.get(self.cur).cloned()
+    }
+
+    /// 按几何位置在给定方向上寻找下一个焦点项。
+    /// 优先级：① 与当前项「同排/同列」有投影重叠的项（不受锥形角度限制，例如从最左侧的标签芯片向上必先到整行的筛选框）；
+    /// ② 否则取锥形范围内（正前方）最近的项；③ 仍找不到时放开角度限制回退到全局最近。
+    pub fn move_dir(&mut self, dir: Dir) -> bool {
+        let Some(cur) = self.items.get(self.cur).cloned() else {
+            return false;
+        };
+        let pick = self.find_in_dir(&cur, dir, true).or_else(|| self.find_in_dir(&cur, dir, false));
+        if let Some(i) = pick {
+            self.cur = i;
+            self.moved = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn find_in_dir(&self, cur: &FocusItem, dir: Dir, cone: bool) -> Option<usize> {
+        let c = cur.rect.center();
+        // 焦点在顶栏上时，左右键只在顶栏内移动，不跳到下面的内容区
+        let in_bar = cur.rect.top() < TOP_H - 2.0;
+        let bar_lr = in_bar && matches!(dir, Dir::Left | Dir::Right);
+        let mut best: Option<(usize, f32)> = None;
+        let mut best_flat: Option<(usize, f32)> = None;
+        for (i, it) in self.items.iter().enumerate() {
+            if i == self.cur {
+                continue;
+            }
+            if bar_lr && it.rect.top() >= TOP_H - 2.0 {
+                continue;
+            }
+            let p = it.rect.center();
+            let (dx, dy) = (p.x - c.x, p.y - c.y);
+            let (main, cross) = match dir {
+                Dir::Left => (-dx, dy.abs()),
+                Dir::Right => (dx, dy.abs()),
+                Dir::Up => (-dy, dx.abs()),
+                Dir::Down => (dy, dx.abs()),
+            };
+            if main <= 2.0 {
+                continue;
+            }
+            // 同排/同列（在当前项的垂直/水平投影内有重叠）优先：不受锥形限制，
+            // 避免“斜上方更远的标签”抢在正上方的控件之前。
+            let overlap = match dir {
+                Dir::Left | Dir::Right => {
+                    it.rect.top() <= cur.rect.bottom() - 4.0 && it.rect.bottom() >= cur.rect.top() + 4.0
+                }
+                Dir::Up | Dir::Down => {
+                    it.rect.left() <= cur.rect.right() - 4.0 && it.rect.right() >= cur.rect.left() + 4.0
+                }
+            };
+            if overlap {
+                let s = main + 0.3 * cross;
+                if best_flat.map(|(_, s0)| s < s0).unwrap_or(true) {
+                    best_flat = Some((i, s));
+                }
+            }
+            if cone && cross > main * 1.2 + 30.0 {
+                continue;
+            }
+            let score = main + 1.6 * cross;
+            if best.map(|(_, s)| score < s).unwrap_or(true) {
+                best = Some((i, score));
+            }
+        }
+        best_flat.or(best).map(|(i, _)| i)
+    }
+}
+
+/// 分别为浅色 / 深色写入 egui 控件视觉样式（输入框底色 / 边框 / 选区 / 光标等）。
+pub fn apply_visuals(ctx: &egui::Context) {
+    for (theme, pal) in [(egui::Theme::Dark, DARK_PAL), (egui::Theme::Light, LIGHT_PAL)] {
+        let dark = theme == egui::Theme::Dark;
+        let mut v = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        v.override_text_color = Some(pal.text);
+        v.panel_fill = pal.bg;
+        v.window_fill = pal.panel;
+        v.extreme_bg_color = pal.input_bg;
+        v.faint_bg_color = pal.card;
+        v.selection.bg_fill = pal.sel_bg;
+        v.selection.stroke = Stroke::new(1.0, pal.sel_fg);
+        v.text_cursor.stroke = Stroke::new(2.0, if dark { Color32::from_rgb(192, 222, 255) } else { Color32::from_rgb(40, 44, 52) });
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.line);
+        v.widgets.noninteractive.rounding = Rounding::same(R_CHIP);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.line);
+        v.widgets.inactive.bg_fill = pal.card;
+        v.widgets.inactive.rounding = Rounding::same(R_CHIP);
+        v.widgets.hovered.bg_fill = pal.card_hi;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(pal.line, pal.accent, 0.5));
+        v.widgets.hovered.rounding = Rounding::same(R_CHIP);
+        v.widgets.active.bg_fill = pal.accent_deep;
+        v.widgets.active.rounding = Rounding::same(R_CHIP);
+        v.widgets.open.bg_fill = pal.card_hi;
+        v.widgets.open.rounding = Rounding::same(R_CHIP);
+        ctx.set_visuals_of(theme, v);
+    }
+}
+
+/// 初始化字体（优先使用系统自带中文字体）与浅色 / 深色两套控件样式。
+pub fn setup(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let cands = [
+        format!("{}\\Fonts\\Deng.ttf", windir),
+        format!("{}\\Fonts\\simhei.ttf", windir),
+        format!("{}\\Fonts\\msyh.ttc", windir),
+        format!("{}\\Fonts\\simsun.ttc", windir),
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
+    ];
+    for p in cands {
+        if let Ok(bytes) = std::fs::read(&p) {
+            let mut fd = egui::FontData::from_owned(bytes);
+            fd.index = 0;
+            fonts.font_data.insert("cjk".to_owned(), fd);
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cjk".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cjk".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+
+    apply_visuals(ctx);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    ctx.set_style(style);
+    // 两套主题的间距保持一致；滚动条用细的悬浮样式（不占内容宽度，更清爽）
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        s.spacing.button_padding = Vec2::new(12.0, 6.0);
+        s.spacing.scroll.floating = true;
+        s.spacing.scroll.floating_width = 7.0;
+        s.spacing.scroll.bar_width = 9.0;
+        s.spacing.scroll.bar_inner_margin = 4.0;
+        s.spacing.scroll.bar_outer_margin = 2.0;
+    });
+}
+
+fn char_w(ch: char, size: f32) -> f32 {
+    if ch.is_ascii() {
+        size * 0.56
+    } else {
+        size
+    }
+}
+
+/// 估算单行文本宽度（与 `truncate` 同一套字宽估算）。
+pub fn text_w(s: &str, size: f32) -> f32 {
+    s.chars().map(|c| char_w(c, size)).sum()
+}
+
+/// 单行截断：超出宽度时以省略号结尾。
+pub fn truncate(s: &str, max_w: f32, size: f32) -> String {
+    let total: f32 = s.chars().map(|c| char_w(c, size)).sum();
+    if total <= max_w {
+        return s.to_string();
+    }
+    let budget = (max_w - size).max(0.0);
+    let mut w = 0.0;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let cw = char_w(ch, size);
+        if w + cw > budget {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// 单行文字（左上对齐）。
+pub fn text(p: &egui::Painter, pos: Pos2, s: &str, size: f32, color: Color32) {
+    p.text(pos, Align2::LEFT_TOP, s, FontId::proportional(size), color);
+}
+
+/// 单行文字（居中）。
+pub fn text_c(p: &egui::Painter, center: Pos2, s: &str, size: f32, color: Color32) {
+    p.text(center, Align2::CENTER_CENTER, s, FontId::proportional(size), color);
+}
+
+/// 多行自动换行 + 最大行数（超出以省略号截断），返回占用高度。
+pub fn wrapped(
+    p: &egui::Painter,
+    rect: Rect,
+    s: &str,
+    size: f32,
+    color: Color32,
+    max_lines: usize,
+) -> f32 {
+    if s.trim().is_empty() || rect.width() < 8.0 {
+        return 0.0;
+    }
+    let mut job = egui::text::LayoutJob::simple(
+        s.trim().to_string(),
+        FontId::proportional(size),
+        color,
+        rect.width(),
+    );
+    job.wrap.max_rows = max_lines;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let g = p.layout_job(job);
+    let h = g.size().y;
+    p.galley(rect.min, g, color);
+    h
+}
+
+/// 两个颜色之间线性插值（用于悬停 / 选中态的细微过渡，只用于不透明颜色）。
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+}
+
+/// 很轻的卡片投影（向下偏移的三层半透明圆角矩形；深色主题下几乎不可见，浅色主题增加一点层次）。
+pub fn soft_shadow(p: &egui::Painter, rect: Rect, radius: f32) {
+    let dark = is_dark();
+    for i in 1..=3 {
+        let a: u8 = if dark { 7 - i * 2 } else { 8 - i * 2 };
+        let g = i as f32;
+        let r = rect.translate(Vec2::new(0.0, g * 0.8)).expand(g * 0.5);
+        p.rect_filled(r, Rounding::same(radius + g * 0.5), Color32::from_black_alpha(a));
+    }
+}
+
+/// 卡片 / 面板底色 + 焦点描边。
+pub fn panel_box(p: &egui::Painter, rect: Rect, fill: Color32, focused: bool, radius: f32) {
+    let pal = palette();
+    p.rect_filled(rect, Rounding::same(radius), fill);
+    if focused {
+        p.rect_stroke(
+            rect.expand(1.5),
+            Rounding::same(radius + 1.5),
+            Stroke::new(2.5, pal.accent),
+        );
+    }
+}
+
+/// 标题（左侧一条强调色竖条 + 正文色标题）：首页分区标题 / 设置卡片标题用。
+pub fn section_head(p: &egui::Painter, left_top: Pos2, label: &str, size: f32) {
+    let pal = palette();
+    let h = (size + 1.0).min(17.0);
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(left_top.x, left_top.y + 2.0), Vec2::new(3.0, h)),
+        Rounding::same(1.5),
+        pal.accent,
+    );
+    p.text(
+        Pos2::new(left_top.x + 11.0, left_top.y),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(size),
+        pal.text,
+    );
+}
+
+/// 芯片（分类 / 标签 / 线路 / 剧集）。`active` 为选中态（如当前标签、当前线路），`hovered` 为鼠标悬停态。
+pub fn draw_chip(p: &egui::Painter, rect: Rect, focused: bool, hovered: bool, label: &str, active: bool, size: f32) {
+    draw_chip_with(p, &palette(), rect, focused, hovered, label, active, size);
+}
+
+pub fn draw_chip_with(
+    p: &egui::Painter,
+    pal: &Palette,
+    rect: Rect,
+    focused: bool,
+    hovered: bool,
+    label: &str,
+    active: bool,
+    size: f32,
+) {
+    let (fill, tc) = if active {
+        let f = if hovered || focused {
+            mix(pal.accent_deep, pal.accent, 0.16)
+        } else {
+            pal.accent_deep
+        };
+        (f, pal.accent_soft)
+    } else if focused {
+        (pal.card_hi, pal.text)
+    } else if hovered {
+        (pal.card_hi, pal.text)
+    } else {
+        (pal.card, pal.chip_text)
+    };
+    p.rect_filled(rect, Rounding::same(R_CHIP), fill);
+    if !active {
+        let border = if hovered || focused {
+            mix(pal.line, pal.accent, 0.55)
+        } else {
+            pal.line
+        };
+        p.rect_stroke(rect, Rounding::same(R_CHIP), Stroke::new(1.0, border));
+    }
+    if focused {
+        p.rect_stroke(
+            rect.expand(1.5),
+            Rounding::same(R_CHIP + 1.5),
+            Stroke::new(2.5, pal.accent),
+        );
+    }
+    let s = truncate(label, rect.width() - 16.0, size);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        s,
+        FontId::proportional(size),
+        tc,
+    );
+}
+
+/// 按钮。
+pub fn draw_button(p: &egui::Painter, rect: Rect, focused: bool, hovered: bool, label: &str, primary: bool) {
+    draw_button_with(p, &palette(), rect, focused, hovered, label, primary);
+}
+
+pub fn draw_button_with(
+    p: &egui::Painter,
+    pal: &Palette,
+    rect: Rect,
+    focused: bool,
+    hovered: bool,
+    label: &str,
+    primary: bool,
+) {
+    let (fill, tc) = if primary {
+        let f = if hovered {
+            mix(pal.accent, Color32::WHITE, 0.10)
+        } else {
+            pal.accent
+        };
+        (f, pal.accent_text)
+    } else if focused || hovered {
+        (pal.card_hi, pal.text)
+    } else {
+        (pal.card, pal.btn_text)
+    };
+    p.rect_filled(rect, Rounding::same(R_BTN), fill);
+    if !primary {
+        let border = if focused || hovered {
+            mix(pal.line, pal.accent, 0.5)
+        } else {
+            pal.line
+        };
+        p.rect_stroke(rect, Rounding::same(R_BTN), Stroke::new(1.0, border));
+    }
+    if focused && !primary {
+        p.rect_stroke(
+            rect.expand(1.5),
+            Rounding::same(R_BTN + 1.5),
+            Stroke::new(2.5, pal.accent),
+        );
+    }
+    if focused && primary {
+        p.rect_stroke(
+            rect.expand(2.0),
+            Rounding::same(R_BTN + 2.0),
+            Stroke::new(3.0, pal.ring_strong),
+        );
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(15.0),
+        tc,
+    );
+}
+
+// ───────────────────────────── 矢量小图标 ─────────────────────────────
+
+/// 放大镜。
+pub fn icon_search(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    let cc = c + Vec2::new(-s * 0.07, -s * 0.07);
+    let r = s * 0.33;
+    p.circle_stroke(cc, r, Stroke::new((s * 0.12).max(1.2), color));
+    let a = cc + Vec2::new(r * 0.72, r * 0.72);
+    let b = c + Vec2::new(s * 0.40, s * 0.40);
+    p.line_segment([a, b], Stroke::new((s * 0.14).max(1.4), color));
+}
+
+/// 太阳（浅色主题图标）。
+pub fn icon_sun(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    p.circle_filled(c, r * 0.40, color);
+    let w = (r * 0.19).max(1.4);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let (s, co) = a.sin_cos();
+        p.line_segment(
+            [
+                c + Vec2::new(co * r * 0.62, s * r * 0.62),
+                c + Vec2::new(co * r * 0.96, s * r * 0.96),
+            ],
+            Stroke::new(w, color),
+        );
+    }
+}
+
+/// 月牙（深色主题图标）。`bg` 是与图标背景一致的颜色，用来“挖”出月牙。
+pub fn icon_moon(p: &egui::Painter, c: Pos2, r: f32, color: Color32, bg: Color32) {
+    p.circle_filled(c + Vec2::new(-r * 0.06, 0.0), r * 0.86, color);
+    p.circle_filled(c + Vec2::new(r * 0.36, -r * 0.20), r * 0.70, bg);
+}
+
+/// 关闭（×）。
+pub fn icon_close(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    let d = s * 0.32;
+    let st = Stroke::new((s * 0.15).max(1.4), color);
+    p.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], st);
+    p.line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], st);
+}
+
+/// 播放（实心三角，朝右）。
+pub fn icon_play(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    let w = s * 0.52;
+    let h = s * 0.58;
+    let pts = vec![
+        c + Vec2::new(-w * 0.36, -h),
+        c + Vec2::new(w * 0.64, 0.0),
+        c + Vec2::new(-w * 0.36, h),
+    ];
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// 投屏（屏幕 + 左下角信号弧）。
+pub fn icon_cast(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    let st = Stroke::new((s * 0.09).max(1.3), color);
+    let scr = Rect::from_min_size(c + Vec2::new(-s * 0.5, -s * 0.42), Vec2::new(s, s * 0.72));
+    p.rect_stroke(scr, Rounding::same(s * 0.10), st);
+    let dot = c + Vec2::new(-s * 0.26, s * 0.36);
+    p.circle_filled(dot, s * 0.09, color);
+    for (i, rr) in [s * 0.34, s * 0.60].iter().enumerate() {
+        let mut pts: Vec<Pos2> = Vec::new();
+        let steps = 10;
+        // 以左下角为圆心的 1/4 圆弧（从竖直方向扫到水平方向）
+        for k in 0..=steps {
+            let a = std::f32::consts::FRAC_PI_2 * (1.0 - (k as f32 / steps as f32));
+            pts.push(dot + Vec2::new(a.cos() * rr, -a.sin() * rr));
+        }
+        let _ = i;
+        p.add(egui::Shape::line(pts, Stroke::new((s * 0.075).max(1.2), color)));
+    }
+}
+
+/// 封面：有纹理则铺满（外加一圈极细描边让边缘更利落），否则画占位（首字）。
+pub fn draw_poster(
+    p: &egui::Painter,
+    rect: Rect,
+    tex: Option<&egui::TextureHandle>,
+    title: &str,
+) {
+    let pal = palette();
+    match tex {
+        Some(t) => {
+            p.image(
+                t.id(),
+                rect,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            p.rect_stroke(
+                rect,
+                Rounding::ZERO,
+                Stroke::new(1.0, Color32::from_black_alpha(if is_dark() { 70 } else { 26 })),
+            );
+        }
+        None => {
+            p.rect_filled(rect, Rounding::same(8.0), pal.poster_bg);
+            p.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0, mix(pal.poster_bg, pal.line, 0.6)));
+            if let Some(ch) = title.chars().find(|c| !c.is_whitespace()) {
+                let mut s = String::new();
+                s.push(ch);
+                p.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    s,
+                    FontId::proportional((rect.height() * 0.28).clamp(18.0, 48.0)),
+                    pal.poster_fg,
+                );
+            }
+        }
+    }
+}
+
+/// 左侧标签（从 left_top 向右画）。
+pub fn tag_left(p: &egui::Painter, left_top: Pos2, s: &str, size: f32, color: Color32) {
+    let w = s.chars().map(|c| if c.is_ascii() { size * 0.56 } else { size }).sum::<f32>() + 12.0;
+    let h = size + 8.0;
+    let rect = Rect::from_min_size(left_top, Vec2::new(w, h));
+    p.rect_filled(rect, Rounding::same(6.0), palette().tag_bg);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        s,
+        FontId::proportional(size),
+        color,
+    );
+}
+
+/// 画一个横向胶囊标签（用于卡片右上角备注）。
+pub fn tag(p: &egui::Painter, right_top: Pos2, s: &str, size: f32, color: Color32) {
+    let w = s.chars().map(|c| char_w(c, size)).sum::<f32>() + 12.0;
+    let h = size + 8.0;
+    let rect = Rect::from_min_size(
+        Pos2::new(right_top.x - w, right_top.y),
+        Vec2::new(w, h),
+    );
+    p.rect_filled(rect, Rounding::same(6.0), palette().tag_bg);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        s,
+        FontId::proportional(size),
+        color,
+    );
+}
+
+/// 滚动区域内，把焦点项滚进视野。
+/// 只在「焦点刚被移动/刚落到本页」的帧（`reveal`）且焦点项没有完整可见时才滚动：
+/// 用户用鼠标滚轮/滚动条把列表滚走后，不会因为焦点项暂时离开视野而被下一帧拉回来；
+/// 焦点本来就在可见范围内时也不滚动，键盘逐行移动不会让整页来回跳。
+pub fn ensure_visible(ui: &Ui, rect: Rect, focused: bool, reveal: bool) {
+    if focused && reveal && !ui.clip_rect().contains_rect(rect) {
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+    }
+}
+
+/// 可点击热区：带手型光标（鼠标悬停在按钮 / 芯片 / 卡片 / 频道行上时有反馈）。
+pub fn hit(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash) -> Response {
+    ui.interact(rect, ui.id().with(id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 绘制一个可点击区域并登记焦点，返回 (rect, response, 是否当前焦点)。
+pub fn focus_cell(ui: &mut Ui, f: &mut Focus, size: Vec2, act: Act) -> (Rect, Response, bool) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let focused = f.push(rect, act);
+    (rect, resp, focused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+    }
+
+    /// v3 点播页场景：顶栏（3 标签 + 搜索框 + 搜索按钮）、侧栏（筛选框、标签芯片、排序芯片、频道行×2）、
+    /// 内容区（分类芯片、卡片）。返回 (Focus, 各索引)。
+    fn scene() -> (Focus, Scene) {
+        let mut f = Focus::new();
+        f.begin("test");
+        let mut sc = Scene::default();
+        let tabs = [
+            ("点播", Route::Home),
+            ("直播", Route::Live),
+            ("设置", Route::Settings),
+        ];
+        for (i, (_, rt)) in tabs.iter().enumerate() {
+            f.push(r(150.0 + i as f32 * 84.0, 12.0, 76.0, 34.0), Act::Go(rt.clone()));
+        }
+        sc.tab_home = 0;
+        sc.tab_live = 1;
+        sc.tab_settings = 2;
+        sc.search_input = f.items.len();
+        f.push(r(700.0, 11.0, 270.0, 36.0), Act::FocusTopSearch);
+        sc.search_btn = f.items.len();
+        f.push(r(976.0, 11.0, 64.0, 36.0), Act::DoSearch);
+        sc.filter = f.items.len();
+        f.push(r(30.0, 100.0, 236.0, 34.0), Act::FocusSiteFilter);
+        sc.tag_all = f.items.len();
+        f.push(r(30.0, 140.0, 64.0, 28.0), Act::PickSiteTag(String::new()));
+        sc.sort = f.items.len();
+        f.push(r(30.0, 174.0, 138.0, 28.0), Act::ToggleSiteSort);
+        sc.fav_row = f.items.len();
+        f.push(r(30.0, 208.0, 236.0, 40.0), Act::Go(Route::Fav));
+        sc.ch0 = f.items.len();
+        f.push(r(30.0, 254.0, 236.0, 44.0), Act::PickSite(0));
+        sc.ch1 = f.items.len();
+        f.push(r(30.0, 302.0, 236.0, 44.0), Act::PickSite(1));
+        sc.category = f.items.len();
+        f.push(r(308.0, 250.0, 110.0, 44.0), Act::PickCategory { tid: "1".into(), name: "电影".into() });
+        sc.card = f.items.len();
+        f.push(r(308.0, 300.0, 168.0, 220.0), Act::OpenDetail { site: "s".into(), id: "1".into() });
+        sc.play_detail = f.items.len();
+        f.push(r(400.0, 560.0, 168.0, 46.0), Act::PlayDetail);
+        (f, sc)
+    }
+
+    #[derive(Default)]
+    struct Scene {
+        tab_home: usize,
+        tab_live: usize,
+        tab_settings: usize,
+        search_input: usize,
+        search_btn: usize,
+        filter: usize,
+        tag_all: usize,
+        sort: usize,
+        fav_row: usize,
+        ch0: usize,
+        ch1: usize,
+        category: usize,
+        card: usize,
+        play_detail: usize,
+    }
+
+    #[test]
+    fn topbar_left_right_stays_in_topbar() {
+        let (mut f, sc) = scene();
+        f.cur = sc.tab_home;
+        assert!(!f.move_dir(Dir::Left), "最左标签向左不应跳到下方内容");
+        assert_eq!(f.cur, sc.tab_home);
+        assert!(f.move_dir(Dir::Right));
+        assert_eq!(f.cur, sc.tab_live);
+        assert!(f.move_dir(Dir::Right));
+        assert_eq!(f.cur, sc.tab_settings);
+        assert!(f.move_dir(Dir::Right), "从「设置」向右应进入顶栏搜索框");
+        assert_eq!(f.cur, sc.search_input);
+        assert!(f.move_dir(Dir::Right));
+        assert_eq!(f.cur, sc.search_btn);
+        assert!(!f.move_dir(Dir::Right), "顶栏最右端向右不再移动");
+        assert!(f.move_dir(Dir::Left));
+        assert_eq!(f.cur, sc.search_input);
+        assert!(f.move_dir(Dir::Left));
+        assert_eq!(f.cur, sc.tab_settings);
+    }
+
+    #[test]
+    fn down_from_tab_picks_overlapping_content() {
+        let (mut f, sc) = scene();
+        f.cur = sc.tab_live; // 直播标签 x 234..310，竖直下方与侧栏筛选框 x 30..266 重叠
+        assert!(f.move_dir(Dir::Down));
+        assert_eq!(f.cur, sc.filter);
+    }
+
+    #[test]
+    fn right_from_channel_row_prefers_same_row_card() {
+        let (mut f, sc) = scene();
+        f.cur = sc.ch1; // 频道行 1（y 302..346）：正右方是卡片（y 300..520，同排）
+        assert!(f.move_dir(Dir::Right));
+        assert_eq!(f.cur, sc.card, "同排的卡片应优先于斜上方更近的分类芯片");
+    }
+
+    #[test]
+    fn up_from_filter_reaches_home_tab() {
+        let (mut f, sc) = scene();
+        f.cur = sc.filter; // 筛选框正上方没有完全对正的标签，应回退到最近的上方标签
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.tab_home);
+    }
+
+    #[test]
+    fn up_from_tag_chip_reaches_filter_before_far_tab() {
+        let (mut f, sc) = scene();
+        f.cur = sc.tag_all; // 「全部」标签在最左侧：正上方是整行的筛选框，而不是斜上方的「点播」标签
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.filter);
+    }
+
+    #[test]
+    fn sidebar_stack_walks_cleanly_up_and_down() {
+        let (mut f, sc) = scene();
+        // 从第一条频道行一路向上：收藏夹 → 排序 → 标签 → 筛选框
+        f.cur = sc.ch0;
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.fav_row);
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.sort);
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.tag_all);
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.filter);
+        // 再一路向下回到频道行
+        assert!(f.move_dir(Dir::Down));
+        assert_eq!(f.cur, sc.tag_all);
+        assert!(f.move_dir(Dir::Down));
+        assert_eq!(f.cur, sc.sort);
+        assert!(f.move_dir(Dir::Down));
+        assert_eq!(f.cur, sc.fav_row);
+        assert!(f.move_dir(Dir::Down));
+        assert_eq!(f.cur, sc.ch0);
+    }
+
+    #[test]
+    fn up_from_card_goes_to_category_then_topbar() {
+        let (mut f, sc) = scene();
+        f.cur = sc.card;
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, sc.category, "卡片正上方是分类芯片");
+        assert!(f.move_dir(Dir::Up));
+        assert!(f.cur <= sc.search_btn, "再向上应回到顶栏，而不是停在侧栏");
+    }
+
+    #[test]
+    fn landing_helpers_skip_tabs_and_focus_primary_action() {
+        let (mut f, sc) = scene();
+        assert!(f.skip_tabs());
+        assert_eq!(f.cur, sc.filter, "skip_tabs 落到顶栏以下的第一项（筛选框）");
+        assert!(f.focus_act(|a| matches!(a, Act::PlayDetail)));
+        assert_eq!(f.cur, sc.play_detail);
+        assert!(!f.focus_act(|a| matches!(a, Act::Favorite)));
+    }
+
+    #[test]
+    fn reanchor_follows_act_after_reorder() {
+        let (mut f, sc) = scene();
+        f.cur = sc.ch0;
+        // 模拟测速完成后频道 1 被排到前面：把频道行的 Act 顺序对调
+        let a0 = f.items[sc.ch0].act.clone();
+        let a1 = f.items[sc.ch1].act.clone();
+        f.items[sc.ch0].act = a1.clone();
+        f.items[sc.ch1].act = a0.clone();
+        assert!(f.reanchor(&a0));
+        assert_eq!(f.cur, sc.ch1, "焦点应跟随原来的频道（Act），而不是原来的行号");
+        assert!(!f.reanchor(&Act::NoOp));
+    }
+
+    #[test]
+    fn entered_flag_marks_key_changes() {
+        let mut f = Focus::new();
+        f.begin("a");
+        assert!(f.entered);
+        f.entered = false;
+        f.begin("a");
+        assert!(!f.entered);
+        f.begin("b");
+        assert!(f.entered);
+        assert_eq!(f.cur, 0);
+    }
+
+    #[test]
+    fn reveal_only_on_explicit_focus_changes() {
+        let (mut f, sc) = scene();
+        // ① 重排锚定：只换索引，不触发滚动（否则测速重排会把滚轮浏览中的列表拉回焦点行）
+        f.cur = sc.ch0;
+        f.moved = false;
+        f.reveal_next = false;
+        let fav = f.items[sc.fav_row].act.clone();
+        assert!(f.reanchor(&fav));
+        assert_eq!(f.cur, sc.fav_row);
+        assert!(!f.moved && !f.reveal_next, "reanchor 不应请求下一帧滚动");
+        // ② 键盘移动：本帧需要把焦点滚进视野
+        f.cur = sc.ch0;
+        f.moved = false;
+        assert!(f.move_dir(Dir::Up));
+        assert!(f.moved, "按键移动当帧需要把焦点滚进视野");
+        // ③ 绘制结束后落地聚焦（focus_act，如 apply_landing）：本帧只登记 reveal_next，下一帧 begin 转成 moved
+        f.moved = false;
+        assert!(f.focus_act(|a| matches!(a, Act::PlayDetail)));
+        assert!(f.reveal_next);
+        f.begin("test"); // 同一个 key：非进入页面帧，靠 reveal_next 携带
+        assert!(!f.entered);
+        assert!(f.moved, "落地后的下一帧应把焦点项滚进视野");
+        assert!(!f.reveal_next, "reveal 只携带一帧");
+        // ④ 普通帧（没有按键、没有落地）：不请求滚动，用户滚轮浏览不会被拉回
+        f.moved = false;
+        f.begin("test");
+        assert!(!f.moved, "没有按键/落地时 moved 应为 false");
+    }
+
+    #[test]
+    fn theme_pref_roundtrip() {
+        assert_eq!(ThemePref::default(), ThemePref::System);
+        assert_eq!(serde_json::to_string(&ThemePref::Light).unwrap(), "\"light\"");
+        let p: ThemePref = serde_json::from_str("\"dark\"").unwrap();
+        assert_eq!(p, ThemePref::Dark);
+        let s: ThemePref = serde_json::from_str("\"system\"").unwrap();
+        assert_eq!(s, ThemePref::System);
+    }
+
+    #[test]
+    fn mix_blends_between_colors() {
+        let a = Color32::from_rgb(0, 100, 200);
+        let b = Color32::from_rgb(100, 200, 0);
+        let m = mix(a, b, 0.5);
+        assert_eq!((m.r(), m.g(), m.b(), m.a()), (50, 150, 100, 255));
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        // 超出 [0,1] 的 t 会被夹住，不会溢出
+        assert_eq!(mix(a, b, 2.0), b);
+        assert_eq!(mix(a, b, -1.0), a);
+    }
+}

@@ -1,0 +1,9 @@
+# 国内网络建议使用 rsproxy 稀疏索引（本机已验证可用）
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+retry = 3

@@ -1,0 +1,2131 @@
+//! 原生客户端界面（v0.3 RustBox）：egui 自绘 + libmpv 嵌入播放。
+//!
+//! 设计目标：像传统 TVBox 一样，双击打开就是自己的窗口（无浏览器、无地址栏），
+//! 方向键/回车/返回键即可完成 选频道 → 分类 → 详情 → 播放 全流程；
+//! 顶栏只要「点播 / 直播 / 设置」+ 常驻搜索框；点播页左侧是频道栏（筛选 / 标签 / 响应时间排序）；
+//! 界面支持浅色 / 深色并默认跟随系统。
+
+mod player;
+mod sites;
+mod theme;
+mod views;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+
+use crate::cms::{ListPage, VideoDetail, VideoItem};
+use crate::config::{ConfigSource, Site};
+use crate::dlna::CastDevice;
+use crate::live::LiveGroup;
+use crate::mpv::{Mpv, MpvEvent};
+use crate::parse::ResolveOutcome;
+use crate::server::AppState;
+use sites::{ProbeState, SiteLabel, SortMode};
+
+pub use player::PlayerState;
+pub use theme::{Act, Dir, Focus, ThemePref};
+
+/// 顶部搜索框的 egui 控件 id
+pub const ID_TOP_SEARCH: &str = "rb_top_search";
+/// 侧栏频道筛选框的 egui 控件 id
+pub const ID_SITE_FILTER: &str = "rb_site_filter";
+/// 设置页配置输入框的 egui 控件 id
+pub const ID_SETTINGS_INPUT: &str = "rb_settings_input";
+
+/// 测速并发度与单站超时（350 站实测：并发 10 / 6s 全量约 90s，并发 28 / 5s 约 20~30s）
+const PROBE_CONCURRENCY: usize = 28;
+const PROBE_TIMEOUT_SECS: u64 = 5;
+/// 聚合搜索：逐站流式回传（边搜边显示），并发与单站超时
+const SEARCH_CONCURRENCY: usize = 24;
+const SEARCH_TIMEOUT_SECS: u64 = 8;
+
+// ───────────────────────────── 基础类型 ─────────────────────────────
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Route {
+    Home,
+    List,
+    Detail,
+    Search,
+    Live,
+    Fav,
+    Settings,
+}
+
+/// 页面加载状态
+#[derive(Clone, Debug, Default)]
+pub enum Load {
+    #[default]
+    Idle,
+    Loading,
+    Done,
+    Err(String),
+}
+
+impl Load {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Load::Loading)
+    }
+}
+
+pub enum Msg {
+    ConfigDone(Result<(), String>),
+    Home { site: String, res: Result<ListPage, String>, ms: u32 },
+    List { site: String, tid: String, pg: i64, res: Result<ListPage, String> },
+    Detail { site: String, id: String, res: Result<VideoDetail, String> },
+    /// 聚合搜索：单个站点的结果（边搜边回传，先到先显示）；`seq` 标识本次搜索，旧任务回包直接丢弃
+    SearchOne { seq: u64, wd: String, key: String, name: String, res: Result<Vec<VideoItem>, String> },
+    /// 聚合搜索：全部站点已返回
+    SearchDone { seq: u64, wd: String },
+    Live { idx: usize, res: Result<Vec<LiveGroup>, String> },
+    /// 单个频道的测速结果：`Ok((耗时 ms, 顺带取回的首页))`
+    Probe { epoch: u64, key: String, out: Result<(u32, ListPage), ()> },
+    Resolved { seq: u64, out: ResolveOutcome },
+    Image { url: String, res: Result<egui::ColorImage, String> },
+    Mpv(MpvEvent),
+    /// 投屏：局域网设备扫描完成
+    CastScan { seq: u64, res: Result<Vec<CastDevice>, String> },
+    /// 投屏：向设备下发播放 / 切集指令的结果
+    CastPlayed { seq: u64, dev: CastDevice, res: Result<(), String> },
+    /// 投屏：停止指令的结果
+    CastStopped { seq: u64, res: Result<(), String> },
+}
+
+/// 投屏面板状态（v0.3.2）。
+#[derive(Default)]
+pub struct CastState {
+    /// 投屏面板是否打开
+    pub open: bool,
+    /// 正在搜索设备
+    pub scanning: bool,
+    pub devices: Vec<CastDevice>,
+    /// 当前键盘 / 鼠标选中的设备下标
+    pub sel: usize,
+    /// 正在投屏的设备（None = 未投屏）
+    pub active: Option<CastDevice>,
+    /// 正在向设备下发指令
+    pub busy: bool,
+    /// 最近一次投屏错误（显示在面板状态行）
+    pub err: String,
+    pub scan_seq: u64,
+    pub req_seq: u64,
+}
+
+#[derive(Clone)]
+pub struct ListState {
+    pub site_key: String,
+    pub site_name: String,
+    pub tid: String,
+    pub name: String,
+    pub pg: i64,
+    pub data: Option<ListPage>,
+    pub load: Load,
+}
+
+#[derive(Clone)]
+pub struct DetailState {
+    pub site_key: String,
+    pub site_name: String,
+    pub id: String,
+    pub data: Option<VideoDetail>,
+    pub load: Load,
+    pub src_idx: usize,
+    pub ep_idx: usize,
+}
+
+#[derive(Clone)]
+pub struct SearchHit {
+    pub site_key: String,
+    pub site_name: String,
+    pub item: VideoItem,
+}
+
+pub struct SearchState {
+    pub wd: String,
+    pub loading: bool,
+    pub done: bool,
+    pub hits: Vec<SearchHit>,
+    pub error: String,
+    /// 本次搜索的站点总数 / 已返回数 / 失败数（用于进度显示）
+    pub total: usize,
+    pub finished: usize,
+    pub failed: usize,
+    /// 本次搜索的序号（每次发起搜索自增；用于丢弃上一次搜索迟到的结果）
+    pub seq: u64,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            wd: String::new(),
+            loading: false,
+            done: false,
+            hits: Vec::new(),
+            error: String::new(),
+            total: 0,
+            finished: 0,
+            failed: 0,
+            seq: 0,
+        }
+    }
+}
+
+pub struct LiveState {
+    pub source_idx: usize,
+    pub groups: Vec<LiveGroup>,
+    pub group_idx: usize,
+    pub load: Load,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct FavItem {
+    pub site: String,
+    pub id: String,
+    pub name: String,
+    pub pic: String,
+    pub remarks: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct HistItem {
+    pub site: String,
+    pub id: String,
+    pub name: String,
+    pub pic: String,
+    pub ep_idx: usize,
+    pub src_idx: usize,
+    pub ts: u64,
+}
+
+/// 从观看历史里移除一条（site + id 同时匹配）；返回是否真的移除了。
+fn drop_hist(hist: &mut Vec<HistItem>, site: &str, id: &str) -> bool {
+    let n0 = hist.len();
+    hist.retain(|h| !(h.site == site && h.id == id));
+    hist.len() != n0
+}
+
+fn default_volume() -> f64 {
+    100.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NativeData {
+    #[serde(default)]
+    pub last_site: String,
+    #[serde(default)]
+    pub favs: Vec<FavItem>,
+    #[serde(default)]
+    pub history: Vec<HistItem>,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    /// 外观偏好：system / light / dark（缺省跟随系统）
+    #[serde(default)]
+    pub theme: ThemePref,
+    /// 点播频道是否按响应时间排序（缺省是）
+    #[serde(default = "default_true")]
+    pub sort_latency: bool,
+    /// 最近搜索词（最新在前，最多 8 条）
+    #[serde(default)]
+    pub search_hist: Vec<String>,
+}
+
+impl Default for NativeData {
+    fn default() -> Self {
+        Self {
+            last_site: String::new(),
+            favs: Vec::new(),
+            history: Vec::new(),
+            volume: 100.0,
+            theme: ThemePref::System,
+            sort_latency: true,
+            search_hist: Vec::new(),
+        }
+    }
+}
+
+pub enum ImgState {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+// ───────────────────────────── 应用状态 ─────────────────────────────
+
+pub struct App {
+    pub rt: tokio::runtime::Runtime,
+    pub state: AppState,
+    pub tx: Sender<Msg>,
+    pub rx: Receiver<Msg>,
+
+    pub sites: Vec<Site>,
+    /// 与 `sites` 一一对应的显示名 / 标签
+    pub site_labels: Vec<SiteLabel>,
+    pub cfg_label: String,
+    pub cfg_warning: String,
+    pub cfg_loading: bool,
+
+    /// 频道测速状态（key → 状态）；菜单顺序由 `sites::channel_order` 实时计算
+    pub site_probe: HashMap<String, ProbeState>,
+    /// 测速顺带取回的首页缓存（key → 首页），切换频道时瞬时显示
+    pub probe_home: HashMap<String, ListPage>,
+    probe_epoch: u64,
+    /// 侧栏文本筛选
+    pub site_filter: String,
+    /// 侧栏标签筛选（空串 = 全部）
+    pub site_tag: String,
+    /// 侧栏排序方式
+    pub site_sort: SortMode,
+    /// 最近一次打开的详情（用于从详情返回列表时回到原卡片）
+    pub last_open: Option<(String, String)>,
+
+    pub route: Route,
+    pub back_stack: Vec<Route>,
+    pub focus: Focus,
+    pub pending: Option<Act>,
+    pub toast: Option<(String, Instant)>,
+
+    pub site_idx: usize,
+    pub home: Option<ListPage>,
+    pub home_load: Load,
+
+    pub list: Option<ListState>,
+    pub detail: Option<DetailState>,
+    pub search: SearchState,
+    pub live: LiveState,
+
+    pub native: NativeData,
+    pub native_path: PathBuf,
+
+    pub settings_input: String,
+
+    pub player: Option<PlayerState>,
+    pub mpv: Option<Arc<Mpv>>,
+    pub main_hwnd: Option<isize>,
+    pub video_hwnd: Option<isize>,
+    pub video_visible: bool,
+    pub video_rect_px: (i32, i32, i32, i32),
+    pub last_probe: Instant,
+    pub fullscreen: bool,
+    /// 全屏播放时最近一次轮询到的光标位置（客户区物理像素）
+    pub fs_cursor: Option<(i32, i32)>,
+    /// 全屏播放时最近一次“有操作”（移动鼠标 / 按键）的时刻：控制条据此自动隐藏
+    pub fs_last_activity: Instant,
+    /// 投屏面板与投屏连接状态
+    pub cast: CastState,
+    /// 本帧鼠标悬停在「继续观看」的哪张卡片上（site, id）：按 Delete 时优先删它
+    pub hover_hist: Option<(String, String)>,
+
+    pub images: HashMap<String, ImgState>,
+    pub started: Instant,
+}
+
+pub fn run(rt: tokio::runtime::Runtime, state: AppState, data_dir: PathBuf) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([960.0, 600.0])
+            .with_title("RustBox"),
+        vsync: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RustBox",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, rt, state, data_dir)))),
+    )
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        rt: tokio::runtime::Runtime,
+        state: AppState,
+        data_dir: PathBuf,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let native_path = data_dir.join("native.json");
+        let native: NativeData = std::fs::read_to_string(&native_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // 先把保存的外观偏好交给 egui（默认 System = 跟随系统），再初始化双主题样式
+        cc.egui_ctx.set_theme(native.theme.to_egui());
+        theme::setup(&cc.egui_ctx);
+
+        let cfg = state.config();
+        let sites = Self::supported_sites(&cfg);
+        let site_labels: Vec<SiteLabel> = sites
+            .iter()
+            .map(|s| sites::split_site_name(&s.name))
+            .collect();
+        let site_idx = sites
+            .iter()
+            .position(|s| s.key == native.last_site)
+            .unwrap_or(0);
+        let site_sort = if native.sort_latency {
+            SortMode::Latency
+        } else {
+            SortMode::Default
+        };
+        let label = state
+            .meta
+            .read()
+            .unwrap()
+            .source
+            .as_ref()
+            .map(|s| s.label())
+            .unwrap_or_default();
+        let warning = state.meta.read().unwrap().warning.clone();
+
+        let mut app = App {
+            rt,
+            state,
+            tx,
+            rx,
+            sites,
+            site_labels,
+            cfg_label: label,
+            cfg_warning: warning,
+            cfg_loading: false,
+            site_probe: HashMap::new(),
+            probe_home: HashMap::new(),
+            probe_epoch: 0,
+            site_filter: String::new(),
+            site_tag: String::new(),
+            site_sort,
+            last_open: None,
+            route: Route::Home,
+            back_stack: Vec::new(),
+            focus: Focus::new(),
+            pending: None,
+            toast: None,
+            site_idx,
+            home: None,
+            home_load: Load::Idle,
+            list: None,
+            detail: None,
+            search: SearchState::default(),
+            live: LiveState {
+                source_idx: 0,
+                groups: Vec::new(),
+                group_idx: 0,
+                load: Load::Idle,
+            },
+            native,
+            native_path,
+            settings_input: String::new(),
+            player: None,
+            mpv: None,
+            main_hwnd: None,
+            video_hwnd: None,
+            video_visible: false,
+            video_rect_px: (0, 0, 64, 64),
+            last_probe: Instant::now(),
+            fullscreen: false,
+            fs_cursor: None,
+            fs_last_activity: Instant::now(),
+            cast: CastState::default(),
+            hover_hist: None,
+            images: HashMap::new(),
+            started: Instant::now(),
+        };
+        app.load_home();
+        app.start_probe();
+        app
+    }
+
+    pub fn supported_sites(cfg: &crate::config::AppConfig) -> Vec<Site> {
+        cfg.sites
+            .iter()
+            .filter(|s| s.supported && !s.hide)
+            .cloned()
+            .collect()
+    }
+
+    // ───────────── 焦点键 / 返回栈 ─────────────
+
+    fn focus_key(&self) -> String {
+        match &self.route {
+            Route::Home => format!("home:{}:{}", self.site_idx, self.home.is_some()),
+            Route::List => match &self.list {
+                Some(l) => format!("list:{}:{}:{}:{}", l.site_key, l.tid, l.pg, l.data.is_some()),
+                None => "list".to_string(),
+            },
+            Route::Detail => match &self.detail {
+                Some(d) => format!("detail:{}:{}:{}", d.site_key, d.id, d.data.is_some()),
+                None => "detail".to_string(),
+            },
+            // 搜索页：结果流式到达时不重置焦点，只在「开始搜 / 搜完」时重新落地
+            Route::Search => format!("search:{}:{}:{}", self.search.loading, self.search.done, self.search.wd),
+            Route::Live => format!(
+                "live:{}:{}:{}",
+                self.live.source_idx,
+                self.live.group_idx,
+                self.live.groups.len()
+            ),
+            Route::Fav => format!("fav:{}", self.native.favs.len()),
+            Route::Settings => "settings".to_string(),
+        }
+    }
+
+    pub fn toast(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()));
+    }
+
+    fn go(&mut self, r: Route) {
+        if r == self.route {
+            return;
+        }
+        self.back_stack.push(self.route.clone());
+        if self.back_stack.len() > 32 {
+            self.back_stack.remove(0);
+        }
+        self.route = r;
+        self.on_enter_route();
+    }
+
+    fn on_enter_route(&mut self) {
+        match self.route {
+            Route::Home => {
+                if self.home.is_none() && !self.home_load.is_loading() && !self.sites.is_empty() {
+                    self.load_home();
+                }
+            }
+            Route::Live => {
+                let n = self.state.config().lives.len();
+                if self.live.source_idx >= n {
+                    self.live.source_idx = 0;
+                }
+                if n > 0 && self.live.groups.is_empty() && !self.live.load.is_loading() {
+                    self.load_live();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.back_stack.pop() {
+            self.route = prev;
+            self.on_enter_route();
+        } else {
+            self.route = Route::Home;
+        }
+    }
+
+    // ───────────── 数据加载 ─────────────
+
+    fn current_site(&self) -> Option<Site> {
+        self.sites.get(self.site_idx).cloned()
+    }
+
+    fn load_home(&mut self) {
+        let Some(site) = self.current_site() else {
+            self.home = None;
+            self.home_load = Load::Idle;
+            return;
+        };
+        self.home = None;
+        self.home_load = Load::Loading;
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        let key = site.key.clone();
+        self.rt.spawn(async move {
+            let t0 = Instant::now();
+            let res = crate::cms::home(&http, &site).await.map_err(|e| e.msg);
+            let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let _ = tx.send(Msg::Home { site: key, res, ms });
+        });
+    }
+
+    /// 对全部受支持频道做一次并发测速（限流 + 单站超时），结果逐条回传。
+    fn start_probe(&mut self) {
+        self.probe_epoch = self.probe_epoch.wrapping_add(1);
+        let epoch = self.probe_epoch;
+        self.site_probe.clear();
+        self.probe_home.clear();
+        if self.sites.is_empty() {
+            return;
+        }
+        // 当前频道排第一，优先出结果
+        let mut order: Vec<usize> = (0..self.sites.len()).collect();
+        if let Some(pos) = order.iter().position(|&i| i == self.site_idx) {
+            order.remove(pos);
+            order.insert(0, pos);
+        }
+        let queue: Vec<Site> = order.iter().map(|&i| self.sites[i].clone()).collect();
+        for s in &queue {
+            self.site_probe.insert(s.key.clone(), ProbeState::Pending);
+        }
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            use futures::stream::{self, StreamExt};
+            let futs = queue.into_iter().map(|site| {
+                let http = http.clone();
+                async move {
+                    let t0 = Instant::now();
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(PROBE_TIMEOUT_SECS),
+                        crate::cms::home(&http, &site),
+                    )
+                    .await;
+                    let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let out = match res {
+                        Ok(Ok(page)) => Ok((ms, page)),
+                        _ => Err(()),
+                    };
+                    (site.key, out)
+                }
+            });
+            let mut results = Box::pin(stream::iter(futs).buffer_unordered(PROBE_CONCURRENCY));
+            while let Some((key, out)) = results.next().await {
+                if tx.send(Msg::Probe { epoch, key, out }).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn site_probe_of(&self, key: &str) -> ProbeState {
+        self.site_probe
+            .get(key)
+            .copied()
+            .unwrap_or(ProbeState::Pending)
+    }
+
+    /// 测速统计：返回 (已完成数, 可用数, 失败数)。
+    pub fn probe_counts(&self) -> (usize, usize, usize) {
+        let mut done = 0;
+        let mut ok = 0;
+        let mut fail = 0;
+        for s in &self.sites {
+            match self.site_probe.get(&s.key).copied().unwrap_or(ProbeState::Pending) {
+                ProbeState::Ok(_) => {
+                    done += 1;
+                    ok += 1;
+                }
+                ProbeState::Fail => {
+                    done += 1;
+                    fail += 1;
+                }
+                ProbeState::Pending => {}
+            }
+        }
+        (done, ok, fail)
+    }
+
+    fn open_list(&mut self, site_key: String, tid: String, name: String) {
+        let Some(site) = self.sites.iter().find(|s| s.key == site_key).cloned() else {
+            self.toast("该站点不在当前配置中");
+            return;
+        };
+        self.back_stack.push(self.route.clone());
+        self.route = Route::List;
+        self.list = Some(ListState {
+            site_key: site.key.clone(),
+            site_name: site.name.clone(),
+            tid,
+            name,
+            pg: 1,
+            data: None,
+            load: Load::Loading,
+        });
+        self.load_list();
+    }
+
+    fn load_list(&mut self) {
+        let Some(ls) = &self.list else { return };
+        let Some(site) = self.sites.iter().find(|s| s.key == ls.site_key).cloned() else {
+            if let Some(ls) = &mut self.list {
+                ls.load = Load::Err("站点不在当前配置中".to_string());
+            }
+            return;
+        };
+        let (tid, pg) = (ls.tid.clone(), ls.pg);
+        if let Some(ls) = &mut self.list {
+            ls.data = None;
+            ls.load = Load::Loading;
+        }
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        let key = site.key.clone();
+        self.rt.spawn(async move {
+            let res = crate::cms::list(&http, &site, &tid, pg, "")
+                .await
+                .map_err(|e| e.msg);
+            let _ = tx.send(Msg::List {
+                site: key,
+                tid,
+                pg,
+                res,
+            });
+        });
+    }
+
+    fn open_detail(&mut self, site_key: String, id: String) {
+        let Some(site) = self.sites.iter().find(|s| s.key == site_key).cloned() else {
+            self.toast("该站点不在当前配置中，无法打开详情");
+            return;
+        };
+        // 如果是历史记录里的条目，顺带恢复上次的线路/剧集
+        let hist = self
+            .native
+            .history
+            .iter()
+            .find(|h| h.site == site_key && h.id == id)
+            .cloned();
+        if self.route != Route::Detail {
+            self.back_stack.push(self.route.clone());
+        }
+        self.last_open = Some((site_key.clone(), id.clone()));
+        self.route = Route::Detail;
+        self.detail = Some(DetailState {
+            site_key: site.key.clone(),
+            site_name: site.name.clone(),
+            id: id.clone(),
+            data: None,
+            load: Load::Loading,
+            src_idx: hist.as_ref().map(|h| h.src_idx).unwrap_or(0),
+            ep_idx: hist.as_ref().map(|h| h.ep_idx).unwrap_or(0),
+        });
+        self.load_detail();
+    }
+
+    fn load_detail(&mut self) {
+        let Some(d) = &self.detail else { return };
+        let Some(site) = self.sites.iter().find(|s| s.key == d.site_key).cloned() else {
+            if let Some(d) = &mut self.detail {
+                d.load = Load::Err("站点不在当前配置中".to_string());
+            }
+            return;
+        };
+        let id = d.id.clone();
+        if let Some(d) = &mut self.detail {
+            d.data = None;
+            d.load = Load::Loading;
+        }
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        let key = site.key.clone();
+        self.rt.spawn(async move {
+            let res = crate::cms::detail(&http, &site, &id).await.map_err(|e| e.msg);
+            let _ = tx.send(Msg::Detail { site: key, id, res });
+        });
+    }
+
+    fn run_search(&mut self) {
+        let wd = self.search.wd.trim().to_string();
+        if wd.is_empty() {
+            self.toast("请先输入要搜索的片名");
+            return;
+        }
+        self.search.wd = wd.clone();
+        // 每次搜索分配一个递增序号：重复按回车 / 重搜同一关键词时，旧任务迟到的回包一律忽略
+        self.search.seq = self.search.seq.wrapping_add(1);
+        let seq = self.search.seq;
+        if self.route != Route::Search {
+            self.back_stack.push(self.route.clone());
+            if self.back_stack.len() > 32 {
+                self.back_stack.remove(0);
+            }
+            self.route = Route::Search;
+        }
+        // 记住搜索词（最新在前，去重，最多 8 条）
+        self.native.search_hist.retain(|x| x != &wd);
+        self.native.search_hist.insert(0, wd.clone());
+        self.native.search_hist.truncate(8);
+        self.save_native();
+
+        if self.sites.is_empty() {
+            self.search.loading = false;
+            self.search.done = true;
+            self.search.hits.clear();
+            self.search.total = 0;
+            self.search.finished = 0;
+            self.search.failed = 0;
+            self.search.error = "当前配置没有可用站点".to_string();
+            return;
+        }
+        self.search.loading = true;
+        self.search.done = false;
+        self.search.error.clear();
+        self.search.hits.clear();
+        self.search.failed = 0;
+        self.search.finished = 0;
+        let sites: Vec<Site> = self.sites.iter().filter(|s| s.searchable).cloned().collect();
+        let sites = if sites.is_empty() { self.sites.clone() } else { sites };
+        self.search.total = sites.len();
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        let wd2 = wd.clone();
+        self.rt.spawn(async move {
+            use futures::stream::{self, StreamExt};
+            // 逐站流式搜索：先返回的站点先显示，单个站点超时/失败不影响其它站点
+            let wd_done = wd2.clone();
+            let futs = sites.into_iter().map(|s| {
+                let http = http.clone();
+                let wd = wd2.clone();
+                let tx = tx.clone();
+                async move {
+                    let res = match tokio::time::timeout(
+                        Duration::from_secs(SEARCH_TIMEOUT_SECS),
+                        crate::cms::search(&http, &s, &wd),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => Ok(p.items),
+                        Ok(Err(e)) => Err(e.msg),
+                        Err(_) => Err("搜索超时".to_string()),
+                    };
+                    let _ = tx.send(Msg::SearchOne { seq, wd: wd.clone(), key: s.key.clone(), name: s.name.clone(), res });
+                }
+            });
+            let mut stream = Box::pin(stream::iter(futs).buffer_unordered(SEARCH_CONCURRENCY));
+            while stream.next().await.is_some() {}
+            let _ = tx.send(Msg::SearchDone { seq, wd: wd_done });
+        });
+    }
+
+    fn load_live(&mut self) {
+        let lives = self.state.config().lives.clone();
+        if lives.is_empty() {
+            self.live.groups.clear();
+            self.live.load = Load::Idle;
+            return;
+        }
+        if self.live.source_idx >= lives.len() {
+            self.live.source_idx = 0;
+        }
+        let idx = self.live.source_idx;
+        let src = lives[idx].clone();
+        self.live.groups.clear();
+        self.live.load = Load::Loading;
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::live::fetch_groups(&http, &src).await.map_err(|e| e.msg);
+            let _ = tx.send(Msg::Live { idx, res });
+        });
+    }
+
+    fn load_config_input(&mut self) {
+        let txt = self.settings_input.trim().to_string();
+        if txt.is_empty() {
+            self.toast("请输入配置地址或本地路径");
+            return;
+        }
+        if self.cfg_loading {
+            return;
+        }
+        self.cfg_loading = true;
+        let src = ConfigSource::auto(&txt);
+        let state = self.state.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = crate::server::load_and_apply(&state, src)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.msg);
+            let _ = tx.send(Msg::ConfigDone(res));
+        });
+    }
+
+    fn refresh_cfg(&mut self) {
+        let cfg = self.state.config();
+        self.sites = Self::supported_sites(&cfg);
+        self.site_labels = self
+            .sites
+            .iter()
+            .map(|s| sites::split_site_name(&s.name))
+            .collect();
+        let meta = self.state.meta.read().unwrap().clone();
+        self.cfg_label = meta
+            .source
+            .as_ref()
+            .map(|s| s.label())
+            .unwrap_or_default();
+        self.cfg_warning = meta.warning;
+        if self.site_idx >= self.sites.len() {
+            self.site_idx = 0;
+        }
+        // 尽量回到上次使用的站点
+        if let Some(i) = self.sites.iter().position(|s| s.key == self.native.last_site) {
+            self.site_idx = i;
+        }
+        // 清掉失效的列表/详情状态与频道筛选
+        self.list = None;
+        self.detail = None;
+        self.home = None;
+        self.home_load = Load::Idle;
+        self.live.groups.clear();
+        self.live.load = Load::Idle;
+        self.live.source_idx = 0;
+        self.images.clear();
+        self.site_filter.clear();
+        self.site_tag.clear();
+        self.last_open = None;
+        // 频道列表变了：重新测速
+        self.start_probe();
+    }
+
+    // ───────────── 本地数据 ─────────────
+
+    fn save_native(&self) {
+        if let Some(dir) = self.native_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(&self.native) {
+            let _ = std::fs::write(&self.native_path, s);
+        }
+    }
+
+    pub fn is_fav(&self, site: &str, id: &str) -> bool {
+        self.native.favs.iter().any(|f| f.site == site && f.id == id)
+    }
+
+    fn toggle_fav(&mut self, site: &str, id: &str, name: &str, pic: &str, remarks: &str) {
+        if self.is_fav(site, id) {
+            self.native
+                .favs
+                .retain(|f| !(f.site == site && f.id == id));
+            self.toast("已取消收藏");
+        } else {
+            self.native.favs.insert(
+                0,
+                FavItem {
+                    site: site.to_string(),
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    pic: pic.to_string(),
+                    remarks: remarks.to_string(),
+                },
+            );
+            self.toast("已加入收藏");
+        }
+        self.save_native();
+    }
+
+    fn touch_history(
+        &mut self,
+        site: &str,
+        id: &str,
+        name: &str,
+        pic: &str,
+        ep_idx: usize,
+        src_idx: usize,
+    ) {
+        self.native
+            .history
+            .retain(|h| !(h.site == site && h.id == id));
+        self.native.history.insert(
+            0,
+            HistItem {
+                site: site.to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+                pic: pic.to_string(),
+                ep_idx,
+                src_idx,
+                ts: crate::util::now_ts(),
+            },
+        );
+        self.native.history.truncate(30);
+        self.save_native();
+    }
+
+    /// 删除一条观看历史；返回是否真的删掉了。
+    fn drop_history(&mut self, site: &str, id: &str) -> bool {
+        if drop_hist(&mut self.native.history, site, id) {
+            self.save_native();
+            true
+        } else {
+            false
+        }
+    }
+
+    // ───────────── 投屏 ─────────────
+
+    /// 打开投屏面板；还没有设备列表时自动开始扫描。
+    pub fn cast_open(&mut self) {
+        self.cast.open = true;
+        self.cast.err.clear();
+        if self.cast.devices.is_empty() && !self.cast.scanning {
+            self.cast_scan();
+        }
+    }
+
+    pub fn cast_close(&mut self) {
+        self.cast.open = false;
+        self.cast.err.clear();
+    }
+
+    /// 搜索局域网里的投屏设备（后台线程，结果经 Msg::CastScan 回传）。
+    pub fn cast_scan(&mut self) {
+        self.cast.scan_seq = self.cast.scan_seq.wrapping_add(1);
+        let seq = self.cast.scan_seq;
+        self.cast.scanning = true;
+        self.cast.err.clear();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-scan".into())
+            .spawn(move || {
+                let res = crate::dlna::discover(Duration::from_millis(2600));
+                let _ = tx.send(Msg::CastScan { seq, res: Ok(res) });
+            });
+    }
+
+    /// 连接到所选设备并播放当前片源。
+    pub fn cast_connect(&mut self, dev: CastDevice) {
+        if self.cast.busy {
+            return;
+        }
+        let Some(p) = self.player.as_ref() else { return };
+        let url = p.resolved.clone();
+        if url.is_empty() {
+            self.toast("片源地址尚未解析完成，请稍候再投屏");
+            return;
+        }
+        let title = p.title.clone();
+        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        let seq = self.cast.req_seq;
+        self.cast.busy = true;
+        self.cast.err.clear();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-play".into())
+            .spawn(move || {
+                let res = crate::dlna::play(&dev, &url, &title);
+                let _ = tx.send(Msg::CastPlayed { seq, dev, res });
+            });
+    }
+
+    /// 断开投屏：通知设备停止，并让本机从头续播当前集 / 频道。
+    pub fn cast_stop(&mut self) {
+        let Some(dev) = self.cast.active.take() else { return };
+        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        let seq = self.cast.req_seq;
+        self.cast.busy = false;
+        self.cast.err.clear();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-stop".into())
+            .spawn(move || {
+                let res = crate::dlna::stop(&dev);
+                let _ = tx.send(Msg::CastStopped { seq, res });
+            });
+        self.toast("已断开投屏");
+        if self.player.is_some() {
+            player::start_current(self);
+        }
+    }
+
+    /// 正在投屏时，把新片源（换集 / 换线路 / 换台 / 自动连播）同步到设备；返回是否已交给投屏。
+    pub fn cast_play_remote(&mut self, url: &str, title: &str) -> bool {
+        let Some(dev) = self.cast.active.clone() else { return false };
+        if url.trim().is_empty() {
+            return false;
+        }
+        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        let seq = self.cast.req_seq;
+        let (url, title) = (url.to_string(), title.to_string());
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-play".into())
+            .spawn(move || {
+                let res = crate::dlna::play(&dev, &url, &title);
+                let _ = tx.send(Msg::CastPlayed { seq, dev, res });
+            });
+        true
+    }
+
+    /// 关闭播放器时清理投屏：通知设备停止、作废在途请求、关掉面板。
+    pub fn cast_forget(&mut self) {
+        self.cast.open = false;
+        self.cast.busy = false;
+        self.cast.scanning = false;
+        self.cast.err.clear();
+        self.cast.scan_seq = self.cast.scan_seq.wrapping_add(1);
+        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        if let Some(dev) = self.cast.active.take() {
+            let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
+                let _ = crate::dlna::stop(&dev);
+            });
+        }
+    }
+
+    // ───────────── 图片 ─────────────
+
+    pub fn ensure_image(&mut self, url: &str, referer: &str) {
+        if url.trim().is_empty() || self.images.contains_key(url) {
+            return;
+        }
+        self.images.insert(url.to_string(), ImgState::Loading);
+        let http = self.state.http.clone();
+        let tx = self.tx.clone();
+        let u = url.to_string();
+        let referer = referer.to_string();
+        self.rt.spawn(async move {
+            let res = fetch_image(&http, &u, &referer).await;
+            let _ = tx.send(Msg::Image { url: u, res });
+        });
+    }
+
+    pub fn tex(&self, url: &str) -> Option<&egui::TextureHandle> {
+        match self.images.get(url) {
+            Some(ImgState::Ready(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    // ───────────── 消息处理 ─────────────
+
+    fn handle_msg(&mut self, m: Msg, ctx: &egui::Context) {
+        match m {
+            Msg::ConfigDone(res) => {
+                self.cfg_loading = false;
+                match res {
+                    Ok(()) => {
+                        self.refresh_cfg();
+                        self.native.last_site = self
+                            .sites
+                            .get(self.site_idx)
+                            .map(|s| s.key.clone())
+                            .unwrap_or_default();
+                        self.save_native();
+                        self.toast("配置已加载");
+                        self.load_home();
+                    }
+                    Err(e) => {
+                        self.toast(format!("配置加载失败：{}", e));
+                    }
+                }
+            }
+            Msg::Home { site, res, ms } => {
+                let cur = self.current_site().map(|s| s.key).unwrap_or_default();
+                if cur == site {
+                    match res {
+                        Ok(p) => {
+                            self.site_probe.insert(site.clone(), ProbeState::Ok(ms));
+                            self.probe_home.insert(site.clone(), p.clone());
+                            self.home = Some(p);
+                            self.home_load = Load::Done;
+                        }
+                        Err(e) => {
+                            self.home_load = Load::Err(e);
+                        }
+                    }
+                }
+            }
+            Msg::Probe { epoch, key, out } => {
+                if epoch != self.probe_epoch {
+                    return;
+                }
+                match out {
+                    Ok((ms, page)) => {
+                        self.site_probe.insert(key.clone(), ProbeState::Ok(ms));
+                        let cur = self.current_site().map(|s| s.key).unwrap_or_default();
+                        if key == cur && self.home.is_none() {
+                            // 当前频道还没拿到首页：直接用测速时取回的这一份
+                            self.home = Some(page.clone());
+                            self.home_load = Load::Done;
+                        }
+                        self.probe_home.insert(key, page);
+                    }
+                    Err(()) => {
+                        self.site_probe.insert(key, ProbeState::Fail);
+                    }
+                }
+            }
+            Msg::List { site, tid, pg, res } => {
+                let matched = self
+                    .list
+                    .as_ref()
+                    .map(|l| l.site_key == site && l.tid == tid && l.pg == pg)
+                    .unwrap_or(false);
+                if matched {
+                    if let Some(ls) = &mut self.list {
+                        match res {
+                            Ok(p) => {
+                                ls.data = Some(p);
+                                ls.load = Load::Done;
+                            }
+                            Err(e) => ls.load = Load::Err(e),
+                        }
+                    }
+                }
+            }
+            Msg::Detail { site, id, res } => {
+                let matched = self
+                    .detail
+                    .as_ref()
+                    .map(|d| d.site_key == site && d.id == id)
+                    .unwrap_or(false);
+                if matched {
+                    if let Some(d) = &mut self.detail {
+                        match res {
+                            Ok(v) => {
+                                let ns = v.sources.len().max(1);
+                                d.src_idx = d.src_idx.min(ns - 1);
+                                let ne = v
+                                    .sources
+                                    .get(d.src_idx)
+                                    .map(|s| s.episodes.len())
+                                    .unwrap_or(0)
+                                    .max(1);
+                                d.ep_idx = d.ep_idx.min(ne - 1);
+                                d.data = Some(v);
+                                d.load = Load::Done;
+                            }
+                            Err(e) => d.load = Load::Err(e),
+                        }
+                    }
+                }
+            }
+            Msg::SearchOne { seq, wd, key, name, res } => {
+                if self.search.seq == seq && self.search.loading && self.search.wd.trim() == wd.as_str() {
+                    self.search.finished += 1;
+                    match res {
+                        Ok(items) => {
+                            for item in items {
+                                self.search.hits.push(SearchHit {
+                                    site_key: key.clone(),
+                                    site_name: name.clone(),
+                                    item,
+                                });
+                            }
+                        }
+                        Err(_) => self.search.failed += 1,
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            Msg::SearchDone { seq, wd } => {
+                if self.search.seq == seq && self.search.wd.trim() == wd.as_str() {
+                    self.search.loading = false;
+                    self.search.done = true;
+                    let total_sites = self.search.total;
+                    let errs = self.search.failed;
+                    if self.search.hits.is_empty() && errs == total_sites && total_sites > 0 {
+                        self.search.error = "所有站点的搜索都失败了，请检查网络或配置".to_string();
+                    } else if self.search.hits.is_empty() {
+                        self.search.error = "没有找到相关影片".to_string();
+                    }
+                }
+            }
+            Msg::Live { idx, res } => {
+                if self.live.source_idx == idx {
+                    match res {
+                        Ok(g) => {
+                            self.live.groups = g;
+                            self.live.group_idx = 0;
+                            self.live.load = Load::Done;
+                        }
+                        Err(e) => self.live.load = Load::Err(e),
+                    }
+                }
+            }
+            Msg::Resolved { seq, out } => player::on_resolved(self, seq, out),
+            Msg::CastScan { seq, res } => {
+                if seq != self.cast.scan_seq {
+                    return;
+                }
+                self.cast.scanning = false;
+                match res {
+                    Ok(devs) => {
+                        self.cast.devices = devs;
+                        if self.cast.sel >= self.cast.devices.len() {
+                            self.cast.sel = 0;
+                        }
+                    }
+                    Err(e) => self.cast.err = e,
+                }
+                ctx.request_repaint();
+            }
+            Msg::CastPlayed { seq, dev, res } => {
+                if seq != self.cast.req_seq {
+                    return;
+                }
+                self.cast.busy = false;
+                match res {
+                    Ok(()) => {
+                        let was = self
+                            .cast
+                            .active
+                            .as_ref()
+                            .map(|d| d.control_url == dev.control_url)
+                            .unwrap_or(false);
+                        if was {
+                            // 换集 / 换台后的同步投屏：静默成功
+                            self.cast.err.clear();
+                        } else {
+                            self.cast.active = Some(dev.clone());
+                            self.cast.err.clear();
+                            self.cast.open = false;
+                            // 电视接管播放：本机停掉本地播放，界面切到「投屏中」提示
+                            if let Some(m) = &self.mpv {
+                                m.stop();
+                            }
+                            if let Some(p) = self.player.as_mut() {
+                                p.paused = false;
+                                p.time = 0.0;
+                                p.dur = 0.0;
+                            }
+                            self.toast(format!("已投屏到 {}", dev.name));
+                        }
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        let msg = format!("投屏失败：{}", e);
+                        if self.cast.open {
+                            self.cast.err = msg;
+                        } else {
+                            self.cast.err = msg.clone();
+                            self.toast(msg);
+                        }
+                    }
+                }
+            }
+            Msg::CastStopped { seq, res } => {
+                if seq == self.cast.req_seq {
+                    if let Err(e) = res {
+                        self.toast(format!("断开投屏时设备无响应：{}", e));
+                    }
+                }
+            }
+            Msg::Image { url, res } => match res {
+                Ok(ci) => {
+                    if self.images.len() > 420 {
+                        self.images.clear();
+                    }
+                    let tex = ctx.load_texture(&url, ci, egui::TextureOptions::LINEAR);
+                    self.images.insert(url, ImgState::Ready(tex));
+                }
+                Err(_) => {
+                    self.images.insert(url, ImgState::Failed);
+                }
+            },
+            Msg::Mpv(ev) => player::on_mpv_event(self, ev),
+        }
+    }
+
+    // ───────────── 动作分发 ─────────────
+
+    fn do_act(&mut self, act: Act, ctx: &egui::Context) {
+        match act {
+            Act::Go(r) => self.go(r),
+            Act::Back => self.go_back(),
+            Act::PickSite(i) => {
+                if i < self.sites.len() {
+                    let key = self.sites[i].key.clone();
+                    let changed = self.site_idx != i;
+                    self.site_idx = i;
+                    if self.native.last_site != key {
+                        self.native.last_site = key.clone();
+                        self.save_native();
+                    }
+                    if changed || self.home.is_none() {
+                        if let Some(p) = self.probe_home.get(&key).cloned() {
+                            // 测速时已取回首页：直接显示，切频道零等待
+                            self.home = Some(p);
+                            self.home_load = Load::Done;
+                        } else {
+                            self.load_home();
+                        }
+                    }
+                    // 收藏页里点左侧频道：切到该频道的点播首页（以前停在收藏页，点了没反应）
+                    if self.route == Route::Fav {
+                        self.go(Route::Home);
+                    }
+                }
+            }
+            Act::PickSiteTag(t) => {
+                self.site_tag = t;
+            }
+            Act::ToggleSiteSort => {
+                self.site_sort = match self.site_sort {
+                    SortMode::Latency => SortMode::Default,
+                    SortMode::Default => SortMode::Latency,
+                };
+                self.native.sort_latency = self.site_sort == SortMode::Latency;
+                self.save_native();
+            }
+            Act::FocusSiteFilter => {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(ID_SITE_FILTER)));
+                ctx.request_repaint();
+            }
+            Act::ClearSiteFilter => {
+                self.site_filter.clear();
+                self.site_tag.clear();
+            }
+            Act::FocusTopSearch => {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(ID_TOP_SEARCH)));
+                ctx.request_repaint();
+            }
+            Act::ReloadHome => {
+                if let Some(s) = self.current_site() {
+                    self.probe_home.remove(&s.key);
+                }
+                self.load_home();
+            }
+            Act::PickCategory { tid, name } => {
+                if let Some(site) = self.current_site() {
+                    self.open_list(site.key.clone(), tid, name);
+                }
+            }
+            Act::OpenDetail { site, id } => self.open_detail(site, id),
+            Act::ListPage(pg) => {
+                if let Some(ls) = &mut self.list {
+                    ls.pg = pg.max(1);
+                }
+                self.load_list();
+            }
+            Act::DoSearch => {
+                self.run_search();
+            }
+            Act::UseSearchHistory(s) => {
+                self.search.wd = s;
+                self.run_search();
+            }
+            Act::SetTheme(pref) => {
+                self.native.theme = pref;
+                self.save_native();
+                ctx.set_theme(pref.to_egui());
+                ctx.request_repaint();
+            }
+            Act::ToggleTheme => {
+                // 右上角按钮：当前是深色就切浅色，当前是浅色就切深色（写成显式偏好）
+                let next = if ctx.theme() == egui::Theme::Dark {
+                    ThemePref::Light
+                } else {
+                    ThemePref::Dark
+                };
+                self.native.theme = next;
+                self.save_native();
+                ctx.set_theme(next.to_egui());
+                ctx.request_repaint();
+            }
+            Act::RemoveHistory { site, id } => {
+                if self.drop_history(&site, &id) {
+                    self.toast("已删除该观看记录");
+                }
+            }
+            Act::ClearHistory => {
+                if !self.native.history.is_empty() {
+                    self.native.history.clear();
+                    self.save_native();
+                    self.toast("已清空观看历史");
+                }
+            }
+            Act::LiveSource(i) => {
+                let n = self.state.config().lives.len();
+                if i < n && i != self.live.source_idx {
+                    self.live.source_idx = i;
+                    self.load_live();
+                }
+            }
+            Act::LiveGroup(i) => {
+                if i < self.live.groups.len() {
+                    self.live.group_idx = i;
+                }
+            }
+            Act::PlayLive { g, c } => {
+                player::play_live(self, g, c);
+            }
+            Act::DetailSource(i) => {
+                if let Some(d) = &mut self.detail {
+                    if let Some(data) = &d.data {
+                        if i < data.sources.len() {
+                            d.src_idx = i;
+                            let n = data.sources[i].episodes.len();
+                            if d.ep_idx >= n {
+                                d.ep_idx = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            Act::DetailEp(i) => {
+                let mut page = 0usize;
+                let mut n = 0usize;
+                if let Some(d) = self.detail.as_mut() {
+                    page = i;
+                    d.ep_idx = i;
+                    n = d
+                        .data
+                        .as_ref()
+                        .and_then(|v| v.sources.get(d.src_idx))
+                        .map(|s| s.episodes.len())
+                        .unwrap_or(0);
+                }
+                if n > 0 && page < n {
+                    player::play_from_detail(self);
+                }
+            }
+            Act::Favorite => {
+                let info = self.detail.as_ref().and_then(|d| {
+                    d.data.as_ref().map(|v| {
+                        (d.site_key.clone(), d.id.clone(), v.name.clone(), v.pic.clone(), v.remarks.clone())
+                    })
+                });
+                if let Some((s, id, name, pic, remarks)) = info {
+                    self.toggle_fav(&s, &id, &name, &pic, &remarks);
+                }
+            }
+            Act::PlayDetail => {
+                let ok = self
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.data.as_ref())
+                    .map(|v| !v.sources.is_empty())
+                    .unwrap_or(false);
+                if ok {
+                    player::play_from_detail(self);
+                } else {
+                    self.toast("该影片没有可播放线路");
+                }
+            }
+            Act::LoadSettingsConfig => {
+                self.load_config_input();
+            }
+            Act::Retry => self.retry(),
+            Act::NoOp => {}
+        }
+    }
+
+    fn retry(&mut self) {
+        match self.route {
+            Route::Home => self.load_home(),
+            Route::List => self.load_list(),
+            Route::Detail => self.load_detail(),
+            Route::Search => self.run_search(),
+            Route::Live => self.load_live(),
+            _ => {}
+        }
+    }
+
+    // ───────────── 键盘 ─────────────
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.player.is_some() {
+            player::handle_keys(self, ctx);
+            return;
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let is_input = |id: &str| focused == Some(egui::Id::new(id));
+        let typing = is_input(ID_TOP_SEARCH) || is_input(ID_SITE_FILTER) || is_input(ID_SETTINGS_INPUT);
+
+        let (left, right, up, down, enter, esc, back_key, del, space, tab) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::Tab),
+            )
+        });
+
+        if typing {
+            // 筛选框内回车：结束输入并把焦点落到筛选结果的第一条频道（Tab → 输入 → Enter → Enter 即可切台）
+            if enter && is_input(ID_SITE_FILTER) {
+                ctx.memory_mut(|m| {
+                    m.surrender_focus(egui::Id::new(ID_SITE_FILTER));
+                    m.stop_text_input();
+                });
+                let order = sites::channel_order(
+                    &self.sites,
+                    &self.site_labels,
+                    &self.site_probe,
+                    &self.site_filter,
+                    &self.site_tag,
+                    self.site_sort,
+                );
+                if let Some(&first) = order.first() {
+                    self.focus.focus_act(|a| matches!(a, Act::PickSite(i) if *i == first));
+                }
+                ctx.request_repaint();
+                return;
+            }
+            // 输入态：Esc 退出输入（保留已输入文字，交给控件自己处理其余按键）
+            if esc {
+                if let Some(id) = focused {
+                    ctx.memory_mut(|m| {
+                        m.surrender_focus(id);
+                        m.stop_text_input();
+                    });
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        // 直接敲字：非设置页自动聚焦顶部搜索框（0 点击开搜）；设置页自动聚焦配置输入框
+        let typed = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(t) if !t.is_empty() && !t.chars().all(|c| c.is_control())
+                )
+            })
+        });
+        if typed {
+            let id = if self.route == Route::Settings {
+                ID_SETTINGS_INPUT
+            } else {
+                ID_TOP_SEARCH
+            };
+            // 按 "/" 作为「开搜」快捷键：吃掉这个斜杠，只聚焦搜索框、不把它写进输入框
+            if id == ID_TOP_SEARCH {
+                let only_slash = ctx.input(|i| {
+                    let mut any = false;
+                    let mut all_slash = true;
+                    for e in &i.events {
+                        if let egui::Event::Text(t) = e {
+                            any = true;
+                            if t != "/" {
+                                all_slash = false;
+                            }
+                        }
+                    }
+                    any && all_slash
+                });
+                if only_slash {
+                    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/")));
+                }
+            }
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(id)));
+            ctx.request_repaint();
+            return;
+        }
+
+        // Tab：在点播/收藏页一键跳到频道筛选框（1 键直达，不用一路按方向键回到左栏顶部）
+        if tab && matches!(self.route, Route::Home | Route::Fav) {
+            self.pending = Some(Act::FocusSiteFilter);
+            ctx.request_repaint();
+            return;
+        }
+
+        let mut moved = false;
+        // F：主界面同样支持切换全屏（播放器内由 player::handle_keys 处理）
+        if ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            player::set_fullscreen(self, ctx, !self.fullscreen);
+        }
+        if left {
+            moved |= self.focus.move_dir(Dir::Left);
+        }
+        if right {
+            moved |= self.focus.move_dir(Dir::Right);
+        }
+        if up {
+            moved |= self.focus.move_dir(Dir::Up);
+        }
+        if down {
+            moved |= self.focus.move_dir(Dir::Down);
+        }
+        if moved {
+            ctx.request_repaint();
+        }
+
+        if enter || space {
+            if let Some(it) = self.focus.current() {
+                self.pending = Some(it.act);
+            }
+        }
+        if (esc || back_key) && self.route != Route::Home {
+            self.go_back();
+        }
+        if del && self.route == Route::Fav {
+            if let Some(it) = self.focus.current() {
+                if let Act::OpenDetail { site, id } = it.act {
+                    self.native.favs.retain(|f| !(f.site == site && f.id == id));
+                    self.save_native();
+                    self.toast("已移除收藏");
+                }
+            }
+        }
+        // 点播首页：悬停在「继续观看」卡片上，或焦点在该卡片上时，按 Delete 删除这条观看记录
+        if del && self.route == Route::Home {
+            let hover = self
+                .hover_hist
+                .clone()
+                .filter(|(s, i)| self.native.history.iter().any(|h| &h.site == s && &h.id == i));
+            let focused = match self.focus.current() {
+                Some(it) => match it.act {
+                    Act::OpenDetail { site, id }
+                        if self.native.history.iter().any(|h| h.site == site && h.id == id) =>
+                    {
+                        Some((site, id))
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some((site, id)) = hover.or(focused) {
+                if self.drop_history(&site, &id) {
+                    self.toast("已删除该观看记录");
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    // ───────────── 绘制：顶栏 / toast ─────────────
+
+    fn draw_topbar(&mut self, ui: &mut egui::Ui, bar: Rect) {
+        let pal = theme::palette();
+        let p = ui.painter().clone();
+        p.rect_filled(bar, Rounding::ZERO, pal.panel);
+        p.line_segment(
+            [
+                Pos2::new(bar.left(), bar.bottom() - 0.5),
+                Pos2::new(bar.right(), bar.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, pal.line),
+        );
+
+        // 品牌：圆角播放标记 + RustBox（Rust 主文字 + Box 强调色）
+        let mark = Rect::from_min_size(
+            Pos2::new(bar.left() + 20.0, bar.top() + (theme::TOP_H - 28.0) / 2.0),
+            Vec2::new(28.0, 28.0),
+        );
+        p.rect_filled(mark, Rounding::same(8.0), pal.accent);
+        theme::icon_play(&p, mark.center() + Vec2::new(1.0, 0.0), 15.0, pal.accent_text);
+        let bx = mark.right() + 10.0;
+        let by = bar.top() + 14.0;
+        theme::text(&p, Pos2::new(bx, by), "Rust", 22.0, pal.text);
+        let w_rust = theme::text_w("Rust", 22.0);
+        theme::text(&p, Pos2::new(bx + w_rust + 1.0, by), "Box", 22.0, pal.accent);
+
+        // 三个顶层入口（胶囊样式，支持悬停反馈）
+        let on_vod = matches!(
+            self.route,
+            Route::Home | Route::List | Route::Detail | Route::Fav | Route::Search
+        );
+        let tabs: [(&str, Route, bool); 3] = [
+            ("点播", Route::Home, on_vod),
+            ("直播", Route::Live, self.route == Route::Live),
+            ("设置", Route::Settings, self.route == Route::Settings),
+        ];
+        let mut x = bar.left() + 176.0;
+        for (label, r, active) in tabs {
+            let rect = Rect::from_min_size(
+                Pos2::new(x, bar.top() + (theme::TOP_H - 34.0) / 2.0),
+                Vec2::new(78.0, 34.0),
+            );
+            let resp = theme::hit(ui, rect, ("navtab", label));
+            let hov = resp.hovered();
+            let focused = self.focus.push(rect, Act::Go(r.clone()));
+            let fill = if active {
+                pal.accent_deep
+            } else if focused || hov {
+                pal.card_hi
+            } else {
+                Color32::TRANSPARENT
+            };
+            if fill != Color32::TRANSPARENT {
+                p.rect_filled(rect, Rounding::same(theme::R_BTN), fill);
+            }
+            if focused {
+                p.rect_stroke(
+                    rect.expand(1.5),
+                    Rounding::same(theme::R_BTN + 1.5),
+                    Stroke::new(2.5, pal.accent),
+                );
+            }
+            let tc = if active {
+                pal.accent_soft
+            } else if focused || hov {
+                pal.text
+            } else {
+                pal.dim
+            };
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(15.5),
+                tc,
+            );
+            if resp.clicked() {
+                self.pending = Some(Act::Go(r));
+            }
+            x += 86.0;
+        }
+
+        // 右上角：深浅色切换按钮（替代原来的时钟）
+        let tbtn = Rect::from_min_size(
+            Pos2::new(
+                bar.right() - 18.0 - 36.0,
+                bar.top() + (theme::TOP_H - 34.0) / 2.0,
+            ),
+            Vec2::new(36.0, 34.0),
+        );
+        let tresp = theme::hit(ui, tbtn, "top_theme_btn");
+        let thov = tresp.hovered();
+        let tfoc = self.focus.push(tbtn, Act::ToggleTheme);
+        let tbg = if thov || tfoc {
+            p.rect_filled(tbtn, Rounding::same(theme::R_BTN), pal.card_hi);
+            pal.card_hi
+        } else {
+            pal.panel
+        };
+        if tfoc {
+            p.rect_stroke(
+                tbtn.expand(1.5),
+                Rounding::same(theme::R_BTN + 1.5),
+                Stroke::new(2.5, pal.accent),
+            );
+        }
+        if theme::is_dark() {
+            theme::icon_moon(&p, tbtn.center(), 9.5, pal.accent, tbg);
+        } else {
+            theme::icon_sun(&p, tbtn.center(), 9.5, pal.accent);
+        }
+        let tip = if theme::is_dark() {
+            "切换为浅色主题（右键恢复跟随系统）"
+        } else {
+            "切换为深色主题（右键恢复跟随系统）"
+        };
+        let tresp = tresp.on_hover_text(tip);
+        if tresp.clicked() {
+            self.pending = Some(Act::ToggleTheme);
+        }
+        if tresp.secondary_clicked() && self.native.theme != ThemePref::System {
+            self.pending = Some(Act::SetTheme(ThemePref::System));
+            self.toast("外观已设为跟随系统");
+        }
+
+        // 顶部搜索框 + 搜索按钮（位于外观按钮左边）
+        let btn_w = 62.0;
+        let input_w = (bar.width() * 0.30).clamp(190.0, 320.0);
+        let search_right = tbtn.left() - 12.0;
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(search_right - btn_w, bar.top() + 11.0),
+            Vec2::new(btn_w, 36.0),
+        );
+        let input_rect = Rect::from_min_size(
+            Pos2::new(btn_rect.left() - 8.0 - input_w, bar.top() + 11.0),
+            Vec2::new(input_w, 36.0),
+        );
+        theme::icon_search(
+            &p,
+            Pos2::new(input_rect.left() + 18.0, input_rect.center().y),
+            14.0,
+            pal.dim,
+        );
+        let te_id = egui::Id::new(ID_TOP_SEARCH);
+        let resp = ui.put(
+            input_rect,
+            egui::TextEdit::singleline(&mut self.search.wd)
+                .id(te_id)
+                .hint_text("搜索片名，回车搜索")
+                .font(egui::FontId::proportional(14.5))
+                .margin(egui::Margin {
+                    left: 32.0,
+                    right: 10.0,
+                    top: 8.0,
+                    bottom: 8.0,
+                }),
+        );
+        if resp.has_focus() {
+            p.rect_stroke(
+                input_rect.expand(1.5),
+                Rounding::same(theme::R_CHIP + 1.5),
+                Stroke::new(2.0, pal.accent),
+            );
+        }
+        if resp.lost_focus() {
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter {
+                self.pending = Some(Act::DoSearch);
+            }
+        }
+        let s_focus = self.focus.push(input_rect, Act::FocusTopSearch);
+        if s_focus && !resp.has_focus() {
+            p.rect_stroke(
+                input_rect.expand(1.5),
+                Rounding::same(theme::R_CHIP + 1.5),
+                Stroke::new(3.0, pal.accent),
+            );
+        }
+        let bresp = theme::hit(ui, btn_rect, "top_search_btn");
+        let bfoc = self.focus.push(btn_rect, Act::DoSearch);
+        theme::draw_button(&p, btn_rect, bfoc, bresp.hovered(), "搜索", true);
+        if bresp.clicked() {
+            self.pending = Some(Act::DoSearch);
+        }
+    }
+
+    /// toast 当前是否正在显示（全屏播放时控制条据此保持可见，否则 toast 会被视频画面挡住）
+    pub fn toast_visible(&self) -> bool {
+        self.toast
+            .as_ref()
+            .map(|(_, at)| at.elapsed() < Duration::from_millis(2600))
+            .unwrap_or(false)
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some((msg, at)) = self.toast.clone() else {
+            return;
+        };
+        if at.elapsed() > Duration::from_millis(2600) {
+            self.toast = None;
+            return;
+        }
+        let pal = theme::palette();
+        let screen = ctx.screen_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("toast"),
+        ));
+        let w = (msg.chars().map(|c| if c.is_ascii() { 7.5 } else { 15.0 }).sum::<f32>() + 44.0)
+            .clamp(160.0, screen.width() - 80.0);
+        // 全屏播放时 toast 放在底部控制条内（mpv 子窗口盖住了视频区，画在画面区会被挡住）；
+        // 全屏控制条会因 toast 在显示期间保持可见，见 player::draw_player 的 show_ctrl
+        let y = if self.player.is_some() && self.fullscreen {
+            screen.bottom() - 35.0
+        } else {
+            screen.bottom() - 76.0
+        };
+        let rect = Rect::from_center_size(Pos2::new(screen.center().x, y), Vec2::new(w, 40.0));
+        p.rect_filled(rect, Rounding::same(10.0), pal.toast_bg);
+        p.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, pal.accent));
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            &msg,
+            egui::FontId::proportional(15.0),
+            pal.text,
+        );
+    }
+
+    /// 进入新页面（或数据刚到达）时，把焦点落到该页最合适的位置，而不是停在顶栏首个标签。
+    fn apply_landing(&mut self) {
+        let ok = match self.route {
+            Route::Detail => {
+                let ok = self.focus.focus_act(|a| matches!(a, Act::PlayDetail));
+                // 打开详情时保持页面在顶部（封面 / 标题 / 剧集）：剧集很多时「立即播放」在首屏之外，
+                // 这里只把焦点放上去，不自动滚动过去；之后按方向键移动焦点时再正常滚动。
+                self.focus.reveal_next = false;
+                ok
+            }
+            Route::List => {
+                let hit = self
+                    .last_open
+                    .clone()
+                    .map(|(site, id)| {
+                        self.focus.focus_act(|a| {
+                            matches!(a, Act::OpenDetail { site: s, id: i } if *s == site && *i == id)
+                        })
+                    })
+                    .unwrap_or(false);
+                hit || self.focus.focus_act(|a| matches!(a, Act::OpenDetail { .. }))
+            }
+            Route::Fav => {
+                self.focus.focus_act(|a| matches!(a, Act::OpenDetail { .. }))
+                    || self.focus.focus_act(|a| matches!(a, Act::Go(Route::Fav)))
+            }
+            Route::Search => {
+                let hit = self
+                    .last_open
+                    .clone()
+                    .map(|(site, id)| {
+                        self.focus.focus_act(|a| {
+                            matches!(a, Act::OpenDetail { site: s, id: i } if *s == site && *i == id)
+                        })
+                    })
+                    .unwrap_or(false);
+                hit || self.focus.focus_act(|a| matches!(a, Act::OpenDetail { .. }))
+                    || self.focus.focus_act(|a| matches!(a, Act::Back))
+            }
+            Route::Live => self
+                .focus
+                .focus_act(|a| matches!(a, Act::PlayLive { .. }))
+                || self.focus.focus_act(|a| matches!(a, Act::LiveGroup(_))),
+            Route::Home => self
+                .focus
+                .focus_act(|a| matches!(a, Act::PickSite(i) if *i == self.site_idx)),
+            Route::Settings => false,
+        };
+        if !ok {
+            self.focus.skip_tabs();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 主题：egui 已按「偏好 + 系统主题」解析出当前明暗，自绘调色板跟着切换
+        theme::set_dark(ctx.theme() == egui::Theme::Dark);
+
+        // 首次拿到主窗口句柄，创建视频子窗口
+        if self.main_hwnd.is_none() {
+            player::bind_native(self, frame);
+        }
+
+        while let Ok(m) = self.rx.try_recv() {
+            self.handle_msg(m, ctx);
+        }
+
+        player::poll_player(self);
+
+        self.handle_keys(ctx);
+
+        // 记录本帧按键移动后的焦点动作：若本帧列表重排（测速/排序/筛选），绘制后把焦点锚回同一动作
+        let prev_act = self.focus.current().map(|it| it.act.clone());
+        let mut was_entered = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(theme::palette().bg))
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                let (bar, _) =
+                    ui.allocate_exact_size(Vec2::new(full.width(), theme::TOP_H), egui::Sense::hover());
+                let fk = self.focus_key();
+                self.focus.begin(&fk);
+                was_entered = self.focus.entered;
+                self.draw_topbar(ui, bar);
+                let content = ui.available_rect_before_wrap();
+                match self.route.clone() {
+                    Route::Home => self.view_home(ui, content),
+                    Route::List => self.view_list(ui, content),
+                    Route::Detail => self.view_detail(ui, content),
+                    Route::Search => self.view_search(ui, content),
+                    Route::Live => self.view_live(ui, content),
+                    Route::Fav => self.view_fav(ui, content),
+                    Route::Settings => self.view_settings(ui, content),
+                }
+                self.focus.clamp();
+                if self.focus.entered {
+                    self.apply_landing();
+                    self.focus.entered = false;
+                }
+            });
+
+        if !was_entered {
+            if let Some(pa) = prev_act {
+                let same = self
+                    .focus
+                    .items
+                    .get(self.focus.cur)
+                    .map(|it| it.act == pa)
+                    .unwrap_or(false);
+                if !same {
+                    self.focus.reanchor(&pa);
+                }
+            }
+        }
+
+        if self.player.is_some() {
+            if let Some(btn) = player::draw_player(self, ctx) {
+                player::on_btn(self, btn, ctx);
+            }
+        } else if self.video_visible {
+            player::hide_video(self);
+        }
+
+        if let Some(a) = self.pending.take() {
+            self.do_act(a, ctx);
+        }
+
+        self.draw_toast(ctx);
+        self.focus.moved = false;
+        // 测速进行中 / 播放中 / 投屏面板打开时高频重绘（进度条、控制条显隐、搜索动画）；空闲时降频省电
+        let (done, _, _) = self.probe_counts();
+        let busy = self.player.is_some()
+            || done < self.sites.len()
+            || self.video_visible
+            || self.cast.open
+            || self.cast.scanning;
+        ctx.request_repaint_after(Duration::from_millis(if busy { 80 } else { 400 }));
+    }
+}
+
+// ───────────────────────────── 图片抓取 ─────────────────────────────
+
+async fn fetch_image(
+    http: &reqwest::Client,
+    url: &str,
+    referer: &str,
+) -> Result<egui::ColorImage, String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("非 http 图片地址".to_string());
+    }
+    let mut req = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, crate::util::DEFAULT_UA);
+    if !referer.is_empty() {
+        req = req.header(reqwest::header::REFERER, referer);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(10), req.send())
+        .await
+        .map_err(|_| "图片超时".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(15), resp.bytes())
+        .await
+        .map_err(|_| "图片读取超时".to_string())?
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err("图片过大".to_string());
+    }
+    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    let img = if img.width() > 320 || img.height() > 460 {
+        img.thumbnail(320, 460)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hist(site: &str, id: &str) -> HistItem {
+        HistItem {
+            site: site.into(),
+            id: id.into(),
+            name: format!("{}-{}", site, id),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn drop_history_removes_only_matching_item() {
+        let mut h = vec![hist("a", "1"), hist("a", "2"), hist("b", "1")];
+        assert!(drop_hist(&mut h, "a", "1"));
+        assert_eq!(h.len(), 2);
+        assert!(h.iter().all(|x| !(x.site == "a" && x.id == "1")));
+        assert!(h.iter().any(|x| x.site == "b" && x.id == "1"));
+        // 不存在时返回 false 且不改变列表
+        assert!(!drop_hist(&mut h, "a", "1"));
+        assert!(!drop_hist(&mut h, "zzz", "2"));
+        assert_eq!(h.len(), 2);
+        // id 相同但 site 不同不能误删
+        assert!(!drop_hist(&mut h, "b", "2"));
+        assert_eq!(h.len(), 2);
+    }
+}

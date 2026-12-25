@@ -1,0 +1,1955 @@
+//! 各页面绘制：点播（左侧频道栏 + 首页 / 收藏）/ 分类列表 / 详情 / 搜索结果 / 直播 / 设置。
+
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2};
+
+use super::sites::{self, ProbeState, SiteLabel, SortMode};
+use super::theme::{self, Act, Palette, ThemePref};
+use super::{
+    App, DetailState, ListState, Load, Route, SearchHit, ID_SETTINGS_INPUT, ID_SITE_FILTER,
+};
+use crate::cms::VideoItem;
+
+const GAP: f32 = 12.0;
+/// 点播页左侧频道栏宽度
+const SIDE_W: f32 = 272.0;
+/// 窄窗口下的频道栏宽度
+const SIDE_W_MIN: f32 = 230.0;
+
+// ───────────────────────────── 小工具 ─────────────────────────────
+
+fn text_w(s: &str, size: f32) -> f32 {
+    s.chars().map(|c| if c.is_ascii() { size * 0.56 } else { size }).sum()
+}
+
+fn chip_w(label: &str, size: f32, pad: f32, min: f32, max: f32) -> f32 {
+    (text_w(label, size) + pad).clamp(min, max)
+}
+
+fn measure_wrapped(ui: &Ui, text: &str, size: f32, width: f32, max_lines: usize) -> f32 {
+    if text.trim().is_empty() || width < 8.0 {
+        return 0.0;
+    }
+    let mut job = egui::text::LayoutJob::simple(
+        text.trim().to_string(),
+        egui::FontId::proportional(size),
+        theme::palette().text,
+        width,
+    );
+    job.wrap.max_rows = max_lines;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job).size().y
+}
+
+/// 频道响应时间徽标：文字 + 颜色（≤300ms 绿 / ≤900ms 琥珀 / 更慢或失败 红 / 未测 灰）。
+fn probe_badge(pal: &Palette, st: ProbeState) -> (String, Color32) {
+    match st {
+        ProbeState::Pending => ("测速中".to_string(), pal.faint),
+        ProbeState::Fail => ("不可用".to_string(), pal.bad),
+        ProbeState::Ok(ms) => {
+            let c = if ms <= 300 {
+                pal.ok
+            } else if ms <= 900 {
+                pal.warn
+            } else {
+                pal.bad
+            };
+            (format!("{}ms", ms), c)
+        }
+    }
+}
+
+/// 频道头里的响应时间描述。
+fn probe_line(st: ProbeState) -> String {
+    match st {
+        ProbeState::Pending => "测速中…".to_string(),
+        ProbeState::Fail => "响应超时".to_string(),
+        ProbeState::Ok(ms) => format!("响应 {}ms", ms),
+    }
+}
+
+struct Flow {
+    x: f32,
+    y: f32,
+    row_h: f32,
+    x0: f32,
+    max_x: f32,
+    gap: f32,
+}
+
+impl Flow {
+    fn new(x0: f32, y0: f32, max_x: f32, gap: f32) -> Self {
+        Self {
+            x: x0,
+            y: y0,
+            row_h: 0.0,
+            x0,
+            max_x,
+            gap,
+        }
+    }
+    fn place(&mut self, w: f32, h: f32) -> Rect {
+        if self.x > self.x0 && self.x + w > self.max_x {
+            self.x = self.x0;
+            self.y += self.row_h + self.gap;
+            self.row_h = 0.0;
+        }
+        let r = Rect::from_min_size(Pos2::new(self.x, self.y), Vec2::new(w, h));
+        self.x += w + self.gap;
+        self.row_h = self.row_h.max(h);
+        r
+    }
+    fn bottom(&self) -> f32 {
+        self.y + self.row_h
+    }
+}
+
+/// 在 `ui` 里切出一个以 rect 为范围的子 Ui。
+fn scope(ui: &mut Ui, rect: Rect, f: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), f);
+}
+
+/// 点播页双栏划分：返回 (左侧频道栏, 右侧内容区)。
+fn side_layout(area: Rect) -> (Rect, Rect) {
+    let sw = if area.width() < 900.0 {
+        SIDE_W_MIN
+    } else {
+        SIDE_W
+    };
+    let side = Rect::from_min_size(area.min, Vec2::new(sw, area.height()));
+    let main = Rect::from_min_max(Pos2::new(side.right() + 12.0, area.top()), area.max);
+    (side, main)
+}
+
+/// 禁用态按钮（灰底灰字，例如没有上一页 / 下一页）。
+fn draw_disabled_btn(p: &egui::Painter, rect: Rect, label: &str) {
+    let pal = theme::palette();
+    p.rect_filled(rect, Rounding::same(theme::R_BTN), theme::mix(pal.card, pal.bg, 0.4));
+    p.rect_stroke(rect, Rounding::same(theme::R_BTN), Stroke::new(1.0, theme::mix(pal.line, pal.bg, 0.4)));
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        pal.faint,
+    );
+}
+
+impl App {
+    fn section_title(&self, ui: &mut Ui, label: &str) {
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+        theme::section_head(ui.painter(), Pos2::new(r.left(), r.top() + 6.0), label, 15.5);
+    }
+
+    /// 带右侧小按钮的分区标题（如「继续观看 … 清空」）。
+    fn section_title_action(&mut self, ui: &mut Ui, label: &str, btn_label: &str, act: Act, id: &str) {
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+        let bw = chip_w(btn_label, 12.5, 26.0, 52.0, 120.0);
+        let brect = Rect::from_min_size(Pos2::new(r.right() - bw, r.top() + 3.0), Vec2::new(bw, 24.0));
+        theme::section_head(ui.painter(), Pos2::new(r.left(), r.top() + 6.0), label, 15.5);
+        let resp = theme::hit(ui, brect, id);
+        let focused = self.focus.push(brect, act.clone());
+        theme::draw_chip(ui.painter(), brect, focused, resp.hovered(), btn_label, false, 12.5);
+        theme::ensure_visible(ui, brect, focused, self.focus.moved);
+        if resp.clicked() {
+            self.pending = Some(act);
+        }
+    }
+
+    fn draw_loading_or_err(&mut self, ui: &mut Ui, load: &Load, what: &str) {
+        let pal = theme::palette();
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 150.0), Sense::hover());
+        let p = ui.painter().clone();
+        match load {
+            Load::Done => {}
+            Load::Loading | Load::Idle => {
+                let dots = ((self.started.elapsed().as_millis() / 420) % 4) as usize;
+                let s = format!("正在加载{}{}", what, ".".repeat(dots));
+                theme::text_c(&p, r.center(), &s, 16.0, pal.dim);
+            }
+            Load::Err(e) => {
+                let msg = format!("加载{}失败：{}", what, theme::truncate(e, w - 60.0, 15.0));
+                theme::text_c(&p, Pos2::new(r.center().x, r.top() + 36.0), &msg, 15.0, pal.bad);
+                let btn = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 96.0), Vec2::new(140.0, 42.0));
+                let resp = theme::hit(ui, btn, ("retry", what));
+                let focused = self.focus.push(btn, Act::Retry);
+                theme::draw_button(&p, btn, focused, resp.hovered(), "重试", true);
+                if resp.clicked() {
+                    self.pending = Some(Act::Retry);
+                }
+            }
+        }
+    }
+
+    // ───────────── 卡片 ─────────────
+
+    fn draw_item_card(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        focused: bool,
+        hovered: bool,
+        it: &VideoItem,
+        site_badge: &str,
+        referer: &str,
+    ) {
+        let pal = theme::palette();
+        let p = ui.painter().clone();
+        if !focused {
+            theme::soft_shadow(&p, rect, theme::R_CARD);
+        }
+        let hi = focused || hovered;
+        theme::panel_box(&p, rect, if hi { pal.card_hi } else { pal.card }, focused, theme::R_CARD);
+        if !focused {
+            let border = if hovered {
+                theme::mix(pal.line, pal.accent, 0.5)
+            } else {
+                pal.line
+            };
+            p.rect_stroke(rect, Rounding::same(theme::R_CARD), Stroke::new(1.0, border));
+        }
+        let inner_w = rect.width() - 12.0;
+        let poster = Rect::from_min_size(
+            Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+            Vec2::new(inner_w, rect.height() - 56.0),
+        );
+        self.ensure_image(&it.pic, referer);
+        let tex = self.tex(&it.pic).cloned();
+        theme::draw_poster(&p, poster, tex.as_ref(), &it.name);
+
+        if !it.remarks.is_empty() {
+            let rm = crate::util::short(&it.remarks, 10);
+            theme::tag(&p, Pos2::new(poster.right() - 4.0, poster.top() + 6.0), &rm, 11.0, pal.tag_fg);
+        }
+        if !site_badge.is_empty() {
+            theme::tag_left(&p, Pos2::new(poster.left() + 4.0, poster.top() + 6.0), site_badge, 11.0, pal.tag_fg);
+        }
+
+        let title = theme::truncate(&it.name, inner_w, 14.0);
+        theme::text(
+            &p,
+            Pos2::new(rect.left() + 6.0, poster.bottom() + 7.0),
+            &title,
+            14.0,
+            if hi { pal.text } else { pal.card_title },
+        );
+        let sub = if !it.year.is_empty() && !it.type_name.is_empty() {
+            format!("{} · {}", it.type_name, it.year)
+        } else if !it.type_name.is_empty() {
+            it.type_name.clone()
+        } else if !it.year.is_empty() {
+            it.year.clone()
+        } else {
+            it.remarks.clone()
+        };
+        let sub = theme::truncate(&sub, inner_w, 11.5);
+        theme::text(
+            &p,
+            Pos2::new(rect.left() + 6.0, poster.bottom() + 27.0),
+            &sub,
+            11.5,
+            pal.dim,
+        );
+    }
+
+    /// 通用的视频卡片网格（按可用宽度自适应列数）。
+    fn item_grid(
+        &mut self,
+        ui: &mut Ui,
+        items: &[VideoItem],
+        site_key: &str,
+        site_name: &str,
+        referer: &str,
+        badge: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let avail = ui.available_width();
+        let target_w = 168.0;
+        let cols = (((avail + GAP) / (target_w + GAP)).floor() as usize).max(1);
+        let cw = ((avail - GAP * (cols - 1) as f32) / cols as f32).floor().max(110.0);
+        let poster_h = (cw * 1.36).round();
+        let card_h = poster_h + 52.0;
+        let badge_txt = crate::util::short(site_name, 8);
+        for row in items.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for it in row {
+                    let act = Act::OpenDetail {
+                        site: site_key.to_string(),
+                        id: it.id.clone(),
+                    };
+                    let (rect, resp, focused) =
+                        theme::focus_cell(ui, &mut self.focus, Vec2::new(cw, card_h), act.clone());
+                    let hovered = resp.hovered();
+                    if resp.clicked() {
+                        self.pending = Some(act);
+                    }
+                    theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                    let b = if badge { badge_txt.as_str() } else { "" };
+                    self.draw_item_card(ui, rect, focused, hovered, it, b, referer);
+                }
+            });
+        }
+    }
+
+    fn hit_grid(&mut self, ui: &mut Ui, hits: &[SearchHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let avail = ui.available_width();
+        let target_w = 168.0;
+        let cols = (((avail + GAP) / (target_w + GAP)).floor() as usize).max(1);
+        let cw = ((avail - GAP * (cols - 1) as f32) / cols as f32).floor().max(110.0);
+        let poster_h = (cw * 1.36).round();
+        let card_h = poster_h + 52.0;
+        for row in hits.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for h in row {
+                    let act = Act::OpenDetail {
+                        site: h.site_key.clone(),
+                        id: h.item.id.clone(),
+                    };
+                    let (rect, resp, focused) =
+                        theme::focus_cell(ui, &mut self.focus, Vec2::new(cw, card_h), act.clone());
+                    let hovered = resp.hovered();
+                    if resp.clicked() {
+                        self.pending = Some(act);
+                    }
+                    theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                    let referer = self
+                        .sites
+                        .iter()
+                        .find(|s| s.key == h.site_key)
+                        .map(|s| crate::util::origin_of(&s.api))
+                        .unwrap_or_default();
+                    let badge = crate::util::short(&h.site_name, 8);
+                    let item = h.item.clone();
+                    self.draw_item_card(ui, rect, focused, hovered, &item, &badge, &referer);
+                }
+            });
+        }
+    }
+
+    // ───────────── 点播左侧频道栏 ─────────────
+
+    /// 左侧栏外框 + 标题 + 筛选框 + 标签筛选 + 排序 / 测速状态 + 频道列表。
+    fn draw_channel_side(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let p = ui.painter().clone();
+        theme::soft_shadow(&p, rect, theme::R_PANEL);
+        theme::panel_box(&p, rect, pal.panel, false, theme::R_PANEL);
+        p.rect_stroke(rect, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+
+        let inner = rect.shrink2(Vec2::new(12.0, 11.0));
+        let x0 = inner.left();
+        let w = inner.width();
+        let mut y = inner.top();
+
+        // 标题行（筛选生效时显示 “匹配数 / 总数”）
+        let total_sites = self.sites.len();
+        let matched = sites::channel_order(
+            &self.sites,
+            &self.site_labels,
+            &self.site_probe,
+            &self.site_filter,
+            &self.site_tag,
+            self.site_sort,
+        )
+        .len();
+        let count_txt = if matched == total_sites {
+            format!("{} 个", total_sites)
+        } else {
+            format!("{} / {} 个", matched, total_sites)
+        };
+        theme::section_head(&p, Pos2::new(x0, y + 1.0), "点播频道", 15.5);
+        p.text(
+            Pos2::new(x0 + w - 2.0, y + 5.0),
+            Align2::RIGHT_TOP,
+            count_txt,
+            egui::FontId::proportional(12.5),
+            pal.dim,
+        );
+        y += 30.0;
+
+        // 文本筛选框（左侧带放大镜图标）
+        let filter_rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 34.0));
+        theme::icon_search(&p, Pos2::new(filter_rect.left() + 16.0, filter_rect.center().y), 13.0, pal.dim);
+        let fid = egui::Id::new(ID_SITE_FILTER);
+        let resp = ui.put(
+            filter_rect,
+            egui::TextEdit::singleline(&mut self.site_filter)
+                .id(fid)
+                .hint_text("筛选频道（名称 / 标签）")
+                .font(egui::FontId::proportional(13.0))
+                .margin(egui::Margin {
+                    left: 31.0,
+                    right: 8.0,
+                    top: 7.0,
+                    bottom: 7.0,
+                }),
+        );
+        if resp.has_focus() {
+            p.rect_stroke(
+                filter_rect.expand(1.5),
+                Rounding::same(theme::R_CHIP + 1.5),
+                Stroke::new(2.0, pal.accent),
+            );
+        }
+        let ffoc = self.focus.push(filter_rect, Act::FocusSiteFilter);
+        if ffoc && !resp.has_focus() {
+            p.rect_stroke(
+                filter_rect.expand(1.5),
+                Rounding::same(theme::R_CHIP + 1.5),
+                Stroke::new(2.5, pal.accent),
+            );
+        }
+        y += 34.0 + 8.0;
+
+        // 标签筛选（单行横向滚动）
+        let tags = sites::tags_of(&self.site_labels);
+        let tag_row = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 26.0));
+        let cur_tag = self.site_tag.clone();
+        let moved = self.focus.moved;
+        scope(ui, tag_row, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("rb_site_tags")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                        let mut items: Vec<(String, String)> = vec![("全部".to_string(), String::new())];
+                        for t in tags.iter() {
+                            items.push((t.clone(), t.clone()));
+                        }
+                        for (label, tag) in items {
+                            let w = chip_w(&label, 12.5, 24.0, 42.0, 132.0);
+                            let act = Act::PickSiteTag(tag.clone());
+                            let (r, resp, focused) =
+                                theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 26.0), act.clone());
+                            if resp.clicked() {
+                                self.pending = Some(act);
+                            }
+                            theme::draw_chip(ui.painter(), r, focused, resp.hovered(), &label, tag == cur_tag, 12.5);
+                            theme::ensure_visible(ui, r, focused, moved);
+                        }
+                    });
+                });
+        });
+        y += 26.0 + 8.0;
+
+        // 排序切换 + 测速进度
+        let sort_label = match self.site_sort {
+            SortMode::Latency => "排序：响应时间 ↑",
+            SortMode::Default => "排序：默认顺序",
+        };
+        let srect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(138.0, 28.0));
+        let sresp = theme::hit(ui, srect, "rb_site_sort");
+        let sfoc = self.focus.push(srect, Act::ToggleSiteSort);
+        theme::draw_chip(&p, srect, sfoc, sresp.hovered(), sort_label, self.site_sort == SortMode::Latency, 12.5);
+        if sresp.clicked() {
+            self.pending = Some(Act::ToggleSiteSort);
+        }
+        let (done, ok, _fail) = self.probe_counts();
+        let total = self.sites.len();
+        let ptxt = if total > 0 && done >= total {
+            format!("测速完成 {} 可用", ok)
+        } else {
+            format!("测速中 {}/{}", done, total)
+        };
+        p.text(
+            Pos2::new(x0 + w - 2.0, srect.center().y),
+            Align2::RIGHT_CENTER,
+            &ptxt,
+            egui::FontId::proportional(11.5),
+            pal.faint,
+        );
+        y += 28.0 + 8.0;
+
+        // 频道列表
+        let list_rect = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x0 + w, inner.bottom()));
+        if list_rect.height() > 20.0 {
+            self.draw_channel_list(ui, list_rect);
+        }
+    }
+
+    fn draw_channel_list(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let order = sites::channel_order(
+            &self.sites,
+            &self.site_labels,
+            &self.site_probe,
+            &self.site_filter,
+            &self.site_tag,
+            self.site_sort,
+        );
+        let show_fav = self.site_filter.trim().is_empty() && self.site_tag.is_empty();
+        let moved = self.focus.moved;
+        let entered = self.focus.entered;
+        scope(ui, rect, |ui| {
+            egui::ScrollArea::vertical()
+                // 筛选词 / 标签 / 排序变化时换一个滚动状态：列表回到顶部，不会停在旧偏移处
+                .id_salt((
+                    "rb_site_list",
+                    self.site_filter.trim().to_lowercase(),
+                    self.site_tag.clone(),
+                    self.site_sort == SortMode::Latency,
+                ))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
+                    if show_fav {
+                        let act = Act::Go(Route::Fav);
+                        let (r, resp, focused) = theme::focus_cell(
+                            ui,
+                            &mut self.focus,
+                            Vec2::new(ui.available_width(), 40.0),
+                            act.clone(),
+                        );
+                        let hovered = resp.hovered();
+                        if resp.clicked() {
+                            self.pending = Some(act);
+                        }
+                        let active = self.route == Route::Fav;
+                        theme::ensure_visible(ui, r, focused || (active && entered), moved || entered);
+                        self.draw_fav_row(ui, r, focused, hovered, active);
+                    }
+                    if order.is_empty() {
+                        let w = ui.available_width();
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 108.0), Sense::hover());
+                        ui.painter().text(
+                            Pos2::new(r.center().x, r.top() + 10.0),
+                            Align2::CENTER_TOP,
+                            "没有匹配的频道",
+                            egui::FontId::proportional(13.5),
+                            pal.dim,
+                        );
+                        let btn = Rect::from_center_size(
+                            Pos2::new(r.center().x, r.top() + 64.0),
+                            Vec2::new(144.0f32.min(w), 36.0),
+                        );
+                        let resp = theme::hit(ui, btn, "rb_clear_filter");
+                        let f = self.focus.push(btn, Act::ClearSiteFilter);
+                        theme::draw_button(ui.painter(), btn, f, resp.hovered(), "清空筛选条件", false);
+                        theme::ensure_visible(ui, btn, f, moved || entered);
+                        if resp.clicked() {
+                            self.pending = Some(Act::ClearSiteFilter);
+                        }
+                    }
+                    for i in order {
+                        let key = self.sites[i].key.clone();
+                        let probe = self.site_probe_of(&key);
+                        let label = self.site_labels.get(i).cloned().unwrap_or_default();
+                        let act = Act::PickSite(i);
+                        let (r, resp, focused) = theme::focus_cell(
+                            ui,
+                            &mut self.focus,
+                            Vec2::new(ui.available_width(), 48.0),
+                            act.clone(),
+                        );
+                        let hovered = resp.hovered();
+                        if resp.clicked() {
+                            self.pending = Some(act);
+                        }
+                        let active = i == self.site_idx && self.route == Route::Home;
+                        theme::ensure_visible(ui, r, focused || (active && entered), moved || entered);
+                        self.draw_channel_row(ui, r, focused, hovered, active, &label, probe);
+                    }
+                });
+        });
+    }
+
+    fn draw_fav_row(&self, ui: &Ui, r: Rect, focused: bool, hovered: bool, active: bool) {
+        let pal = theme::palette();
+        let p = ui.painter();
+        let radius = theme::R_CHIP;
+        if active {
+            p.rect_filled(r, Rounding::same(radius), pal.accent_deep);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(r.left() + 1.0, r.center().y - 10.0), Vec2::new(3.0, 20.0)),
+                Rounding::same(1.5),
+                pal.accent,
+            );
+        } else if focused || hovered {
+            p.rect_filled(r, Rounding::same(radius), pal.card_hi);
+        }
+        if focused {
+            p.rect_stroke(r.expand(1.0), Rounding::same(radius + 1.0), Stroke::new(2.5, pal.accent));
+        }
+        p.text(
+            Pos2::new(r.left() + 28.0, r.center().y),
+            Align2::CENTER_CENTER,
+            "★",
+            egui::FontId::proportional(17.0),
+            pal.accent,
+        );
+        let tc = if active {
+            pal.accent_soft
+        } else if focused || hovered {
+            pal.text
+        } else {
+            pal.chip_text
+        };
+        p.text(
+            Pos2::new(r.left() + 64.0, r.center().y),
+            Align2::LEFT_CENTER,
+            "收藏夹",
+            egui::FontId::proportional(14.0),
+            tc,
+        );
+        p.text(
+            Pos2::new(r.right() - 10.0, r.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{} 部", self.native.favs.len()),
+            egui::FontId::proportional(11.5),
+            pal.dim,
+        );
+    }
+
+    fn draw_channel_row(
+        &self,
+        ui: &Ui,
+        r: Rect,
+        focused: bool,
+        hovered: bool,
+        active: bool,
+        label: &SiteLabel,
+        probe: ProbeState,
+    ) {
+        let pal = theme::palette();
+        let p = ui.painter();
+        let radius = theme::R_CHIP;
+        if active {
+            p.rect_filled(r, Rounding::same(radius), pal.accent_deep);
+            // 当前频道：左侧强调竖条，一眼可辨
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(r.left() + 1.0, r.center().y - 11.0), Vec2::new(3.0, 22.0)),
+                Rounding::same(1.5),
+                pal.accent,
+            );
+        } else if focused || hovered {
+            p.rect_filled(r, Rounding::same(radius), pal.card_hi);
+        }
+        if focused {
+            p.rect_stroke(r.expand(1.0), Rounding::same(radius + 1.0), Stroke::new(2.5, pal.accent));
+        }
+        // 左：状态圆点 + 响应时间
+        let (badge, bcol) = probe_badge(&pal, probe);
+        p.circle_filled(Pos2::new(r.left() + 20.0, r.center().y), 3.0, bcol);
+        p.text(
+            Pos2::new(r.left() + 28.0, r.center().y),
+            Align2::LEFT_CENTER,
+            &badge,
+            egui::FontId::proportional(11.5),
+            bcol,
+        );
+        // 右：名称（+ 标签）
+        let tx = r.left() + 78.0;
+        let tw = (r.width() - 78.0 - 10.0).max(40.0);
+        let tc = if active {
+            pal.accent_soft
+        } else if focused || hovered {
+            pal.text
+        } else {
+            pal.chip_text
+        };
+        let name = theme::truncate(&label.name, tw, 14.0);
+        if label.tag.is_empty() {
+            p.text(
+                Pos2::new(tx, r.center().y),
+                Align2::LEFT_CENTER,
+                &name,
+                egui::FontId::proportional(14.0),
+                tc,
+            );
+        } else {
+            p.text(
+                Pos2::new(tx, r.top() + 7.0),
+                Align2::LEFT_TOP,
+                &name,
+                egui::FontId::proportional(14.0),
+                tc,
+            );
+            let tag = theme::truncate(&format!("#{}", sites::clean_tag(&label.tag)), tw, 11.0);
+            p.text(
+                Pos2::new(tx, r.top() + 27.0),
+                Align2::LEFT_TOP,
+                &tag,
+                egui::FontId::proportional(11.0),
+                if active { pal.accent_soft } else { pal.dim },
+            );
+        }
+    }
+
+    // ───────────── 点播首页 ─────────────
+
+    pub fn view_home(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        // 每帧重新统计鼠标悬停的历史卡片（供 Delete 键删除）
+        self.hover_hist = None;
+        if self.sites.is_empty() {
+            // 没有任何可用频道：整页引导去设置
+            let card = Rect::from_center_size(area.center(), Vec2::new(600.0, 236.0));
+            let p = ui.painter().clone();
+            theme::soft_shadow(&p, card, theme::R_PANEL);
+            theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
+            p.rect_stroke(card, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+            theme::text_c(
+                &p,
+                Pos2::new(card.center().x, card.top() + 58.0),
+                "当前配置里没有可用的点播频道",
+                20.0,
+                pal.text,
+            );
+            theme::text_c(
+                &p,
+                Pos2::new(card.center().x, card.top() + 96.0),
+                "在「设置」里粘贴 TVBox 订阅地址或苹果 CMS 接口地址即可开始使用",
+                14.0,
+                pal.dim,
+            );
+            let btn = Rect::from_center_size(Pos2::new(card.center().x, card.bottom() - 54.0), Vec2::new(210.0, 46.0));
+            let resp = theme::hit(ui, btn, "go_settings");
+            let focused = self.focus.push(btn, Act::Go(Route::Settings));
+            theme::draw_button(&p, btn, focused, resp.hovered(), "去设置加载配置", true);
+            if resp.clicked() {
+                self.pending = Some(Act::Go(Route::Settings));
+            }
+            return;
+        }
+
+        let (side, main) = side_layout(area);
+        self.draw_channel_side(ui, side);
+
+        scope(ui, main, |ui| {
+            let pal = theme::palette();
+            let p = ui.painter().clone();
+
+            // 频道头：名称 + 标签 / 响应时间 + 刷新
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+            let btn = Rect::from_min_size(Pos2::new(head.right() - 78.0, head.top() + 4.0), Vec2::new(78.0, 34.0));
+            let bresp = theme::hit(ui, btn, "rb_home_refresh");
+            let bfoc = self.focus.push(btn, Act::ReloadHome);
+            theme::draw_button(&p, btn, bfoc, bresp.hovered(), "刷新", false);
+            if bresp.clicked() {
+                self.pending = Some(Act::ReloadHome);
+            }
+
+            let label = self.site_labels.get(self.site_idx).cloned().unwrap_or_default();
+            let key = self.current_site().map(|s| s.key).unwrap_or_default();
+            let probe = self.site_probe_of(&key);
+            let mut parts: Vec<String> = Vec::new();
+            if !label.tag.is_empty() {
+                parts.push(format!("#{}", sites::clean_tag(&label.tag)));
+            }
+            parts.push(probe_line(probe));
+            let info = parts.join(" · ");
+            p.text(
+                Pos2::new(head.right() - 78.0 - 14.0, head.center().y),
+                Align2::RIGHT_CENTER,
+                &theme::truncate(&info, 230.0, 12.5),
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+            let title_w = (head.width() - 78.0 - 14.0 - 230.0 - 8.0).max(120.0);
+            p.text(
+                Pos2::new(head.left(), head.top() + 6.0),
+                Align2::LEFT_TOP,
+                &theme::truncate(&label.name, title_w, 20.0),
+                egui::FontId::proportional(20.0),
+                pal.text,
+            );
+
+            let referer = self
+                .sites
+                .get(self.site_idx)
+                .map(|s| crate::util::origin_of(&s.api))
+                .unwrap_or_default();
+            let site_key = key.clone();
+            let site_name = label.name.clone();
+            let max_h = ui.available_height();
+
+            egui::ScrollArea::vertical()
+                .id_salt(("home_scroll", self.site_idx))
+                .max_height(max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match self.home_load.clone() {
+                        Load::Idle | Load::Loading => {
+                            self.draw_loading_or_err(ui, &Load::Loading, "首页");
+                            return;
+                        }
+                        Load::Err(e) => {
+                            self.draw_loading_or_err(ui, &Load::Err(e), "首页");
+                            return;
+                        }
+                        Load::Done => {}
+                    }
+                    let Some(home) = self.home.clone() else { return };
+
+                    // 继续观看（支持逐条删除 + 清空）
+                    let hist: Vec<_> = self.native.history.iter().take(10).cloned().collect();
+                    if !hist.is_empty() {
+                        self.section_title_action(ui, "继续观看", "清空", Act::ClearHistory, "hist_clear");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
+                            for h in hist.iter() {
+                                let act = Act::OpenDetail {
+                                    site: h.site.clone(),
+                                    id: h.id.clone(),
+                                };
+                                let (rect, resp, focused) = theme::focus_cell(
+                                    ui,
+                                    &mut self.focus,
+                                    Vec2::new(246.0, 106.0),
+                                    act.clone(),
+                                );
+                                let hovered = resp.hovered();
+                                if hovered {
+                                    self.hover_hist = Some((h.site.clone(), h.id.clone()));
+                                }
+                                // 卡片右上角的删除按钮（悬停变红）
+                                let del_r = Rect::from_min_size(
+                                    Pos2::new(rect.right() - 28.0, rect.top() + 7.0),
+                                    Vec2::new(22.0, 22.0),
+                                );
+                                let dresp = theme::hit(ui, del_r, ("hist_del", h.site.as_str(), h.id.as_str()))
+                                    .on_hover_text("删除这条观看记录（选中卡片按 Delete 也可删除）");
+                                if dresp.clicked() {
+                                    self.pending = Some(Act::RemoveHistory {
+                                        site: h.site.clone(),
+                                        id: h.id.clone(),
+                                    });
+                                } else if resp.clicked() {
+                                    self.pending = Some(act);
+                                }
+                                theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                                let p = ui.painter().clone();
+                                if !focused {
+                                    theme::soft_shadow(&p, rect, theme::R_CARD);
+                                }
+                                let hi = focused || hovered;
+                                theme::panel_box(
+                                    &p,
+                                    rect,
+                                    if hi { pal.card_hi } else { pal.card },
+                                    focused,
+                                    theme::R_CARD,
+                                );
+                                if !focused {
+                                    let border = if hovered {
+                                        theme::mix(pal.line, pal.accent, 0.5)
+                                    } else {
+                                        pal.line
+                                    };
+                                    p.rect_stroke(rect, Rounding::same(theme::R_CARD), Stroke::new(1.0, border));
+                                }
+                                let poster = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 8.0, rect.top() + 10.0),
+                                    Vec2::new(58.0, 86.0),
+                                );
+                                let h_referer = self
+                                    .sites
+                                    .iter()
+                                    .find(|s| s.key == h.site)
+                                    .map(|s| crate::util::origin_of(&s.api))
+                                    .unwrap_or_default();
+                                self.ensure_image(&h.pic, &h_referer);
+                                let tex = self.tex(&h.pic).cloned();
+                                theme::draw_poster(&p, poster, tex.as_ref(), &h.name);
+                                let tx = poster.right() + 10.0;
+                                let tw = (rect.right() - 10.0 - tx).max(40.0);
+                                let name = theme::truncate(&h.name, tw, 14.5);
+                                theme::text(&p, Pos2::new(tx, rect.top() + 16.0), &name, 14.5, pal.text);
+                                let sub = format!("看到第 {} 集 · 点击继续", h.ep_idx + 1);
+                                theme::text(
+                                    &p,
+                                    Pos2::new(tx, rect.top() + 42.0),
+                                    &theme::truncate(&sub, tw, 12.0),
+                                    12.0,
+                                    pal.dim,
+                                );
+                                // 删除按钮图标
+                                let dc = del_r.center();
+                                let dhov = dresp.hovered();
+                                p.circle_filled(
+                                    dc,
+                                    11.0,
+                                    if dhov {
+                                        pal.bad
+                                    } else {
+                                        theme::mix(pal.card, pal.text, 0.10)
+                                    },
+                                );
+                                theme::icon_close(
+                                    &p,
+                                    dc,
+                                    10.0,
+                                    if dhov { Color32::WHITE } else { pal.dim },
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
+
+                    // 分类
+                    if !home.categories.is_empty() {
+                        self.section_title(ui, "分类");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            for c in home.categories.iter() {
+                                let w = chip_w(&c.name, 14.5, 34.0, 92.0, 200.0);
+                                let act = Act::PickCategory {
+                                    tid: c.id.clone(),
+                                    name: c.name.clone(),
+                                };
+                                let (rect, resp, focused) = theme::focus_cell(
+                                    ui,
+                                    &mut self.focus,
+                                    Vec2::new(w, 40.0),
+                                    act.clone(),
+                                );
+                                theme::draw_chip(ui.painter(), rect, focused, resp.hovered(), &c.name, false, 14.5);
+                                theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                                if resp.clicked() {
+                                    self.pending = Some(act);
+                                }
+                            }
+                        });
+                    }
+
+                    // 推荐（部分站点首页直接返回影片）
+                    if !home.items.is_empty() {
+                        self.section_title(ui, "推荐");
+                        self.item_grid(ui, &home.items, &site_key, &site_name, &referer, false);
+                    }
+
+                    if home.categories.is_empty() && home.items.is_empty() {
+                        let w = ui.available_width();
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 120.0), Sense::hover());
+                        theme::text_c(
+                            ui.painter(),
+                            r.center(),
+                            "这个站点没有返回任何内容，试试左侧其他频道",
+                            15.0,
+                            pal.dim,
+                        );
+                    }
+                    ui.add_space(14.0);
+                });
+        });
+    }
+
+    // ───────────── 收藏（点播子视图，保留左侧频道栏） ─────────────
+
+    pub fn view_fav(&mut self, ui: &mut Ui, rect: Rect) {
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        let main = if self.sites.is_empty() {
+            area
+        } else {
+            let (side, main) = side_layout(area);
+            self.draw_channel_side(ui, side);
+            main
+        };
+        scope(ui, main, |ui| {
+            let pal = theme::palette();
+            let p = ui.painter().clone();
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+            let title = format!("我的收藏（{}）", self.native.favs.len());
+            p.text(
+                Pos2::new(head.left(), head.top() + 6.0),
+                Align2::LEFT_TOP,
+                &title,
+                egui::FontId::proportional(20.0),
+                pal.text,
+            );
+            if !self.native.favs.is_empty() {
+                p.text(
+                    Pos2::new(head.right(), head.center().y),
+                    Align2::RIGHT_CENTER,
+                    "选中后按 Delete 可移除",
+                    egui::FontId::proportional(12.5),
+                    pal.dim,
+                );
+            }
+            if self.native.favs.is_empty() {
+                let avail = ui.available_rect_before_wrap();
+                let card = Rect::from_center_size(avail.center(), Vec2::new(580.0f32.min(avail.width()), 156.0));
+                theme::soft_shadow(&p, card, theme::R_PANEL);
+                theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
+                p.rect_stroke(card, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+                theme::text_c(
+                    &p,
+                    Pos2::new(card.center().x, card.center().y - 20.0),
+                    "还没有收藏",
+                    18.0,
+                    pal.text,
+                );
+                theme::text_c(
+                    &p,
+                    Pos2::new(card.center().x, card.center().y + 18.0),
+                    "在影片详情页点「☆ 收藏」即可加入；选中后按 Delete 可移除",
+                    13.5,
+                    pal.dim,
+                );
+                return;
+            }
+            let hits: Vec<SearchHit> = self
+                .native
+                .favs
+                .iter()
+                .map(|f| SearchHit {
+                    site_key: f.site.clone(),
+                    site_name: self
+                        .sites
+                        .iter()
+                        .find(|s| s.key == f.site)
+                        .map(|s| self.site_labels.get(self.sites.iter().position(|x| x.key == s.key).unwrap_or(0)).map(|l| l.name.clone()).unwrap_or_else(|| s.name.clone()))
+                        .unwrap_or_else(|| f.site.clone()),
+                    item: VideoItem {
+                        id: f.id.clone(),
+                        name: f.name.clone(),
+                        pic: f.pic.clone(),
+                        remarks: f.remarks.clone(),
+                        year: String::new(),
+                        type_name: String::new(),
+                        score: String::new(),
+                    },
+                })
+                .collect();
+            let max_h = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("fav_scroll")
+                .max_height(max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.hit_grid(ui, &hits);
+                    ui.add_space(12.0);
+                });
+        });
+    }
+
+    // ───────────── 分类列表 ─────────────
+
+    pub fn view_list(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        scope(ui, area, |ui| {
+            let Some(st): Option<ListState> = self.list.clone() else {
+                return;
+            };
+            let referer = self
+                .sites
+                .iter()
+                .find(|s| s.key == st.site_key)
+                .map(|s| crate::util::origin_of(&s.api))
+                .unwrap_or_default();
+
+            // 头部：返回 + 标题
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
+            let p = ui.painter().clone();
+            let back = Rect::from_min_size(head.min, Vec2::new(82.0, 36.0));
+            let resp = theme::hit(ui, back, "list_back");
+            let focused = self.focus.push(back, Act::Back);
+            theme::draw_button(&p, back, focused, resp.hovered(), "‹ 返回", false);
+            if resp.clicked() {
+                self.pending = Some(Act::Back);
+            }
+            let title = format!("{}  ·  {}", st.name, st.site_name);
+            theme::text(
+                &p,
+                Pos2::new(back.right() + 14.0, head.top() + 5.0),
+                &theme::truncate(&title, head.width() - 120.0, 19.0),
+                19.0,
+                pal.text,
+            );
+
+            let footer_h = 54.0;
+            let scroll_h = (ui.available_height() - footer_h).max(120.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("list_scroll", st.site_key.clone(), st.tid.clone(), st.pg))
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match st.load.clone() {
+                        Load::Idle | Load::Loading => {
+                            self.draw_loading_or_err(ui, &Load::Loading, "列表");
+                            return;
+                        }
+                        Load::Err(e) => {
+                            self.draw_loading_or_err(ui, &Load::Err(e), "列表");
+                            return;
+                        }
+                        Load::Done => {}
+                    }
+                    let Some(data) = st.data.as_ref() else { return };
+                    if data.items.is_empty() {
+                        let w = ui.available_width();
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 120.0), Sense::hover());
+                        theme::text_c(ui.painter(), r.center(), "这一页没有内容", 15.0, pal.dim);
+                    } else {
+                        self.item_grid(ui, &data.items, &st.site_key, &st.site_name, &referer, false);
+                    }
+                    ui.add_space(12.0);
+                });
+
+            // 分页
+            let (foot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), footer_h), Sense::hover());
+            let pc = st.data.as_ref().map(|d| d.pagecount).unwrap_or(0);
+            let pg = st.pg;
+            let total_w = 420.0_f32.min(foot.width() - 20.0);
+            let x0 = foot.center().x - total_w / 2.0;
+            let prev_r = Rect::from_min_size(Pos2::new(x0, foot.top() + 6.0), Vec2::new(120.0, 40.0));
+            let next_r = Rect::from_min_size(Pos2::new(x0 + total_w - 120.0, foot.top() + 6.0), Vec2::new(120.0, 40.0));
+            let p = ui.painter().clone();
+            if pg > 1 {
+                let r = theme::hit(ui, prev_r, "pg_prev");
+                let f = self.focus.push(prev_r, Act::ListPage(pg - 1));
+                theme::draw_button(&p, prev_r, f, r.hovered(), "‹ 上一页", false);
+                if r.clicked() {
+                    self.pending = Some(Act::ListPage(pg - 1));
+                }
+            } else {
+                draw_disabled_btn(&p, prev_r, "‹ 上一页");
+            }
+            let has_next = if pc > 0 { pg < pc } else { st.data.as_ref().map(|d| !d.items.is_empty()).unwrap_or(false) };
+            if has_next {
+                let r = theme::hit(ui, next_r, "pg_next");
+                let f = self.focus.push(next_r, Act::ListPage(pg + 1));
+                theme::draw_button(&p, next_r, f, r.hovered(), "下一页 ›", false);
+                if r.clicked() {
+                    self.pending = Some(Act::ListPage(pg + 1));
+                }
+            } else {
+                draw_disabled_btn(&p, next_r, "下一页 ›");
+            }
+            let label = if pc > 0 {
+                format!("第 {} / {} 页", pg, pc)
+            } else {
+                format!("第 {} 页", pg)
+            };
+            theme::text_c(&p, foot.center(), &label, 14.0, pal.dim);
+        });
+    }
+
+    // ───────────── 详情 ─────────────
+
+    pub fn view_detail(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        scope(ui, area, |ui| {
+            let Some(st): Option<DetailState> = self.detail.clone() else {
+                return;
+            };
+            // 头部：返回
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
+            let p = ui.painter().clone();
+            let back = Rect::from_min_size(head.min, Vec2::new(82.0, 36.0));
+            let resp = theme::hit(ui, back, "detail_back");
+            let focused = self.focus.push(back, Act::Back);
+            theme::draw_button(&p, back, focused, resp.hovered(), "‹ 返回", false);
+            if resp.clicked() {
+                self.pending = Some(Act::Back);
+            }
+            match st.load.clone() {
+                Load::Idle | Load::Loading => {
+                    let l = Load::Loading;
+                    self.draw_loading_or_err(ui, &l, "详情");
+                    return;
+                }
+                Load::Err(e) => {
+                    self.draw_loading_or_err(ui, &Load::Err(e), "详情");
+                    return;
+                }
+                Load::Done => {}
+            }
+            let Some(data) = st.data.clone() else { return };
+
+            let referer = self
+                .sites
+                .iter()
+                .find(|s| s.key == st.site_key)
+                .map(|s| crate::util::origin_of(&s.api))
+                .unwrap_or_default();
+
+            egui::ScrollArea::vertical()
+                .id_salt(("detail_scroll", st.site_key.clone(), st.id.clone()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let w = ui.available_width();
+                    let origin = ui.cursor().min;
+                    let poster = Rect::from_min_size(origin + Vec2::new(0.0, 2.0), Vec2::new(196.0, 286.0));
+                    let rx0 = poster.right() + 26.0;
+                    let rw = (w - rx0 + origin.x - 12.0).max(220.0);
+                    let mut y = origin.y;
+                    let mut chips: Vec<(Rect, Act, String, bool)> = Vec::new();
+                    let mut buttons: Vec<(Rect, Act, String, bool)> = Vec::new();
+                    let mut line_label: Option<Rect> = None;
+                    let mut ep_label: Option<Rect> = None;
+
+                    let title_rect = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 38.0));
+                    y += 44.0;
+                    let meta = {
+                        let mut parts: Vec<String> = Vec::new();
+                        if !data.type_name.is_empty() {
+                            parts.push(data.type_name.clone());
+                        }
+                        if !data.year.is_empty() {
+                            parts.push(data.year.clone());
+                        }
+                        if !data.area.is_empty() {
+                            parts.push(data.area.clone());
+                        }
+                        if !data.lang.is_empty() {
+                            parts.push(data.lang.clone());
+                        }
+                        if !data.remarks.is_empty() {
+                            parts.push(data.remarks.clone());
+                        }
+                        if !data.score.is_empty() && data.score != "0.0" && data.score != "0" {
+                            parts.push(format!("评分 {}", data.score));
+                        }
+                        parts.join(" · ")
+                    };
+                    let meta_rect = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 20.0));
+                    y += 26.0;
+                    let content_h = measure_wrapped(ui, &data.content, 14.0, rw, 5);
+                    let content_rect = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, content_h.max(18.0)));
+                    y += content_h + 14.0;
+
+                    // 线路
+                    if data.sources.len() > 1 {
+                        line_label = Some(Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 20.0)));
+                        y += 26.0;
+                        let mut f = Flow::new(rx0, y, rx0 + rw, 8.0);
+                        for (i, s) in data.sources.iter().enumerate() {
+                            let label = format!("{} · {}", s.name, s.episodes.len());
+                            let cw = chip_w(&label, 14.0, 30.0, 72.0, 220.0);
+                            let r = f.place(cw, 38.0);
+                            chips.push((r, Act::DetailSource(i), label, i == st.src_idx));
+                        }
+                        y = f.bottom() + 12.0;
+                    }
+                    // 剧集
+                    let eps = data
+                        .sources
+                        .get(st.src_idx)
+                        .map(|s| s.episodes.clone())
+                        .unwrap_or_default();
+                    ep_label = Some(Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 20.0)));
+                    y += 26.0;
+                    {
+                        let mut f = Flow::new(rx0, y, rx0 + rw, 8.0);
+                        for (i, e) in eps.iter().enumerate().take(600) {
+                            let label = format!("{}{}", if i == st.ep_idx { "▶ " } else { "" }, e.name);
+                            let r = f.place(94.0, 38.0);
+                            chips.push((r, Act::DetailEp(i), label, i == st.ep_idx));
+                        }
+                        y = f.bottom() + 16.0;
+                    }
+                    // 按钮
+                    let play_r = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(180.0, 48.0));
+                    let faved = self.is_fav(&st.site_key, &st.id);
+                    let fav_r = Rect::from_min_size(Pos2::new(rx0 + 194.0, y), Vec2::new(152.0, 48.0));
+                    y += 48.0 + 14.0;
+                    buttons.push((play_r, Act::PlayDetail, "▶ 立即播放".to_string(), true));
+                    buttons.push((
+                        fav_r,
+                        Act::Favorite,
+                        if faved { "★ 已收藏".to_string() } else { "☆ 收藏".to_string() },
+                        false,
+                    ));
+
+                    let total_h = y.max(poster.bottom() + 16.0) - origin.y;
+                    let _ = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::hover());
+                    let p = ui.painter().clone();
+
+                    // 封面
+                    self.ensure_image(&data.pic, &referer);
+                    let tex = self.tex(&data.pic).cloned();
+                    theme::soft_shadow(&p, poster, 10.0);
+                    theme::draw_poster(&p, poster, tex.as_ref(), &data.name);
+
+                    // 标题 / 元信息 / 简介
+                    let t = theme::truncate(&data.name, rw, 26.0);
+                    p.text(
+                        title_rect.min,
+                        egui::Align2::LEFT_TOP,
+                        t,
+                        egui::FontId::proportional(26.0),
+                        pal.text,
+                    );
+                    p.text(
+                        meta_rect.min,
+                        egui::Align2::LEFT_TOP,
+                        theme::truncate(&meta, rw, 13.5),
+                        egui::FontId::proportional(13.5),
+                        pal.dim,
+                    );
+                    theme::wrapped(&p, content_rect, &data.content, 14.0, pal.content, 5);
+
+                    // 小标题：强调竖条 + 文字
+                    let draw_label = |r: Rect, s: &str| {
+                        p.rect_filled(
+                            Rect::from_min_size(Pos2::new(r.left(), r.top() + 2.0), Vec2::new(3.0, 14.0)),
+                            Rounding::same(1.5),
+                            pal.accent,
+                        );
+                        p.text(
+                            Pos2::new(r.left() + 10.0, r.top()),
+                            egui::Align2::LEFT_TOP,
+                            s,
+                            egui::FontId::proportional(13.5),
+                            pal.text,
+                        );
+                    };
+                    if let Some(r) = line_label {
+                        draw_label(r, "线路");
+                    }
+                    if let Some(r) = ep_label {
+                        draw_label(r, "剧集");
+                    }
+
+                    // 线路 / 剧集 chips
+                    for (i, (r, act, label, active)) in chips.iter().enumerate() {
+                        let resp = theme::hit(ui, *r, ("chip", i));
+                        let f = self.focus.push(*r, act.clone());
+                        theme::draw_chip(&p, *r, f, resp.hovered(), label, *active, 14.0);
+                        theme::ensure_visible(ui, *r, f, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(act.clone());
+                        }
+                    }
+                    // 按钮
+                    for (i, (r, act, label, primary)) in buttons.iter().enumerate() {
+                        let resp = theme::hit(ui, *r, ("dbtn", i));
+                        let f = self.focus.push(*r, act.clone());
+                        let hov = resp.hovered();
+                        // 已收藏状态用激活色
+                        if !*primary && label.starts_with('★') {
+                            let fill = if hov {
+                                theme::mix(pal.accent_deep, pal.accent, 0.14)
+                            } else {
+                                pal.accent_deep
+                            };
+                            p.rect_filled(*r, Rounding::same(theme::R_BTN), fill);
+                            p.text(
+                                r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(15.0),
+                                pal.accent_soft,
+                            );
+                            if f {
+                                p.rect_stroke(
+                                    r.expand(1.5),
+                                    Rounding::same(theme::R_BTN + 1.5),
+                                    Stroke::new(2.5, pal.accent),
+                                );
+                            }
+                        } else {
+                            theme::draw_button(&p, *r, f, hov, label, *primary);
+                        }
+                        theme::ensure_visible(ui, *r, f, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(act.clone());
+                        }
+                    }
+                    ui.add_space(16.0);
+                });
+        });
+    }
+
+    // ───────────── 搜索结果（由顶部搜索框触发） ─────────────
+
+    pub fn view_search(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        scope(ui, area, |ui| {
+            // 头部：返回 + 标题 + 状态
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+            let p = ui.painter().clone();
+            let back = Rect::from_min_size(head.min, Vec2::new(82.0, 36.0));
+            let resp = theme::hit(ui, back, "search_back");
+            let f = self.focus.push(back, Act::Back);
+            theme::draw_button(&p, back, f, resp.hovered(), "‹ 返回", false);
+            if resp.clicked() {
+                self.pending = Some(Act::Back);
+            }
+
+            let wd = self.search.wd.trim().to_string();
+            let title = if self.search.loading || self.search.done {
+                format!("搜索「{}」", theme::truncate(&wd, 300.0, 20.0))
+            } else {
+                "搜索".to_string()
+            };
+            p.text(
+                Pos2::new(back.right() + 14.0, head.top() + 5.0),
+                Align2::LEFT_TOP,
+                &title,
+                egui::FontId::proportional(20.0),
+                pal.text,
+            );
+
+            let stat = if self.sites.is_empty() {
+                "当前配置没有可用站点，请先到「设置」加载配置".to_string()
+            } else if self.search.loading {
+                format!(
+                    "正在搜索 {}/{} 个站点 · 已找到 {} 条",
+                    self.search.finished,
+                    self.search.total,
+                    self.search.hits.len()
+                )
+            } else if self.search.done && !self.search.error.is_empty() && self.search.hits.is_empty() {
+                self.search.error.clone()
+            } else if self.search.done {
+                let sites_n = self
+                    .search
+                    .hits
+                    .iter()
+                    .map(|h| h.site_key.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                format!("共找到 {} 条结果（来自 {} 个站点）", self.search.hits.len(), sites_n)
+            } else {
+                "在顶部搜索框输入片名，按回车开始聚合搜索".to_string()
+            };
+            let err = self.search.done && self.search.hits.is_empty() && !self.search.error.is_empty();
+            p.text(
+                Pos2::new(head.right(), head.center().y),
+                Align2::RIGHT_CENTER,
+                &theme::truncate(&stat, head.width() - 360.0, 13.0),
+                egui::FontId::proportional(13.0),
+                if err { pal.bad } else { pal.dim },
+            );
+
+            if self.sites.is_empty() {
+                return;
+            }
+
+            let hits = self.search.hits.clone();
+            let hist: Vec<String> = self.native.search_hist.iter().take(8).cloned().collect();
+            let loading = self.search.loading;
+            let done = self.search.done;
+            let finished = self.search.finished;
+            let total = self.search.total;
+            let max_h = ui.available_height();
+            egui::ScrollArea::vertical()
+                .id_salt("search_scroll")
+                .max_height(max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if loading {
+                        if hits.is_empty() {
+                            let w = ui.available_width();
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 120.0), Sense::hover());
+                            let dots = ((self.started.elapsed().as_millis() / 420) % 4) as usize;
+                            theme::text_c(
+                                ui.painter(),
+                                r.center(),
+                                &format!(
+                                    "正在搜索全部站点{}（{}/{}）",
+                                    ".".repeat(dots),
+                                    finished,
+                                    total
+                                ),
+                                15.0,
+                                pal.dim,
+                            );
+                        } else {
+                            // 已到先显示：边搜边看结果
+                            self.hit_grid(ui, &hits);
+                            ui.add_space(10.0);
+                            let w = ui.available_width();
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                            theme::text_c(
+                                ui.painter(),
+                                r.center(),
+                                &format!("仍在搜索剩余站点… 已完成 {}/{}", finished, total),
+                                12.5,
+                                pal.faint,
+                            );
+                            ui.add_space(10.0);
+                        }
+                        return;
+                    }
+                    if !hits.is_empty() {
+                        self.hit_grid(ui, &hits);
+                        ui.add_space(12.0);
+                        return;
+                    }
+                    // 尚未搜索（或没有结果）：显示最近搜索 + 引导
+                    if !hist.is_empty() {
+                        self.section_title(ui, "最近搜索");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            for s in hist.iter() {
+                                let w = chip_w(s, 13.5, 30.0, 64.0, 180.0);
+                                let act = Act::UseSearchHistory(s.clone());
+                                let (r, resp, focused) =
+                                    theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 34.0), act.clone());
+                                theme::draw_chip(ui.painter(), r, focused, resp.hovered(), s, false, 13.5);
+                                theme::ensure_visible(ui, r, focused, self.focus.moved);
+                                if resp.clicked() {
+                                    self.pending = Some(act);
+                                }
+                            }
+                        });
+                    }
+                    if !done {
+                        let w = ui.available_width();
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 110.0), Sense::hover());
+                        theme::text_c(
+                            ui.painter(),
+                            r.center(),
+                            "直接输入片名即可，例如：庆余年、三体、流浪地球",
+                            14.0,
+                            pal.faint,
+                        );
+                    }
+                    ui.add_space(12.0);
+                });
+        });
+    }
+
+    // ───────────── 直播 ─────────────
+
+    pub fn view_live(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        let lives = self.state.config().lives.clone();
+        scope(ui, area, |ui| {
+            if lives.is_empty() {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+                theme::text_c(
+                    ui.painter(),
+                    r.center(),
+                    "配置里没有直播源（在配置 JSON 的 lives 中添加直播源地址）",
+                    15.0,
+                    pal.dim,
+                );
+                return;
+            }
+            // 页头
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+            let p0 = ui.painter().clone();
+            theme::section_head(&p0, Pos2::new(head.left(), head.top() + 6.0), "直播", 16.0);
+            let groups_n = self.live.groups.len();
+            let ch_n: usize = self.live.groups.iter().map(|g| g.channels.len()).sum();
+            let meta = if matches!(self.live.load, Load::Done) {
+                format!("共 {} 个分组 · {} 个频道", groups_n, ch_n)
+            } else {
+                String::new()
+            };
+            if !meta.is_empty() {
+                p0.text(
+                    Pos2::new(head.right(), head.center().y),
+                    Align2::RIGHT_CENTER,
+                    &meta,
+                    egui::FontId::proportional(12.5),
+                    pal.dim,
+                );
+            }
+
+            if lives.len() > 1 {
+                let cur = self.live.source_idx;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    for (i, l) in lives.iter().enumerate() {
+                        let w = chip_w(&l.name, 14.5, 34.0, 84.0, 240.0);
+                        let act = Act::LiveSource(i);
+                        let (r, resp, focused) =
+                            theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 36.0), act.clone());
+                        theme::draw_chip(ui.painter(), r, focused, resp.hovered(), &l.name, i == cur, 14.5);
+                        theme::ensure_visible(ui, r, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(act);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            let groups = self.live.groups.clone();
+            let gidx = self.live.group_idx;
+            match self.live.load.clone() {
+                Load::Idle | Load::Loading => {
+                    let l = Load::Loading;
+                    self.draw_loading_or_err(ui, &l, "直播源");
+                    return;
+                }
+                Load::Err(e) => {
+                    self.draw_loading_or_err(ui, &Load::Err(e), "直播源");
+                    return;
+                }
+                Load::Done => {}
+            }
+            if groups.is_empty() {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+                theme::text_c(ui.painter(), r.center(), "这个直播源里没有频道", 15.0, pal.dim);
+                return;
+            }
+            let gidx = gidx.min(groups.len() - 1);
+            let avail = ui.available_rect_before_wrap();
+            let left = Rect::from_min_size(avail.min, Vec2::new(212.0, avail.height()));
+            let right = Rect::from_min_max(Pos2::new(avail.left() + 226.0, avail.top()), avail.max);
+
+            // 左侧：分组（面板容器，与点播页侧栏风格统一）
+            let p0 = ui.painter().clone();
+            theme::soft_shadow(&p0, left, theme::R_PANEL);
+            theme::panel_box(&p0, left, pal.panel, false, theme::R_PANEL);
+            p0.rect_stroke(left, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+            let left_inner = left.shrink2(Vec2::new(8.0, 8.0));
+            ui.allocate_ui_at_rect(left_inner, |ui| {
+                let gs = groups.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt(("live_groups", self.live.source_idx))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                        for (i, g) in gs.iter().enumerate() {
+                            let act = Act::LiveGroup(i);
+                            let (rect, resp, focused) =
+                                theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 40.0), act.clone());
+                            let hovered = resp.hovered();
+                            let p = ui.painter().clone();
+                            let active = i == gidx;
+                            let radius = theme::R_CHIP;
+                            let fill = if active {
+                                pal.accent_deep
+                            } else if focused || hovered {
+                                pal.card_hi
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if fill != Color32::TRANSPARENT {
+                                p.rect_filled(rect, Rounding::same(radius), fill);
+                            }
+                            if active {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(rect.left() + 1.0, rect.center().y - 9.0),
+                                        Vec2::new(3.0, 18.0),
+                                    ),
+                                    Rounding::same(1.5),
+                                    pal.accent,
+                                );
+                            }
+                            if focused {
+                                p.rect_stroke(rect.expand(1.0), Rounding::same(radius + 1.0), Stroke::new(2.5, pal.accent));
+                            }
+                            let tc = if active {
+                                pal.accent_soft
+                            } else if focused || hovered {
+                                pal.text
+                            } else {
+                                pal.chip_text
+                            };
+                            let t = theme::truncate(&g.name, w - 28.0, 14.5);
+                            p.text(
+                                Pos2::new(rect.left() + 14.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                t,
+                                egui::FontId::proportional(14.5),
+                                tc,
+                            );
+                            p.text(
+                                Pos2::new(rect.right() - 10.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{}", g.channels.len()),
+                                egui::FontId::proportional(11.0),
+                                if active { pal.accent_soft } else { pal.faint },
+                            );
+                            theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                            if resp.clicked() {
+                                self.pending = Some(act);
+                            }
+                        }
+                    });
+            });
+
+            // 右侧：频道
+            ui.allocate_ui_at_rect(right, |ui| {
+                let g = groups[gidx].clone();
+                egui::ScrollArea::vertical()
+                    .id_salt(("live_ch", self.live.source_idx, gidx))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (c, ch) in g.channels.iter().enumerate() {
+                                let act = Act::PlayLive { g: gidx, c };
+                                let no_url = ch.url.trim().is_empty();
+                                let label = if no_url {
+                                    format!("{}（无地址）", ch.name)
+                                } else {
+                                    ch.name.clone()
+                                };
+                                let (rect, resp, focused) =
+                                    theme::focus_cell(ui, &mut self.focus, Vec2::new(178.0, 40.0), act.clone());
+                                let p = ui.painter().clone();
+                                theme::draw_chip(&p, rect, focused, resp.hovered(), &label, false, 14.0);
+                                if no_url {
+                                    p.rect_filled(rect, Rounding::same(theme::R_CHIP), pal.overlay);
+                                }
+                                theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                                if resp.clicked() {
+                                    self.pending = Some(act);
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+    }
+
+    // ───────────── 设置 ─────────────
+
+    pub fn view_settings(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        let cfg = self.state.config();
+        let lives = cfg.lives.len();
+        let parses = cfg.parses.len();
+        let sites_all = cfg.sites.clone();
+        scope(ui, area, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("settings_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let w = ui.available_width().min(1040.0);
+                    let origin = ui.cursor().min;
+                    let p = ui.painter().clone();
+                    let mut y = origin.y;
+                    let r = theme::R_PANEL;
+
+                    // 1. 当前配置
+                    let warn_h = if self.cfg_warning.is_empty() { 0.0 } else { 24.0 };
+                    let c1 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 114.0 + warn_h));
+                    theme::soft_shadow(&p, c1, r);
+                    theme::panel_box(&p, c1, pal.panel, false, r);
+                    p.rect_stroke(c1, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c1.min + Vec2::new(18.0, 14.0), "当前配置", 15.0);
+                    let lab = if self.cfg_label.is_empty() { "尚未加载配置".to_string() } else { self.cfg_label.clone() };
+                    theme::text(&p, c1.min + Vec2::new(18.0, 43.0), &theme::truncate(&lab, w - 40.0, 15.0), 15.0, pal.text);
+                    let (p_done, p_ok, _p_fail) = self.probe_counts();
+                    let probe_txt = if self.sites.is_empty() {
+                        String::new()
+                    } else if p_done >= self.sites.len() {
+                        format!("，实测可用 {} 个", p_ok)
+                    } else {
+                        format!("，测速中 {}/{}", p_done, self.sites.len())
+                    };
+                    let info = format!(
+                        "频道 {} 个（受支持 {}{}） · 直播源 {} 个 · 解析器 {} 个{}",
+                        sites_all.len(),
+                        self.sites.len(),
+                        probe_txt,
+                        lives,
+                        parses,
+                        if self.state.config().single_cms { " · 直接填写的苹果 CMS 接口" } else { "" }
+                    );
+                    theme::text(&p, c1.min + Vec2::new(18.0, 70.0), &theme::truncate(&info, w - 36.0, 13.5), 13.5, pal.dim);
+                    if !self.cfg_warning.is_empty() {
+                        let wmsg = format!("注意：{}", self.cfg_warning);
+                        theme::text(&p, c1.min + Vec2::new(18.0, 94.0), &theme::truncate(&wmsg, w - 40.0, 13.0), 13.0, pal.accent);
+                    }
+                    y = c1.bottom() + 12.0;
+
+                    // 2. 外观（浅色 / 深色 / 跟随系统）
+                    let c_app = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
+                    theme::soft_shadow(&p, c_app, r);
+                    theme::panel_box(&p, c_app, pal.panel, false, r);
+                    p.rect_stroke(c_app, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c_app.min + Vec2::new(18.0, 14.0), "外观", 15.0);
+                    theme::text(
+                        &p,
+                        c_app.min + Vec2::new(18.0, 43.0),
+                        "界面主题。默认「跟随系统」；右上角的图标按钮也能一键切换浅色 / 深色（右键恢复跟随系统）。播放画面始终保持暗色。",
+                        12.5,
+                        pal.dim,
+                    );
+                    let mut ox = c_app.min.x + 18.0;
+                    for pref in ThemePref::ALL {
+                        let rr = Rect::from_min_size(Pos2::new(ox, c_app.min.y + 68.0), Vec2::new(112.0, 34.0));
+                        let resp = theme::hit(ui, rr, ("rb_theme", pref.label()));
+                        let focused = self.focus.push(rr, Act::SetTheme(pref));
+                        theme::draw_chip(&p, rr, focused, resp.hovered(), pref.label(), self.native.theme == pref, 13.5);
+                        theme::ensure_visible(ui, rr, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(Act::SetTheme(pref));
+                        }
+                        ox += 122.0;
+                    }
+                    y = c_app.bottom() + 12.0;
+
+                    // 3. 加载配置
+                    let c2 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 160.0));
+                    theme::soft_shadow(&p, c2, r);
+                    theme::panel_box(&p, c2, pal.panel, false, r);
+                    p.rect_stroke(c2, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c2.min + Vec2::new(18.0, 14.0), "加载新配置", 15.0);
+                    theme::text(
+                        &p,
+                        c2.min + Vec2::new(18.0, 43.0),
+                        "支持：TVBox 订阅地址（http/https）· 本地 JSON 文件路径 · 内联 JSON · 苹果 CMS 接口地址（api.php/provide/vod/）",
+                        12.5,
+                        pal.dim,
+                    );
+                    let input_rect = Rect::from_min_size(c2.min + Vec2::new(18.0, 76.0), Vec2::new(w - 36.0 - 122.0, 42.0));
+                    let resp = ui.put(
+                        input_rect,
+                        egui::TextEdit::singleline(&mut self.settings_input)
+                            .id(egui::Id::new(ID_SETTINGS_INPUT))
+                            .hint_text("粘贴配置地址，回车或点右侧「加载」")
+                            .font(egui::FontId::proportional(15.0))
+                            .margin(egui::Margin::symmetric(12.0, 9.0)),
+                    );
+                    if resp.has_focus() {
+                        p.rect_stroke(
+                            input_rect.expand(1.5),
+                            Rounding::same(theme::R_CHIP + 1.5),
+                            Stroke::new(2.0, pal.accent),
+                        );
+                    }
+                    if resp.lost_focus() {
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter {
+                            self.pending = Some(Act::LoadSettingsConfig);
+                        }
+                    }
+                    let btn = Rect::from_min_size(Pos2::new(input_rect.right() + 12.0, input_rect.top() + 2.0), Vec2::new(96.0, 40.0));
+                    let bresp = theme::hit(ui, btn, "cfg_load_btn");
+                    let focused = self.focus.push(btn, Act::LoadSettingsConfig);
+                    theme::draw_button(&p, btn, focused, bresp.hovered(), if self.cfg_loading { "加载中…" } else { "加载" }, true);
+                    theme::ensure_visible(ui, btn, focused, self.focus.moved);
+                    if bresp.clicked() {
+                        self.pending = Some(Act::LoadSettingsConfig);
+                    }
+                    theme::text(
+                        &p,
+                        c2.min + Vec2::new(18.0, 126.0),
+                        "加载成功后会自动保存，并在下次启动时沿用；远程地址失败时会回退到上次成功的缓存。",
+                        12.5,
+                        pal.faint,
+                    );
+                    y = c2.bottom() + 12.0;
+
+                    // 4. 站点列表（含实测响应时间）
+                    let rows = sites_all.len().min(120);
+                    let more_txt = if sites_all.len() > rows {
+                        format!("，此处仅列出前 {} 个", rows)
+                    } else {
+                        String::new()
+                    };
+                    let c3_h = 54.0 + rows as f32 * 30.0 + 16.0;
+                    let c3 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, c3_h.max(98.0)));
+                    theme::soft_shadow(&p, c3, r);
+                    theme::panel_box(&p, c3, pal.panel, false, r);
+                    p.rect_stroke(c3, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(
+                        &p,
+                        c3.min + Vec2::new(18.0, 14.0),
+                        &format!(
+                            "频道列表（共 {} 个{}，绿色可用 / 红色暂不支持；右侧为实测响应时间）",
+                            sites_all.len(),
+                            more_txt
+                        ),
+                        14.5,
+                    );
+                    let mut ry = c3.min.y + 48.0;
+                    if sites_all.is_empty() {
+                        theme::text(&p, Pos2::new(c3.min.x + 18.0, ry), "尚无频道：请在上方加载配置", 13.5, pal.dim);
+                    }
+                    for s in sites_all.iter().take(rows) {
+                        let (mark, mark_color) = if s.supported { ("✓", pal.ok) } else { ("✗", pal.bad) };
+                        p.text(
+                            Pos2::new(c3.min.x + 18.0, ry),
+                            egui::Align2::LEFT_TOP,
+                            mark,
+                            egui::FontId::proportional(14.0),
+                            mark_color,
+                        );
+                        let disp = sites::split_site_name(&s.name);
+                        let name = theme::truncate(&disp.name, 240.0, 13.5);
+                        p.text(
+                            Pos2::new(c3.min.x + 44.0, ry),
+                            egui::Align2::LEFT_TOP,
+                            name,
+                            egui::FontId::proportional(13.5),
+                            if s.supported { pal.text } else { pal.dim },
+                        );
+                        let detail = if s.supported {
+                            let mut d = s.api.clone();
+                            if !disp.tag.is_empty() {
+                                d = format!("[{}] {}", sites::clean_tag(&disp.tag), d);
+                            } else if !s.group.is_empty() {
+                                d = format!("[{}] {}", s.group, d);
+                            }
+                            d
+                        } else if !s.reason.is_empty() {
+                            s.reason.clone()
+                        } else {
+                            format!("类型 {} 暂不支持", s.api)
+                        };
+                        let d = theme::truncate(&detail, (w - 44.0 - 260.0 - 76.0).max(80.0), 12.5);
+                        p.text(
+                            Pos2::new(c3.min.x + 300.0, ry + 1.0),
+                            egui::Align2::LEFT_TOP,
+                            d,
+                            egui::FontId::proportional(12.5),
+                            pal.faint,
+                        );
+                        let (lat, lcol) = if s.supported {
+                            probe_badge(&pal, self.site_probe_of(&s.key))
+                        } else {
+                            ("—".to_string(), pal.faint)
+                        };
+                        p.text(
+                            Pos2::new(c3.right() - 18.0, ry),
+                            egui::Align2::RIGHT_TOP,
+                            &lat,
+                            egui::FontId::proportional(12.5),
+                            lcol,
+                        );
+                        ry += 30.0;
+                    }
+                    y = c3.bottom() + 14.0;
+
+                    // 脚注
+                    let foot = format!(
+                        "RustBox v{} 原生客户端 · 数据目录 {}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.state.data_dir.display()
+                    );
+                    p.text(
+                        Pos2::new(origin.x + 4.0, y),
+                        egui::Align2::LEFT_TOP,
+                        &foot,
+                        egui::FontId::proportional(12.5),
+                        pal.faint,
+                    );
+                    p.text(
+                        Pos2::new(origin.x + 4.0, y + 20.0),
+                        egui::Align2::LEFT_TOP,
+                        "快捷键：方向键移动 · Enter 确认 · Esc/Backspace 返回 · Tab 筛选频道 · 直接输入或按 / 搜索 · F 全屏 · 播放中按 ↑ 选中控制条按钮（进度条可点/拖、全屏、投屏）· 首页历史卡片悬停或选中后按 Delete 删除记录",
+                        egui::FontId::proportional(12.5),
+                        pal.faint,
+                    );
+                    y += 48.0;
+
+                    let _ = ui.allocate_exact_size(Vec2::new(w, (y - origin.y).max(10.0)), Sense::hover());
+                });
+        });
+    }
+}
