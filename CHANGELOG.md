@@ -3,8 +3,25 @@
 RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号以 `Cargo.toml` 的 `version` 为准。
 
 - 每个版本的 GitHub Release 说明自动取自本文件对应的 `## [v<版本>]` 小节；发布包见 [Releases](https://github.com/xyztony1985/RustBox/releases)。
-- 完整现状说明看当前版本的 `README_V3_x.md`，设计细节看 `docs/DESIGN_V3_x.md`（历史版本文档均保留不覆盖）。
+- 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
+
+## [v0.3.28] - 2026-12-26
+
+### 修复
+
+- **恢复进度条悬停 / 拖动时间气泡**：窗口模式下鼠标悬停进度条（或按住拖动）时，在预览位置上方显示 64×24 小浮层（该位置对应的片源时间点），水平夹在轨道两端内缩 32px 内、垂直位于进度条上方 25px（落在控制条区域内，不被视频子窗口遮住）；全屏模式仍由右上方时间标签预览。
+- 该气泡在 v0.3.23 重写底栏布局（进度条上移到按钮行上方）时被误删，本次按原规格恢复并抽出纯函数 `progress_bubble_rect` 便于测试。
+
+### 文档
+
+- **文档收敛为一份 README + 一份设计文档**：`README.md` 与 `docs/DESIGN.md` 的正文只记录最新完整口径（设计文档含需求总览、界面布局规范、架构、测试与验证、已知限制、术语；末节「改动记录」链接本文件），不再写版本号标注与历史流水；变更过程只写进本文件（`CHANGELOG.md`）。
+- 删除全部按版本号保留的历史文档副本（`README_V2.md`、`README_V3.md` … `README_V3_27.md`、`docs/DESIGN_V2.md`、`docs/DESIGN_V3.md` … `docs/DESIGN_V3_27.md`），历史内容可在 git 提交记录中查回；CI 打包改为直接复制 `README.md` 与 `docs/DESIGN.md`，不再按版本号查找 `README_V3_x.md` / `DESIGN_V3_x.md`。
+- 此后处理需求冲突 / 反复：直接改写 `docs/DESIGN.md`（及 `README.md`）正文为最新口径，同时在 `CHANGELOG.md` 顶部追加新版本小节。
+
+### 变更
+
+- 新增单元测试 `time_bubble_follows_hover_and_drag_position_inside_window`；`cargo test --release` → **111 passed / 0 failed / 1 ignored**。
 
 ## [v0.3.27] - 2026-12-26
 

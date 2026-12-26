@@ -3104,6 +3104,16 @@ pub(crate) fn fmt_time(sec: f64) -> String {
     }
 }
 
+/// 进度条目标时间气泡（窗口模式；`cy` = 进度条中心线，`px` = 预览位置对应的 x）。
+/// 64×24 小浮层，中心在预览位置上方 `cy - 25`（落在控制条区域内，不会被视频子窗口遮住），
+/// 水平方向夹在轨道两端各内缩 32px 内；轨道过窄（< 64px）时居中。
+pub(crate) fn progress_bubble_rect(track: Rect, cy: f32, px: f32) -> Rect {
+    let lo = track.left() + 32.0;
+    let hi = track.right() - 32.0;
+    let bx = if lo <= hi { px.clamp(lo, hi) } else { track.center().x };
+    Rect::from_center_size(Pos2::new(bx, cy - 25.0), Vec2::new(64.0, 24.0))
+}
+
 fn fit_16_9(max: Vec2) -> (f32, f32) {
     let mut w = max.x;
     let mut h = w * 9.0 / 16.0;
@@ -3899,6 +3909,25 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         if dragging || hovered { 7.5 } else { 5.5 },
                         pal.accent,
                     );
+                    // 目标时间气泡：拖动中在拖柄上方、仅悬停时跟随光标所指位置（预览该位置的时间点）。
+                    // 必须画在控制条区域内：视频子窗口是独立 HWND，会遮住控制条上方的画面区；
+                    // 全屏控制条更矮，气泡改由右侧时间标签实时预览。
+                    if let Some(pf) = if dragging { Some(frac) } else { hover_frac } {
+                        if !fullscreen && dur > 0.0 {
+                            let pv = fmt_time(pf as f64 * dur);
+                            let px = if dragging { knob_x } else { track.left() + track.width() * pf };
+                            let bubble = progress_bubble_rect(track, cy, px);
+                            p.rect_filled(bubble, Rounding::same(6.0), pal.toast_bg);
+                            p.rect_stroke(bubble, Rounding::same(6.0), Stroke::new(1.0, pal.accent));
+                            p.text(
+                                bubble.center(),
+                                egui::Align2::CENTER_CENTER,
+                                pv,
+                                egui::FontId::proportional(12.5),
+                                pal.text,
+                            );
+                        }
+                    }
                 }
                 let preview_frac = drag_frac.or(hover_frac);
                 let tlabel = if snap.kind == PlayerKind::Vod && dur > 0.0 {
@@ -5235,6 +5264,29 @@ mod tests {
                 assert!(progress_y < sc.bottom() - 13.0);
             }
         }
+    }
+
+    #[test]
+    fn time_bubble_follows_hover_and_drag_position_inside_window() {
+        // 进度条时间气泡（v0.3.5 需求，v0.3.23 误删后恢复）：64×24 小浮层画在预览位置上方、控制条区域内
+        let track = Rect::from_min_max(Pos2::new(22.0, 643.0), Pos2::new(1126.0, 647.0));
+        let cy = 645.0_f32;
+        let b = progress_bubble_rect(track, cy, 400.0);
+        assert_eq!(b.size(), Vec2::new(64.0, 24.0));
+        assert_eq!(b.center().x, 400.0, "跟随悬停 / 拖动位置");
+        assert_eq!(b.center().y, cy - 25.0, "在进度条上方 25px（仍在控制条内）");
+        assert!(b.top() > cy - 44.0 && b.bottom() < cy, "气泡不超出控制条按钮行上沿");
+        // 靠两端时夹在轨道内缩 32px 以内，不画到屏幕外
+        assert_eq!(progress_bubble_rect(track, cy, 0.0).center().x, track.left() + 32.0);
+        assert_eq!(progress_bubble_rect(track, cy, 5000.0).center().x, track.right() - 32.0);
+        assert_eq!(progress_bubble_rect(track, cy, 0.0).left(), track.left());
+        assert_eq!(progress_bubble_rect(track, cy, 5000.0).right(), track.right());
+        // 轨道极窄时居中，不 panic
+        let narrow = Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(50.0, 4.0));
+        assert_eq!(progress_bubble_rect(narrow, 2.0, 100.0).center().x, 30.0);
+        // 中点随预览位置连续变化（悬停不同位置 → 不同时间点气泡位置）
+        let mid = (track.left() + track.right()) / 2.0;
+        assert!((progress_bubble_rect(track, cy, mid).center().x - mid).abs() < 0.01);
     }
 
     #[test]

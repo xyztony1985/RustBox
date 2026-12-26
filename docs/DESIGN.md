@@ -1,582 +1,272 @@
-# TVBox·RS 设计文档
+# RustBox 设计文档
 
-- 文档版本：**v1**（初版，2026-12-25）
-- 对应程序版本：**0.1.0**
-- 代码位置：`tvbox-rs/`（Rust 2021，单 crate）
-- 维护约定：后续每次随需求迭代更新本文档；交付文件出新版时保留旧版并按 `xxxV2` 递增命名。
-
----
-
-## 1. 背景与目标
-
-TVBox 是 Android 上流行的影视聚合客户端，它的本质不是"播放器"，而是一套 **由配置驱动的聚合内核**：
-
-1. 读取一份 JSON 订阅配置（`sites` 站点、`lives` 直播源、`parses` 解析器）；
-2. 对站点做 首页/分类/搜索/详情；
-3. 把详情里的播放地址（直链或网页）变成可播放的流（直链直接播，网页走解析器）；
-4. 附带直播（TXT/M3U 频道列表）。
-
-**本项目目标**：用 Rust 重写这套内核，并以「本地 HTTP 服务 + 同源 Web 播放器」作为通用客户端，让 **Windows 电脑 / 电视盒子浏览器 / 手机** 都能直接使用；单二进制、零运行时依赖、可移植。
-
-**v0.1 的非目标**：
-- 不做 Android APK 或复刻 TVBox UI；
-- 不执行 JAR/DEX（`csp_*` 爬虫）与 JS 爬虫（drpy 等）；
-- 不内置任何影视资源或私有接口。
+> **文档约定**
+>
+> - 本文是 RustBox **唯一的设计文档**，正文只记录截至当前版本（**v0.3.28**）的**最新完整需求与设计**：同一需求经过多轮提出、冲突、反复或被取代时，正文只保留**最终生效的口径**，过期与冲突描述一律不再出现。
+> - 界面布局与交互细节（坐标、尺寸、颜色、行为）以本文「界面布局规范」「本机播放器」「投屏」为准；实现若与本文不符，视为缺陷。
+> - 每个版本**改了什么、为什么改**记录在独立的改动记录文档 [`CHANGELOG.md`](../CHANGELOG.md)；本文最后一节「改动记录」给出链接，正文不再保存变更流水与版本号标注。
 
 ---
 
-## 2. TVBox 生态与兼容性分析
+## 1. 产品定位与范围
 
-### 2.1 配置结构（订阅 JSON）
+**RustBox 是纯原生 Rust 桌面影视客户端**（Windows）：解析 TVBox 订阅配置 → 聚合搜索 / 分类浏览 / 详情选集 / 解析播放 / 直播；内置播放引擎（默认优先系统自带的 WebView2，没有时回退 libmpv）；支持全屏、DLNA/UPnP 投屏（含旧电视可用的本机转码中继）；浅色 / 深色 / 跟随系统主题。`--web` 模式复用同一份核心提供浏览器版（HTTP 服务 + 内嵌 SPA）。本工具不提供任何影视 / 直播资源，所有配置与内容由用户自行提供。
 
-```jsonc
-{
-  "sites": [
-    {
-      "key": "cms_demo", "name": "演示站", "type": 0,
-      "api": "https://host/api.php/provide/vod/",   // 也可能是 csp_xxx（JAR 类爬虫）
-      "ext": "…或对象…", "group": "影视", "searchable": 1, "quickSearch": 1,
-      "filterable": 1, "hide": 0
-    }
-  ],
-  "lives": [
-    { "name": "直播A", "type": 0, "url": "https://host/live.txt", "ua": "…", "epg": "…" },
-    { "name": "直播B", "urls": [ { "name": "线路1", "url": "https://host/live.m3u" } ] }
-  ],
-  "parses": [
-    { "name": "Web解析", "type": 0, "url": "https://jx/?url=", "ext": { "header": { "Referer": "…" } } },
-    { "name": "JSON解析", "type": 1, "url": "https://jx/json?url=", "ext": { "flag": ["qq"] } }
-  ],
-  "flags": ["qq", "youku", "…"]
-}
-```
+交付物只有一个可执行文件 `rustbox.exe` + WebView2 加载器 `WebView2Loader.dll`（约 160KB）；`libmpv-2.dll` 与 `ffmpeg.exe` 是可选组件：
 
-兼容处理（`config.rs::normalize`）：
-
-| 原始形态 | 归一化结果 |
-| --- | --- |
-| `//`、`/* */` 注释，尾逗号，BOM | `clean_jsonc` 清洗后再 `serde_json` 解析 |
-| `searchable`/`quickSearch` 为 `1`/`"1"`/`true` | 统一成 `bool`；`searchable` 缺省 `true`，其余缺省 `false` |
-| `ext` 为对象或 `?a=b&c=d` 字符串 | 统一成 `Vec<(k,v)>`，请求时追加为查询参数；其他纯文本 `ext` 忽略（v0.1 无 JAR 语义） |
-| `key` 缺失 / 重复 | 用 `api` 或 `site_{i}` 补全；重复时追加 `_{i}` 去重 |
-| `lives[].urls[]` | 展开成多个 `LiveSource`，名称 `父名 · 子名` |
-| `parses[].ext.header` | 抽成请求头列表；`ext.flag` 暂存（v0.1 未做按 flag 路由） |
-| 配置顶层没有任何 `sites/lives/parses/spider`，但像 CMS 响应（有 `code/list/class`） | 当作"裸 CMS 接口地址"：合成 `{sites:[{key:"cms", name:"苹果CMS接口", api: 原 API 去掉 query}]}` |
-
-### 2.2 站点类型与 v0.1 的支持边界
-
-TVBox 社区里站点 `type` 的语义随分支而异，但 **`api` 的形态** 是最可靠的分流依据，因此 v0.1 按 `api` 判定驱动：
-
-| `api` 形态 | 归类 | v0.1 处理 |
-| --- | --- | --- |
-| `http://` / `https://` 开头 | `SiteKind::HttpCms` | ✅ 内置 MacCMS v10 适配器 |
-| `csp_xxx`、`csp_X`、空串等 | `SiteKind::Unsupported` | ⛔ 标记 `supported:false`，记录 `reason`，UI 明确展示（不崩溃、不拖慢搜索） |
-
-> 现实里大量热门站点是 `csp_*` 类爬虫（需在 JVM 里跑 JAR），v0.1 无法覆盖；但配置中通常混有可直接访问的 CMS 站点，加上"裸 CMS 地址即可当配置"的设计，内核已经具备实际可用性，同时给后续扩展（原生重写常用 csp / JVM sidecar / QuickJS）留好位置。
-
-### 2.3 苹果 CMS（MacCMS v10）协议
-
-- 基地址示例：`https://host/api.php/provide/vod/`，统一通过 query 交互（api 自身带 query 时保留并合并）。
-- 参数：`ac`（`list` / `videolist` / `detail`）、`t` 分类 id、`pg` 页码、`wd` 关键词、`ids` 影片 id、`f` 筛选串。
-- 回退策略：列表/搜索优先 `ac=videolist`（字段全），非成功或响应无 `list` 时回退 `ac=list`；详情优先 `ac=videolist&ids=`，空/失败回退 `ac=detail&ids=`；分类为空时再请求一次 `ac=list` 补 `class`。
-- 返回：`code`（1 / 200 为成功，0 为失败取 `msg`）；`page`、`pagecount`、`total`、`limit`（可能为字符串）；`class[{type_id,type_name}]`；`list[]`。
-- `pagecount` 缺失：先按 `ceil(total/limit)` 推算，仍未知时若本页非空给 `page+1`（乐观允许翻下一页，由空页自然终止）。
-- 单条视频字段映射：`vod_id, vod_name, vod_pic, vod_remarks, vod_year, type_name|vod_class, vod_score, vod_area, vod_lang, vod_actor, vod_director, vod_content(清洗 HTML), vod_time`；图片 `//` 补 `https:`、`/` 拼 API origin。
-- 播放数据：
-  - `vod_play_from` 与 `vod_play_url` 都用 `$$$` 分隔线路，按索引对应；
-  - 每条线路内 `#` 分隔剧集，`名称$地址`（无 `$` 时地址即整段，名称自动为 `第N集`）；`&amp;` 反转义；空地址丢弃；
-  - 线路名缺失时生成 `线路N`。
-
-### 2.4 播放地址与解析器
-
-- **直链判定**：路径以 `.m3u8/.mp4/.flv/.mkv/.ts/.webm/.mov/.m4v/.mpd` 结尾，或 URL 含 `.m3u8` / `.mp4?`。
-- **网页地址**：走 `parses`：
-  - `type 0`（网页解析）：GET `rule.url + 播放页地址`（TVBox 惯例直接字符串拼接），对返回 HTML/JS 反转义（`\/`、`\u0026`、`&amp;`）后用正则提取 `http(s)://….(m3u8|mp4|flv)(?query)?`，优先 m3u8；
-  - `type 1`（JSON 解析）：解析返回 JSON，按 `url` → `data`(字符串) → `data.url` → `data.video` → `data.play_url` → `video` 依次找候选，优先直链媒体；
-  - 规则级请求头来自 `ext.header`。
-- **执行方式**：按配置顺序取前 24 个候选，**并发 4 个**，谁先成功用谁（`buffer_unordered`），单个超时 8s；全失败返回 `tried[]`（每个解析器名称 + 失败原因）。
-- **强制解析**：`/api/resolve?parse=<idx>` 只试指定解析器，供前端「换解析」逐个验证。
-- 非 `http(s)` 地址（`rtmp://`、`ftp://`、`magnet:` 等）直接返回业务失败与说明。
-
-### 2.5 直播源格式
-
-- 判定：内容含 `#EXTINF` 或以 `#EXTM3U` 开头 → M3U；否则按 TXT。
-- **TXT**：`分组名称,#genre#` 切换分组；`频道名,地址1#地址2`；同一频道多地址拆成多条并加 ` (2)` 后缀；非 `http(s)` 保留但 `playable=false`。
-- **M3U**：`#EXTINF:...,名称` 取最后一个逗号后的名称；属性 `group-title`、`tvg-logo`；`#EXTGRP:` 补分组；`#EXTVLCOPT:http-user-agent=` / `http-referrer=` 绑定到下一个频道（前端播放时透传给代理）。无分组归入 `默认分组`。
-- 分组保持出现顺序（`GroupBuilder`：Vec 记顺序 + HashMap 存频道）。
+- **WebView2 引擎**：只需 `rustbox.exe` + `WebView2Loader.dll` + 系统 WebView2 Runtime（Win10/11 一般自带）。
+- **MPV 引擎**：另需 `libmpv-2.dll`（约 123MB）。
+- **老设备兼容投屏**：另需 `ffmpeg.exe`（约 105MB，放在 `rustbox.exe` 同目录 / `ffmpeg\` / `ffmpeg\bin\`，或 PATH，或环境变量 `RUSTBOX_FFMPEG`）；自动下载 DLL / 转码组件为预留功能，当前只提示不联网下载。
 
 ---
 
-## 3. 总体架构
+## 2. 需求总览（最新完整口径）
 
-```mermaid
-flowchart LR
-  subgraph Client["浏览器 / 电视浏览器 / 手机"]
-    UI["内嵌 SPA<br/>index.html + app.js + style.css"]
-    HLS["hls.js（本地内嵌）"]
-    V["&lt;video&gt;"]
-  end
+### 2.1 窗口与基本体验
 
-  subgraph Server["tvbox.exe（Rust, axum）"]
-    API["REST API 层<br/>/api/home /category /search /detail /resolve"]
-    CFG["config.rs<br/>配置加载 · 归一化 · 缓存回退"]
-    CMS["cms.rs<br/>MacCMS 适配器"]
-    PARSE["parse.rs<br/>解析器并发链"]
-    LIVE["live.rs<br/>TXT/M3U 解析"]
-    PROXY["proxy.rs<br/>流代理 · m3u8 重写 · 图片代理"]
-    CACHE["cache.rs TTL 缓存"]
-    DATA[("data/<br/>source.json<br/>config_cache.json")]
-  end
+- 打开即是原生桌面窗口，默认 1280×720，最小 960×600，可最大化 / 全屏。
+- **窗口大小与位置记忆**：关闭时记住上次大小、位置与是否最大化，下次打开原样还原；最大化时关掉，下次打开仍最大化，还原即回到上次正常大小和位置；保存的位置不在任何屏幕时自动挪回主显示器中央（大小不变）。
+- **release 版为 Windows GUI 子系统**：双击 exe 不弹黑窗；从终端启动仍可看 `--version` / `--web` / 日志；启动失败弹错误框而非静默退出。
+- **exe 图标与窗口一致**：黄色播放图标（黄渐变圆角方块 + 白色播放三角，9 档 16–256px），资源管理器、标题栏左上角、任务栏 / Alt-Tab 同源。
+- **原生标题栏跟随主题**：浅色主题浅色标题栏、深色主题深色标题栏，底色与界面顶栏连成一体；进入播放界面（固定暗色）标题栏变纯黑；返回后恢复。
+- **动态窗口标题**：首页 / 列表 `点播 - RustBox`、详情 `片名 - RustBox`、播放多集 `片名 第N集 - RustBox`（单集 `片名 - RustBox`、直播 `频道名 - RustBox`）、直播页 `直播 - RustBox`、搜索 `搜索 - RustBox`、收藏 `收藏 - RustBox`、设置 `设置 - RustBox`；标题变化才更新，关闭播放器恢复。
+- 播放界面点窗口右上角 × / Alt+F4 **只关闭播放器、回到播放前的页面**（详情 / 首页 / 直播 / 搜索），同时保存播放进度（toast「已记住播放进度 mm:ss」）、断开投屏、退出全屏并恢复窗口大小位置；非播放界面点 × 才退出程序。
 
-  subgraph Upstream["上游"]
-    SUB["TVBox 订阅 JSON / 裸 CMS 地址"]
-    CMSAPI["CMS API（多站点）"]
-    JX["解析器站点"]
-    MEDIA["m3u8 / ts / mp4 CDN（带防盗链）"]
-    LV["直播源 TXT/M3U"]
-    IMG["海报图片"]
-  end
+### 2.2 顶栏与搜索
 
-  UI -->|fetch /api/*| API
-  HLS -->|分片/清单| PROXY
-  V --> HLS
-  API --> CFG
-  API --> CMS --> CMSAPI
-  API --> PARSE --> JX
-  API --> LIVE --> LV
-  API --> PROXY --> MEDIA
-  API --> PROXY --> IMG
-  CFG --> SUB
-  CFG <--> DATA
-  API --- CACHE
-```
+- 顶栏高 58px：品牌 `RustBox`、三个标签「点播 / 直播 / 设置」、常驻搜索框 + 「搜索」按钮、右上角外观按钮（左键切换深浅，右键恢复跟随系统；不显示时钟）。
+- 顶栏搜索框与设置页「加载新配置」都是融合式圆角输入条（输入框 + 内嵌按钮同一底框）。
+- 任意非设置页直接敲字或按 `/` 自动聚焦搜索框并输入（首字符不丢）；`Enter` 聚合搜索进入搜索页；`Esc` 放弃输入保留文字；设置页敲字聚焦设置输入框；空关键词回车 toast「请先输入要搜索的片名」。
 
-**技术选型**
+### 2.3 点播 / 直播 / 收藏 / 设置
 
-| 组件 | 选型 | 理由 |
-| --- | --- | --- |
-| 运行时 | tokio + axum 0.8 | 成熟、轻量；axum 0.8 路由 `/{param}` 语法 |
-| HTTP 客户端 | reqwest 0.12，`native-tls` + gzip/brotli/deflate + stream | Windows 走 schannel，不依赖 OpenSSL；Linux/macOS 自动用系统 TLS |
-| 序列化/解析 | serde_json + regex + url + html-escape | 配置结构脏，手写 `Value` 遍历比派生更宽容 |
-| CLI | clap 4 derive | 子命令 + 参数帮助 |
-| CORS | tower-http `CorsLayer::permissive()` | 方便第三方前端/调试直接调 API |
-| 前端 | 原生 JS（无构建、无框架） | 单 HTML + 2 个文件，`include_str!` 嵌入二进制；不依赖 npm/Node |
-| HLS | hls.js 1.x（624KB，本地 `/static/hls.min.js`） | 离线/局域网可用，不依赖外网 CDN；Safari/部分电视回退原生 HLS |
-| Cargo 源 | rsproxy 稀疏索引（`.cargo/config.toml`） | 本机网络下 crates.io 直连 403 |
+- **点播页双栏**：左侧频道栏 272px（窄窗 230px）+ 右侧内容区。
+  - 频道栏：标题与数量、筛选输入框（按名称 / 标签 / 原始站名实时匹配；`Tab` 一键聚焦筛选框）、标签芯片行（`全部` + 各标签）、排序切换（响应时间 ↑ / 默认顺序）、测速状态（`测速中 d/t` / `测速完成 N 可用`）、频道列表（状态圆点 + 延迟徽标：≤300ms 绿 / ≤900ms 琥珀 / >900ms 红 / 不可用；`#标签` 副行；当前频道高亮；顶部「★ 收藏夹」入口）。
+  - 列表滚动只由显式焦点变化驱动（滚轮 / 滚动条滚走后不被焦点拉回）；筛选变化自动回顶部；空结果显示「没有匹配的频道」+「清空筛选条件」。
+  - 右侧首页：频道头（频道名、标签、响应时间、刷新按钮）、**继续观看**（≤10 条，卡片显示「看到第 N 集 mm:ss · 点击继续」，可单条删除 / 清空）、分类、推荐内容；加载中 / 失败有提示与「重试」。
+  - 详情页：海报、信息、线路与选集、立即播放、收藏。
+  - 直播页：频道列表 + 播放（频道切换、上一频道 / 下一频道），直播源支持 `TXT` / `M3U` 与 `urls[]`。
+- **设置页**（卡片式，自上而下）：
+  1. 当前配置（来源 + 摘要）；
+  2. 外观（跟随系统 / 浅色 / 深色）；
+  3. 播放控制（控制条自动隐藏秒数：5 / 10 / 30 / 60 秒 / 永不隐藏，默认 10 秒）；
+  4. 播放引擎（自动 / WebView2 / MPV，显示 WebView2 Runtime 是否检测到及版本、是否找到 `libmpv-2.dll`，缺 DLL 有「下载（预留）」按钮）；
+  5. 投屏预缓存（5 / 15 / 30 / 60 分钟 / 关闭，默认 30 分钟）；
+  6. 加载新配置（融合输入条：TVBox 订阅地址 / 本地 JSON / 内联 JSON / 裸 CMS 地址，成功自动保存并沿用，远程失败回退上次成功缓存）；
+  7. 频道列表（状态标记、站名 + `#标签`、地址、实测响应时间，最多列前 120 个）；
+  8. 页脚：版本号 `RustBox v<版本>` + 快捷键提示。
+- **配置解析**：标准 TVBox `sites / lives / parses` JSON，容错 `//`、`/* */` 注释、尾逗号、数字 / 字符串混用；苹果 CMS v10 适配器支持分类、分页、搜索、详情、多线路 / 选集；解析器支持直链、网页解析（type 0）、JSON 解析（type 1），并发尝试、全失败列出每个解析器记录，支持「换线路」「换解析」。
+- **历史 / 收藏 / 搜索历史**：继续观看 ≤30 条（可单条删除 / 清空），收藏，最近搜索 ≤8 条；数据落盘 `data/native.json`。
 
-**代码结构**
+### 2.4 本机播放器
 
-```
-src/
-  main.rs    CLI、启动横幅、优雅退出
-  server.rs  AppState、全部 API handler、配置持久化/回退/热加载
-  config.rs  ConfigSource、Site/LiveSource/ParseRule/AppConfig、normalize、load_config
-  cms.rs     api_with / list_request / home / list / search / detail / parse_sources
-  parse.rs   resolve / try_rule / extract_media_url / extract_json_url
-  live.rs    fetch_groups / parse_live_text / parse_m3u / parse_txt
-  proxy.rs   proxy_handler（m3u8 重写 + 流透传）/ image_handler / build_proxy_url
-  httpc.rs   build_client / get_text / valid_header
-  cache.rs   TtlCache（Mutex<HashMap>，上限 2048，清理过期）
-  error.rs   AppError → {ok:false,error} + HTTP 状态码
-  util.rs    clean_jsonc / vstr / field / vint / abs_url / referer_of / strip_html / local_ip
-web/         index.html · app.js · style.css · hls.min.js
-scripts/     mock_server.py · e2e_check.py · env.sh
-configs/     demo.json
-```
+- **播放引擎**：设置页三档「自动 / WebView2 / MPV」（`native.json` 的 `engine`）。自动：检测到 WebView2 Runtime 用 WebView2，否则回退 MPV；WebView2：没有 Runtime 时回退 MPV；MPV：需要 `libmpv-2.dll`（缺失时点击播放提示）。两种引擎下播放 / 暂停 / 拖动 / 选集 / 自动连播 / 进度记忆 / 跳片头片尾行为一致。WebView2 引擎下视频信息只显示来源行 + 画面分辨率 + 播放地址。
+- **播放控制**：点击进度条任意位置跳转、按住拖柄拖动（暂停时同样可用）；`←/→` ±10 秒；空格 / 点击画面切换暂停 / 播放（本机播放时）；暂停时画面正中显示大号圆形暂停浮标（直径 136px，深色半透明圆底 + 浅色圆环 + 白色播放三角），点浮标也恢复播放。
+- **控制栏按钮**（文字按钮）：
+  - 点播从右到左：**更多 · 投屏 · 全屏 · 片尾 · 片头 · 播放/暂停**（不再有快退 / 快进 10 秒按钮，键盘 `←/→` 仍 ±10 秒；不再有「退出」按钮）。
+  - 直播从右到左：**投屏 · 全屏 · 下一频道 · 播放/暂停 · 上一频道**。
+  - 状态文字：播放中显示「暂停」、暂停显示「播放」；全屏时「全屏」变「退出全屏」；投屏中「投屏」变「投屏中」。
+- **控制条自动隐藏**：窗口与全屏都按「鼠标静止时长」自动隐藏整条控制条，默认 10 秒，可配置为 5 / 10 / 30 / 60 秒或永不隐藏（`ctrl_hide_secs = 0`）；暂停 / 缓冲、打开投屏面板 / 选集浮窗 / 信息卡片 / 菜单、有提示、焦点在控制条按钮上、按住鼠标、指针停在底部时不隐藏；控制条隐藏时点一下画面只负责唤出控制条，不触发暂停。
+- **进度条**：
+  - 已播进度用强调色（橙色），已缓冲 / 已提前缓存部分用浅一档灰蓝色画在已播之后，未缓冲为深色底轨；
+  - **时间气泡**：窗口模式下鼠标悬停进度条即在光标处上方显示 64×24 小浮层（该位置时间点），拖动时气泡跟随拖柄；全屏不画气泡，由右侧时间标签预览；
+  - 右侧时间标签（窗口与进度条同行，全屏在右上）在悬停 / 拖动时同步预览 `目标时间 / 总时长`；
+  - 悬停 / 拖动时轨道变粗（4→6px）、拖柄放大（5.5→7.5px）并显示手型光标；松开 / 单击才跳转；
+  - 缓冲 / 预缓来源：MPV 取 `demuxer-cache-time`，WebView2 取 `<video>.buffered` 末尾，老设备兼容投屏取中继已转出 / 已预缓到的位置。
+- **选集**：
+  - 点播且当前线路多于一集时，剧名右侧显示「选集 X/N」胶囊入口（单集电影不出现）；
+  - 鼠标移到入口即弹出剧集浮窗（6 列网格，当前集强调色高亮，多集时可滚轮滚动并带滚动条），浮窗底部有「上一集」「下一集」快捷按钮（位于底部左侧，第一 / 最后一集灰显）；点某集立即切换并收起；
+  - 点入口固定展开 / 收起；点浮窗与入口之外的空白、或 `Esc` 收起（不退出播放、不切暂停）；
+  - 浮窗打开时方向键在网格内移动、`Enter` 切换；`PgUp / PgDn` 任何模式都直接切上一集 / 下一集；
+  - 浮窗是独立可交互浮窗，打开时视频照常播放不黑屏；全屏下同样可用，且浮窗打开时控制条不自动隐藏。
+- **更多菜单**：点播控制栏最右「更多」在控制栏上方弹出独立菜单——「换线路」（线路数 > 1）、「换解析」（有解析器时），都无时显示「暂无可切换的线路或解析」；鼠标点行即执行，点菜单与「更多」按钮以外或 `Esc` 收起，`↑/↓` 移动高亮、`Enter` 执行；菜单打开时 `←/→` 不 seek、控制条不自动隐藏、画面点击暂停与暂停浮标让位。展开选集浮窗时自动收起菜单。
+- **片头 / 片尾偏移与自动跳过**（每部片单独记录，键 `站点键|影片 id`）：
+  - 点播控制栏有「片头」「片尾」按钮（单集电影也有，直播没有）；**左键**把当前播放进度记为偏移（片头 = 从片头起跳到该秒；片尾 = 距结尾多少秒；太靠前 / 已在结尾 1 秒内提示无法记录），**右键**清除本片该偏移；
+  - 已记录时按钮亮起，并在按钮文字**下方以小字显示偏移量**（`mm:ss`，≥1 小时 `h:mm:ss`），不再弹悬停浮层；鼠标悬停按钮滚动滚轮可微调（每格 ±1 秒，0.1 秒精度）；立即写入 `native.json` 的 `skip_marks`；
+  - 每集开播若仍在片头内自动跳到片头偏移处（toast「已自动跳过片头 mm:ss」）；播到「总时长 − 片尾偏移」自动切下一集（仅当前线路还有下一集；toast「已自动跳过片尾 mm:ss，播放下一集」）；每集只自动跳一次；记录只改偏移、当前集不回跳；直播不生效；
+  - 老设备兼容投屏中同样自动跳（按电视播放位置估算：片头 = 本机中继从片头之后重建、电视重新加载；片尾 = 自动切下一集且下一集直接从片头之后起转）；普通投屏不参与；投屏中不能记录 / 清除。
+- **播放进度记忆**：退出播放 / 断开投屏 / 换集 / 每 5 秒自动保存当前集位置（键 `站点键|影片 id|集序号`，≤300 条按时间淘汰）；下次播放同一集自动跳回并提示「已回到上次播放位置 mm:ss」；开头 3 秒内不覆盖旧记录，结尾 3 秒内 / 自然播完 / 自动跳片尾切集视为看完清记录；删除 / 清空历史连带清除该片进度。
+- **全屏播放**：点「全屏」或按 `F` 进入，画面铺满整屏，控制条高 70px；鼠标移到屏幕底部 120px 内 / 按任意键 / 移动鼠标唤出控制条；鼠标移到屏幕顶部 48px 内出现 48px 黑色顶栏（只显示剧名，不再有投屏 / 退出全屏图标）；「全屏」按钮变「退出全屏」，也可按 `Esc` / `F`；`Esc` 逐级退出：先收浮层 / 菜单 → 再退全屏 → 再关播放器；投屏中全屏显示投屏提示。
+- **等待反馈**：解析 / 连接 / 缓冲等所有等待都不白屏不黑屏：画面中央显示旋转 loading + 提示文字（正在解析播放地址… / 正在连接视频流… / 正在加载视频… / 正在缓冲… / 播放失败：…）。
+- **视频信息「i」**：控制条最左侧圆圈小写 i（窗口直径 18 / 全屏 15.5，与剧名文字等高、垂直中线对齐）；鼠标悬停弹出独立信息卡片（直接浮在视频之上、鼠标穿透，不暂停不黑屏）：来源行（`剧集 第 k / N 集`、集名、站点、线路；直播为 `频道` / `来源`；投屏中追加 `投屏 投屏中：设备名`）、视频编码、画面分辨率与帧率、音频编码 / 采样率 / 声道、解码方式（硬解接口或软件解码）、码率、播放地址（长地址折行；与解析后不同另附原始地址）；投屏中技术行显示「投屏中：由电视播放，本机不解码」与地址行，老设备兼容投屏另列「转码地址」（`http://<本机 IP>:<端口>/cast/<token>.ts`），普通投屏没有该行；WebView2 引擎只有来源行 + 画面分辨率 + 播放地址；移开收起。
 
----
+### 2.5 投屏（DLNA / UPnP AVTransport）
 
-## 4. 后端模块设计
+- 按本机每个 IPv4 网卡接口逐接口 SSDP 发现（`M-SEARCH` 同时发 `upnp:rootdevice` 与 `MediaRenderer:1`），多网卡 / 虚拟机 / VPN 环境也能找到真实电视；发现结果含名称、型号、地址，最近投屏过的设备排在最前（`cast_recent`，≤8，持久化）。
+- 投屏面板（点控制栏「投屏」或按 `C`）：
+  - 打开时**默认不选中任何一项**，点哪一行就直接选中该行并开始连接（选中高亮 +「连接中…」立即出现）；键盘 `↑/↓` 选中、`Enter` 连接选中项；
+  - 底部只有左下「重新搜索」与已投屏时右下「断开投屏」（原「关闭」位置）；点右上角 × / 空白 / `Esc` 关闭面板；
+  - 片源探测、中继启动、预热、向电视下发全部在后台线程进行，界面不冻结（可继续悬停 / 关面板 / 断开），过期结果丢弃；
+  - 设备列表下方「老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）」复选框：默认不勾选，每次切换立即写入 `cast_compat` 记住状态；勾选但缺 ffmpeg 时面板底部两行警告 + 勾选时 toast。
+- 连接流程：`Stop → SetAVTransportURI → 等状态脱离 TRANSITIONING → Play`（对 701 / 705 等重试）；换集 / 换线路 / 换台自动同步到电视；投屏中由电视控制播放（本机点画面不暂停）；断开 / 退出 / 失败即 `Stop` 并释放资源。
+- 断开投屏（老设备兼容）后本机回到电视播到的位置继续播并提示「已回到上次播放位置 mm:ss」；普通投屏不获取电视进度，回到本机上次播到的位置。
+- 普通投屏（未勾选老设备兼容）：电视直接拉片源地址，从片源开头播，不可拖动进度，不支持自动跳片头片尾；要求电视能直接访问片源（防盗链 / 仅本机可达 / 不支持 HLS 的片源需用老设备兼容）。
 
-### 4.1 `server.rs`：状态、持久化、路由
+### 2.6 老设备兼容投屏（本机 ffmpeg 边转边播中继）
 
-**AppState**（`Clone`，字段用 `Arc`）：
+由本机 `ffmpeg.exe` 把片源**边转边封装 / 转码**为连续 MPEG-TS，经本机 HTTP（`/cast/<token>.ts`）分块喂给电视；电视的 `GET` 一连上就从第一块开始播，后续块转好即无缝接上，**不整片转完再投**。只有本模式需要 `ffmpeg.exe`。
+
+- **从当前播放位置接着投**：点投屏那一刻本机播到哪，中继就从哪起转（片头偏移命中则从片头之后起转）；界面时间、续播、进度条缓冲条、片头片尾判定统一以**中继实际起点** `status().start_ms` 为基准（`pos_base_ms`）。
+- **片源策略**：
+  - 单文件源（mp4 / flv / ts，非 HLS / DASH）且 H.264 + AAC / MP3 / 无音频 → **直拷封装**（`-c copy`，几乎不占 CPU）；
+  - 其余（HLS / DASH 分段流、HEVC / MPEG-4 / VC-1、AC3 / DTS 等）→ **转码**：libx264 `veryfast` CRF 23 `maxrate 5M` `bufsize 10M` `yuv420p` `high@4.0` + `-vf fps=<片源帧率>`（条件启用）+ `-af asetpts=N/SR/TB` + AAC 128k 立体声 44.1kHz；
+  - 输出：`-f mpegts -muxdelay 0 -muxpreload 0 -flush_packets 1 pipe:1`；`-progress pipe:2` 解析已转出媒体时长。
+- **HLS 快速路径**（解决「从中间投屏从头开始」并减少等待）：
+  - 对 `http(s)` 且路径含 `.m3u8` 的片源，**不再跑 `ffmpeg -i` 整表探测**：程序自己用同步 HTTP（4 秒超时、透传 UA / Referer）取 master → 首个 `#EXT-X-STREAM-INF` 变体；解析媒体播放列表的分片、每片起点与时长、`#EXT-X-DISCONTINUITY`、KEY / MAP、全局标签与分片标签；
+  - 点播（VOD）列表：按目标位置找到所在分片（`hls_start_index`），裁出一份「从该分片开始」的播放列表交给中继自带的 HTTP 端点 `/cast/<token>.m3u8`：`#EXT-X-MEDIA-SEQUENCE` 顺延、起始分片之前生效的 `#EXT-X-KEY` / `#EXT-X-MAP` 提到头部、分片自带标签（含 `#EXT-X-DISCONTINUITY`）原样保留、URI 属性与相对地址补全为绝对地址、补 `#EXT-X-PLAYLIST-TYPE:VOD` 与 `#EXT-X-ENDLIST`；
+  - 本机 ffmpeg 的输入就是这个本机 `.m3u8` 地址（不必再传 `-ss`，也不用 `-protocol_whitelist`），**直接抓取目标分片**起转，输出时间戳从 0 开始；不会先请求片头分片；
+  - **起点对齐**：`start_ms` = 目标分片起点（分片多为 4 秒，请求 30:00 实际 29:58.492，偏差 0～1 个分片）；界面与所有位置计算用实际起点；
+  - **帧率归一按需启用**：只有当起点分片之后仍存在 `#EXT-X-DISCONTINUITY`（如后面有 1080p30 插播广告）时，才对起始分片做一次局部探测（`-probesize 131072 -analyzeduration 500000`，4 秒超时）取帧率加 `-vf fps=`；检不出或后面无插播则不加；
+  - **直播 HLS**（非 VOD / 无 `ENDLIST`）：直接以原地址转码，`live = true`、`dur = 0`、起点 0，不可拖动；
+  - **兜底**：非 HLS 或取列表失败 → 旧 `ffmpeg -i` 探测（最长 6 秒）+ 输入端 `-ss`；探测超时**不再当成直播**（`live = false`，保留请求起点，仅 `dur = 0`）；
+  - 起点夹取：直播 → 0；已知时长 → `[0, dur − 1000ms]`；时长未知且非直播 → 保留请求起点。
+- **中继预览与预热**：中继启动即预转；GUI 等转出 **256KB 或 2 秒媒体**（最多 25 秒）后再向电视下发播放，避免电视空连断开；转码比实时快，电视开播后缓冲继续拉大。
+- **磁盘缓存 + 时间背压**：输出写入 `%TEMP%/rustbox-cast-cache/<pid>-<token>.ts`（断开 / 退出即删）；已转出领先电视已播达到**提前缓存时长**（默认 30 分钟 = 1800 秒，可配 5 / 15 / 30 / 60 分钟或 0 关闭；2GB 封顶）才暂停转码；电视没连上、暂停时也照缓。关闭提前缓存或直播时退回字节背压（无客户端预转 2MB、有客户端最多领先 8MB）。
+- **下一集预转码与接管**：当前集转完或缓到上限后，后台自动预解析并预转下一集；切到下一集若集序号 / 片源 / 起点一致就直接接管预好的中继（电视几乎立刻开播），接管后继续预下下集；预转同样按提前缓存时长。
+- **拖动 / 跳转**：进度条点击 / 拖动、`←/→` 由本机以目标位置重建中继（HLS 裁剪列表从目标分片起抓；其它片源 `-ss`），电视从新地址重新播放；重建期间界面时间立即跳到目标位置。
+- **断线续播**：电视中途断开（`had_client && !client && !finished`）后按估算位置（起点 + 电视已连时长）1.2 秒后自动重建中继并重新下发，最多 6 次，用尽提示手动重连。
+- **界面显示**：画面中央覆盖层「正在投屏到 X」+ `本机封装 / 本机转码 <位置> / <总时长> · 状态`（`已全部发送` / `电视已连接，边转边播` / `转码完成，等待电视连接…` / `电视连接中断，正在自动续播…` / `等待电视连接…`）+ 提示行；控制条副标题、投屏面板状态行、进度条与缓冲条同步；10 秒仍无电视连上则 toast 提醒检查 Windows 防火墙；出错红字「本机转码出错：…」。
+- **排障日志**：环境变量 `RUSTBOX_CAST_LOG=<路径>` 时记录请求行与请求头、`relay_start … req_start_ms / start_ms / ss_ms / fps / precache_ms / trimmed`、`playlist served bytes=…`、`relay_ready seq=… req_start_ms=… actual_start_ms=…`、`wait_ready …`、`write_err …`、`ffmpeg_exit …` 等；不设置则无输出。
+
+### 2.7 数据与持久化（`data/native.json`）
 
 | 字段 | 说明 |
 | --- | --- |
-| `http: reqwest::Client` | 全局共享（连接池 8/host，connect 8s，总 25s，重定向 ≤8） |
-| `cfg: Arc<RwLock<Arc<AppConfig>>>` | 读多写少，读时克隆 `Arc` |
-| `meta: RwLock<Meta>` | 当前 `source`、`loaded_at`（unix 秒）、`warning`（回退/降级提示） |
-| `cache: Arc<TtlCache>` | 列表/搜索/详情/直播频道缓存，配置切换时 `clear()` |
-| `data_dir` / `port` | 持久化目录与对外展示端口 |
+| `last_site` | 上次站点 |
+| `favs` / `history` | 收藏；观看历史 ≤30 条（含集 / 线路索引，按最近观看排序） |
+| `volume` | 音量 |
+| `theme` | `system` / `light` / `dark`（默认跟随系统） |
+| `sort_latency` | 频道是否按响应时间排序 |
+| `search_hist` | 最近搜索 ≤8 |
+| `cast_compat` | 老设备兼容开关（默认 `false`，记住上次勾选） |
+| `cast_recent` | 最近投屏设备键 ≤8（最新在前） |
+| `skip_marks` | 每部片片头 / 片尾偏移 `{intro?, outro?}`（秒，0.1 秒精度，键 `站点|id`） |
+| `resume` | 每集播放进度 `{pos, dur, ts}`（键 `站点|id|集`，≤300 按时间淘汰） |
+| `window` | `{w, h, x, y, max}` 窗口大小 / 位置 / 最大化 |
+| `ctrl_hide_secs` | 控制条自动隐藏秒数（默认 10；0 = 永不隐藏） |
+| `cast_precache_secs` | 老设备兼容提前缓存秒数（默认 1800；0 = 关闭；上限 6 小时） |
+| `engine` | 播放引擎偏好：空 / `auto` / `webview2` / `mpv` |
 
-**配置加载与持久化**
+配置缓存（`data/config_cache.json` / `source.json`）保存上次成功加载的订阅。
 
-- 来源 `ConfigSource { kind: Url | File | Inline, value }`；CLI 自动判定（`http(s)` → Url，否则转为**绝对路径** File）；`--config` 优先于 `data/source.json` 中保存的来源。
-- URL 来源成功加载后：写 `source.json`（当前来源），并把原始文本写入 `config_cache.json`（`{source, raw}`）。
-- 若某次启动/热加载 URL 拉取失败：仅当缓存里的 `source` 与当前 URL 完全一致时，用缓存原文重新解析并 `warning = "实时拉取失败（原因），正在使用上次缓存的配置"`；否则报错（CLI 显式 `--config` 失败则退出码 1）。
-- 加载失败（非法 JSON、内容不识别）**不修改**现有配置与缓存。
-- 每次 `apply` 成功后 `cache.clear()`。
+### 2.8 命令行与浏览器模式
 
-**路由表**
+- `rustbox.exe --version` 输出版本号；`--data-dir <目录>` 指定数据目录；`rustbox.exe probe <配置>` 探测订阅；`--web` 启动 HTTP 服务 + 内嵌 SPA（`--host` / `--port`，默认 `0.0.0.0:9527`）：配置 / 搜索 / 详情 / 播放代理（重写 m3u8、转发分片、图片代理）与浏览器播放页。
 
-| 路由 | 方法 | 处理函数 |
-| --- | --- | --- |
-| `/` | GET | `web/index.html`（`no-cache`） |
-| `/static/{file}` | GET | 白名单：`app.js` / `style.css` / `hls.min.js`，其余 404 |
-| `/api/status` | GET | `status_json` |
-| `/api/config` | GET | 配置摘要（sites/lives/parses + source） |
-| `/api/config/load` | POST | 热加载（见 §5） |
-| `/api/home` | GET | CMS 首页（分类 + 第 1 页） |
-| `/api/category` | GET | 分类列表分页 |
-| `/api/search` | GET | 聚合搜索 |
-| `/api/detail` | GET | 详情 + 线路 + 剧集 |
-| `/api/resolve` | GET | 解析/判定播放地址 |
-| `/api/proxy` | GET | 播放代理（m3u8 重写 / 流透传） |
-| `/api/image` | GET | 海报图片代理 |
-| `/api/live` | GET | 直播源列表 |
-| `/api/live/channels` | GET | 某直播源的频道分组 |
+### 2.9 键盘与鼠标速查
 
-**统一错误约定**：`AppError { status, msg }` → HTTP 非 2xx + `{ "ok": false, "error": "…" }`。状态码语义：400 参数/不支持、404 未知站点/资源、502 上游失败或超时。**例外**：`/api/resolve` 的"没解析出来"是业务结果，返回 HTTP 200 + `ok:false` + `tried[]`。
-
-### 4.2 `cms.rs`：MacCMS 适配器
-
-```
-api_with(api, ext, params)      Url::parse → 保留原 query → append ext → append params（自动编码中文）
-request(http, site, params)     get_text(10s) → parse_json_body（容忍 BOM、前后杂字符、JSONP 取 {…}）
-list_request(base_params)       ac=videolist → 失败/无 list → ac=list；两者权衡后返回
-home / list / search / detail   以上述为基础；detail 额外 ac=detail 回退
-parse_sources / parse_episodes  $$$ / # / $ 解析
-```
-
-- 超时：单次上游 10s；搜索外层再包 13s `tokio::time::timeout` 兜底。
-- `detail` 两次尝试都失败时返回最后一次错误（优先 `msg`、`not_found`）。
-
-### 4.3 `parse.rs`：解析器链
-
-```
-resolve(http, url, parses, force):
-  url 规范化（// → https://）；非 http(s) → 业务失败
-  is_direct_media → ok("直链")
-  候选 = force 指定 or 全部（最多取 24 个）
-  stream::iter(candidates).map(try_rule).buffer_unordered(4)
-  第一个 Ok → 返回 ok + raw_url + via="解析 · 名字" + tried[]
-  全部 Err → 返回 ok=false + tried[]（截断到 24）
-try_rule(rule, url):
-  target = rule.url.trim() + url；8s；附加 rule.headers（经 valid_header 过滤）
-  type==1: extract_json_url(body) 失败再 extract_media_url(body)
-  else   : extract_media_url(body)
-```
-
-- 为什么并发：配置里 `parses` 动辄 10~30 个，串行在失效解析器上会等到天荒地老；并发 4 取最快成功是体验/压力折中。
-- 失败原因会回传前端展示（最多 6 条），方便用户判断是解析器挂了还是地址无效。
-
-### 4.4 `proxy.rs`：播放代理与 m3u8 重写
-
-**为什么必须服务端代理**：浏览器 `<video>`/hls.js 无法设置 `Referer`/`User-Agent`（防盗链）；跨域限制；m3u8 里分片/密钥多为相对地址，需要统一改写。于是所有最终播放地址都变成同源 `/api/proxy?url=<enc>&ref=<enc>&ua=<enc>`。
-
-**入参**：`url`（必填，仅 http/https）、`ref`（Referer）、`ua`（覆盖默认 UA）、浏览器传入的 `Range`。
-
-**处理流程**：
-
-1. 发请求（30s 超时，默认 UA，`Accept: */*`，带 ref/range）；得到最终 URL（跟随重定向后）与 Content-Type。
-2. 判定"可能是 m3u8"：`content-type` 含 `mpegurl/m3u8`，或路径以 `.m3u8` 结尾，或文本类响应且 `content-length < 2MB`。满足则读文本：
-   - 含 `#EXTM3U` 或 `#EXT-X-` → 视为 m3u8，重写后以 `application/vnd.apple.mpegurl`、`no-store` 返回；
-   - 否则原样返回文本（保留状态码）。
-3. 其余一律**流式透传**（`bytes_stream` → `Body::from_stream`），复制 `Content-Type/Length/Range/Accept-Ranges/Last-Modified/ETag/Cache-Control`，保留上游状态码（如 404 原样返回）。
-
-**m3u8 重写规则**：
-
-- 普通行（分片、子清单）：`abs_url(base, line)` 后替换为代理地址；`base` 用重定向后的最终 URL。
-- `#` 行：把形如 `URI="…"` 的属性（`EXT-X-KEY`、`EXT-X-MAP`、`EXT-X-MEDIA`、`EXT-X-PART` 等）逐个替换为代理地址；`data:`、已代理地址不动。
-- 重写后的 URL 会**携带原 `ref`/`ua`**，于是子清单/密钥/分片的二次请求仍带同样头。
-- 空行丢弃；未知标签原样保留。
-
-**图片代理 `/api/image`**：12s 超时；默认 `Referer` 取图片自身 origin（应对常见防盗链）；限制 `content-length ≤ 10MB` 且响应类型以 `image/` 开头；`Cache-Control: public, max-age=86400` 让浏览器缓存。
-
-### 4.5 `live.rs`
-
-已见 §2.5。`fetch_groups` 18s 超时，`ua` 字段作为请求头。接口返回 `groups[{name, channels[{name,url,logo,playable,ua,referer}]}]`（`ua/referer` 需要给前端透传，故未 `skip`）。
-
-### 4.6 缓存策略（`cache.rs`）
-
-| key | TTL | 写入点 |
-| --- | --- | --- |
-| `home:{site}` | 120s | `/api/home` |
-| `list:{site}:{tid}:{pg}:{f}` | 180s | `/api/category` |
-| `search:{wd}:{siteKeys}` | 60s | `/api/search` |
-| `detail:{site}:{id}` | 300s | `/api/detail` |
-| `live:{sourceId}` | 600s | `/api/live/channels` |
-
-上限 2048 项，超限先清过期（>900s）再整体清空；只缓存成功结果；切换配置即清空。直播取频道失败不写缓存。
+- 全局：`↑/↓/←/→` 移动焦点，`Enter` 确认，`Esc/Backspace` 返回，`Tab` 聚焦频道筛选，直接输入或 `/` 搜索，`Delete` 删历史卡；`F` 全屏，`C` 投屏，空格暂停 / 播放。
+- 播放中：`←/→` ±10 秒（控制条按钮无 ±10 秒按钮），`↑` 选中控制条按钮，`PgUp/PgDn` 上一集 / 下一集；控制条隐藏时点击画面先唤出；本机播放时点击画面切换暂停 / 播放（面板 / 浮窗 / 菜单 / 信息卡片打开时点空白只负责收起）。
+- 鼠标：点频道行 / 标签芯片 / 卡片 / 按钮 / 输入框（悬停手型）；进度条悬停看时间气泡、点击 / 拖动跳转；剧名旁选集入口悬停展开 / 点击固定；片头片尾按钮左键记录、右键清除、滚轮微调；投屏面板点设备行即连接；播放面板 / 浮窗点外部收起。
 
 ---
 
-## 5. HTTP API 设计
+## 3. 界面布局规范（当前生效）
 
-所有响应 `Content-Type: application/json`（静态资源除外）；`/api/status`、`/api/config`、`/api/live` 等返回不带 `ok` 字段时视为成功。
+### 3.1 顶栏（`draw_topbar`，高 `TOP_H = 58`）
 
-### 5.1 `/api/status`
+- 底色 `panel`、底部 1px `line`；左起品牌标记 28×28 圆角 8（`accent` 底 + 播放三角）+ `Rust` + `Box`（22px）。
+- 标签「点播 / 直播 / 设置」：78×34，从 `left + 176` 起、步进 86，纵向居中；激活 `accent_deep` 底 + `accent_soft` 字、圆角 10；悬停 `card_hi`；焦点 2.5px `accent` 环。
+- 右上角外观按钮 36×34（`right − 18 − 36`）：深色显示月牙、浅色显示太阳；左键切换并写显式偏好，右键恢复跟随系统并 toast「外观已设为跟随系统」。
+- 搜索条在外观按钮左侧 12px：整条圆角输入条（高 38，宽 `clamp(0.30×宽, 190, 320) + 按钮 60 + 6`，`input_bg` 底 + 1px `line` 描边）：放大镜 + 透明 `TextEdit`（占位「搜索片名，回车搜索」）+ 右侧内嵌主按钮「搜索」（60×32，`accent` 底）；聚焦时整条 2px / 2.5px `accent` 描边。
 
-```json
-{
-  "ok": true, "name": "tvbox-rs", "version": "0.1.0",
-  "config": {
-    "loaded": true, "label": "https://…/tvbox.json", "kind": "url|file|inline",
-    "loaded_at": 1798206335, "warning": "",
-    "sites_total": 4, "sites_supported": 3, "lives": 3, "parses": 3, "single_cms": false
-  },
-  "lan_url": "http://192.168.3.24:9527", "data_dir": "…/data"
-}
-```
+### 3.2 点播页双栏
 
-### 5.2 `/api/config`
+- 内容区 `content.shrink2(16, 10)`；左栏 272（窗口宽 < 900 时 230），间距 12，其余为右栏。
+- 左栏为一张面板卡（`panel` 底、圆角 `R_PANEL = 14`、1px `line`、柔阴影）：标题行（`section_head` 竖条 + 「点播频道」15.5px + 数量）→ 筛选框（高 34）→ 标签芯片行（高 26，横向滚动）→ 排序 / 测速状态行 → 频道列表（行高 46，圆角 8；两行文字 14 / 11px；当前频道 `accent_deep` 底 + 左侧 3px 竖条）。
+- 右栏：频道头（高 44）+ 滚动内容（继续观看卡片、分类芯片、推荐海报卡）。
 
-```json
-{
-  "source": { "kind": "url", "label": "…", "loaded_at": 1798206335, "warning": "" },
-  "single_cms": false,
-  "sites": [{ "key":"cms_demo","name":"本地演示 CMS","group":"","kind":"http_cms|unsupported","supported":true,
-              "reason":"","api":"http://…/api.php/provide/vod/","searchable":true,"quick_search":true,
-              "filterable":false,"hide":false }],
-  "lives": [{ "id":"live_0","name":"…","url":"…","epg":"" }],
-  "parses": [{ "name":"…","type":0,"url":"…" }]
-}
-```
+### 3.3 播放界面（`draw_player`）
 
-### 5.3 `POST /api/config/load`
+- **控制条**：窗口高 **92px**、全屏高 **70px**；底色 `rgb(7,9,15)` + 顶部 1px 线；分两层：上为进度条（`cy = bar.top() + 15`），下为信息 + 按钮行。
+- **进度条**：轨道纵向 ±2px，左右内缩 22（全屏 24）；窗口模式右端额外留出 132px 给右侧时间标签（「时间 / 总时长」，位于 `(right − 22, cy)`，13px）；全屏时间标签在 `(right − 22, bar.top() + 46)`。命中区 `bar.top()+2 .. bar.top()+34`（全屏 `+27`），左右各外扩 10px。缓冲浅色条颜色 = `mix(rgb(40,46,60), rgb(196,206,226), 0.42)` ≈ `(106,113,130)`；已播条与拖柄 `accent`。
+- **时间气泡**（窗口模式）：64×24 圆角 6 小浮层，底 `toast_bg`、1px `accent` 描边、12.5px 文字；中心 `(预览 x 夹在轨道左右各内缩 32px 内, cy − 25)`——悬停跟随光标、拖动跟随拖柄；全屏只由右上方时间标签预览。
+- **按钮行**：窗口中线 `bar.top() + 58`（`BAR_ROW_WIN`），按钮高 42、间距 10、宽 `clamp(文本宽 + 30, 56, 132)`、圆角 `R_BTN = 10`；全屏中线 `bar.top() + 46`（`BAR_ROW_FS`），按钮高 34、间距 8、宽 `clamp(文本宽 + 22, 48, 118)`、右界 `right − 22 − 140`；总宽超出时等比缩小并整体居中于按钮区。「片头 / 片尾」按钮在已记录偏移时文字下方多一行小字（11px 级）。
+- **左侧信息区**（宽 `clamp(0.30×宽, 240, 400)`，全屏 `clamp(0.24×宽, 170, 320)`）：
+  - 「i」信息圆圈在最左：圆心 `(left_pad + r, title_y + r)`，半径窗口 9.0 / 全屏 7.75（直径 = 字号）；
+  - 剧名：窗口 18px / 全屏 15.5px，`LEFT_CENTER` 画在 `title_y + 字号/2` 中线；左侧起点 `left_pad + 2r + 8`；
+  - 选集胶囊紧跟剧名右侧 12px：高 = 剧名字号（18 / 15.5）、全圆角（高 / 2）、底色 `card`（悬停 / 打开 `card_hi` + `accent` 描边）、文字 12px（`EP_CHIP_FONT`）、宽 `(文本宽 + 高×0.9).clamp(高×2.4, 140)`；剧名与胶囊共用同一中线；单集 / 直播不显示。
+- **「更多」菜单浮窗**：宽 176（`MORE_MENU_W`）、行高 40（`MORE_ROW_H`）、上下内边距 6（`MORE_PAD`），圆角 12，底 `rgb(18,22,33)`、描边 `rgb(54,64,86)`；右缘对齐「更多」按钮右缘、底边在控制条上方 10px、夹在屏幕内；行内文字 14px 左对齐（悬停行 `rgb(44,56,84)`，文字亮 / 常态 `rgb(206,214,230)`）；空列表显示居中占位「暂无可切换的线路或解析」。
+- **选集浮窗**：6 列网格，最多 7 行可见后滚动；圆角 14；当前集 `accent_deep` 底 + `accent_soft` 字；底部「上一集」「下一集」两按钮居左。
+- **暂停浮标**：直径 136（`PAUSE_BADGE_D`）分层窗（鼠标穿透），仅在本地播放暂停且无面板 / 选集浮窗 / 菜单 / 投屏遮挡时显示；信息卡片可同时显示。
+- **全屏顶栏**：48px 纯黑条（`FS_TOP_H`）+ 底部 1px 线 + 左侧 24px 处 15.5px 剧名；光标进入屏幕顶部 48px 内出现，视频下移 48px 不遮挡；离开隐藏。
+- **视频信息卡片**：独立浮窗 `RustBoxInfoCard`（owner 弹窗 + 鼠标穿透 + 圆角裁切 + GDI 绘制），宽 480（`INFO_CARD_W`）、内边距 16、标签列 62、头部 62、行高 20、地址行 16.5；出现在控制条上方、左缘对齐「i」圆圈左缘并夹在屏幕内；长地址自动折行，最多 3 行（原始地址最多 2 行），超出 `…`。
+- **toast**：底部居中，深色圆角浮层，显示操作反馈（如「已投屏到 设备名」「已记住播放进度 mm:ss」）。
 
-请求 `{ "url": "https://…" }` 或 `{ "content": "<TVBox JSON 文本>" }`（`content` 若整段是 http 链接则按 URL 处理）。成功返回与 `/api/status` 同结构（多一个 `ok:true`）；失败返回 4xx/5xx + `{ok:false,error}`，**旧配置保持不变**。
+### 3.4 主题与配色
 
-### 5.4 内容接口
-
-| 接口 | 参数 | 返回要点 |
-| --- | --- | --- |
-| `GET /api/home` | `site` | `{site, site_name, categories:[{id,name}], items:[VideoItem], page, pagecount}` |
-| `GET /api/category` | `site, tid, pg=1, f?` | `{site, site_name, tid, page, pagecount, items}` |
-| `GET /api/search` | `wd, sites?`（逗号分隔 key，缺省=所有支持的 searchable 站点） | `{wd, total, results:[{site, site_name, items, error, took_ms}]}`，按配置站点顺序排序；无站点时带 `note` |
-| `GET /api/detail` | `site, id` | `{site, site_name, id, name, pic, remarks, year, area, lang, type_name, score, actor, director, content, time, sources:[{name, episodes:[{name,url}]}]}` |
-| `GET /api/live` | — | `{sources:[LiveSource]}` |
-| `GET /api/live/channels` | `id` | `{id, name, groups:[{name, channels:[{name,url,logo,playable,ua,referer}]}]}` |
-
-`VideoItem = {id, name, pic, remarks, year, type_name, score}`（字符串，缺省 `""`，前端不处理 null）。
-
-### 5.5 `GET /api/resolve`
-
-参数 `url`（必填）、`parse`（可选，解析器下标，0 起）。
-
-成功：
-
-```json
-{ "ok": true, "play_url": "/api/proxy?url=…&ref=…", "raw_url": "https://cdn/…/index.m3u8",
-  "via": "直链 | 解析 · Mock网页解析", "tried": [] }
-```
-
-失败（HTTP 仍为 200）：
-
-```json
-{ "ok": false, "error": "3 个解析器均未解析出播放地址", "raw_url": "https://…/watch/1",
-  "tried": [{ "name": "Mock网页解析", "error": "返回内容中没有 m3u8/mp4 地址" }] }
-```
-
-`play_url` 由后端直接拼好：`ref = 最终 raw_url 的 origin`（`https://host/` 形式），`ua` 不传（代理用默认 UA）。
-
-### 5.6 `GET /api/proxy` / `GET /api/image`
-
-见 §4.4。`/api/proxy` 失败为 4xx/5xx 纯文本；`/api/image` 失败统一 404，成功返回图片字节与 `image/*`。
+- `ThemePref`：`System`（默认）/ `Light` / `Dark`，存 `native.json.theme`；播放层固定暗色（`PLAYER_PAL`）。
+- 深色：`bg #080A10` / `panel #0E121C` / `card #141A28` / `card_hi #1F283C` / `line #262F42` / `text #EAEEF6` / `content #C6CEDD` / `dim #8E9AAF` / `faint #5E6A80` / `accent #FFC640` / `accent_deep #5C4412` / `accent_soft #FFE29C` / `ok #5ED694` / `warn #FFC640` / `bad #F36A6A`。
+- 浅色：`bg #F1F3F8` / `panel #FDFEFF` / `card #FFFFFF` / `card_hi #E8EEFB` / `line #DFE4EE` / `text #191F2D` / `content #404A5C` / `dim #606C81` / `faint #8A95A7` / `accent #DE8206` / `accent_deep #FFECC4` / `accent_soft #7C4800` / `ok #14945A` / `warn #BC7000` / `bad #CE3232`。
+- 圆角：面板 / 卡片 14 / 12，按钮 / 输入框 / 标签 10，芯片 / 列表行 8；卡片用柔阴影；悬停 / 选中用 `mix` 过渡；焦点用 2.5px `accent` 环；可交互控件与进度条悬停手型光标。
 
 ---
 
-## 6. 前端设计（`web/`）
+## 4. 架构与模块
 
-### 6.1 路由与页面
-
-hash 路由：`#/home`、`#/search?wd=`、`#/detail?site=&id=`、`#/play?site=&id=&src=&ep=`、`#/live`、`#/fav`、`#/settings`。
-
-| 页面 | 关键行为 |
+| 模块 | 职责 |
 | --- | --- |
-| 首页 | 左侧站点列表（仅 supported 且 `hide=false`）；主区：继续观看 → 分类 chips → 海报网格（每页 6 条示意）→ 翻页；首屏自动聚焦第一张卡片；未加载配置时显示引导卡片 |
-| 搜索 | 输入框 + Enter/按钮；结果按站点分组（标题 + 数量），卡片左上角站点徽标；底部 `<details>` 列出失败站点及原因 |
-| 详情 | 海报/标题/标签/导演主演/简介/收藏按钮/来源与更新时间；线路 chips + 剧集网格；默认聚焦第一个剧集；切换线路重渲染并保持焦点 |
-| 播放 | `#/play` 载入详情 → 打开全屏播放器；视频就绪前显示「正在解析…」/ 错误面板；控制条：上一集 / 播放暂停 / 下一集 / 换解析 / 返回 |
-| 直播 | 左：直播源；右：分组 chips + 频道网格（不可播频道置灰并提示）；点击频道打开播放器，底部为「上一频道/下一频道/返回」 |
-| 收藏 | localStorage `favs[]`；空态引导 |
-| 设置 | 配置 URL 加载 / 粘贴 JSON 加载 / 重新拉取；状态卡片（来源、加载时间、warning、站点统计、电视访问地址）；可用站点列表；不支持站点折叠列表 |
-
-### 6.2 状态与缓存
-
-- `S.status / S.config`：接口结果缓存；`ensureStatus(force)`、`ensureConfig(force)`。
-- `S.detailCache = {key, data}`：详情页 → 播放页共享，避免重复请求；切配置时清空。
-- `S.view`：首页当前站点视图 `{site, categories, items, page, pagecount, tid, catName}`。
-- `S.liveCh = {id, name, groups, gi}`。
-- `S.player`：当前播放会话（见 6.4）。
-- localStorage（前缀 `tvbox:`）：`site` 上次站点、`history`（最多 60 条，含线路/集数/名称/海报）、`favs`。
-
-### 6.3 遥控器空间导航
-
-- 所有可聚焦元素带 `.f` 类（卡片是 `div.f[tabindex=0]`，原生按钮直接带 `.f`）。
-- `focusables()`：在 `#player`（播放器打开时）或 `document` 中取 `.f`，过滤 `disabled`、`offsetParent === null`（隐藏）、不在当前作用域的元素。
-- `moveFocus(dir)`：取当前焦点 rect 中心，筛出该方向上的候选（带 6px 容差），评分 `主轴距离 + 2.4 × 副轴中心偏移`，取最小；焦点平移后 `focus` + `scrollIntoView({block:'nearest', behavior:'smooth'})`。无候选则不处理（允许浏览器默认）。
-- 键盘约定：方向键导航；`Enter`/`Space` 对 `div.f` 手动触发 `click()`（原生按钮/链接交给浏览器，避免双触发）；输入框内只处理 `Enter`、`Escape`（失焦）与 `↓`（进入下方内容）；`Backspace` 非首页时 `history.back()`；`Escape` 播放器内关闭。
-- 焦点样式：`:focus` 3px 金色描边（outline）+ 外发光，卡片额外上浮 3px。
-
-### 6.4 播放器状态机
-
-```
-openVodPlayer(d, srcIdx, epIdx)          playChannel(idx)
-  S.player = {kind:'vod', d, srcIdx,      S.player = {kind:'live', idx, rawUrl}
-              epIdx, rawUrl, parseTry}      showPlayer(...)
-  pushHistory(); history.replaceState     attachAndPlay(proxyUrl, ch.url)
-  showPlayer(...) ; resolveAndPlay()
-        │
-        ▼
-resolveAndPlay: GET /api/resolve[&parse=i]
-  ok  → setPlayerSub(subBase + " · " + via) → attachAndPlay(play_url, raw_url)
-  !ok → showPlayerError(error, tried)
-        │
-        ▼
-attachAndPlay(playUrl, rawUrl):
-  raw 含 m3u8 且 Hls.isSupported → new Hls(...)，loadSource(playUrl)，attachMedia(video)
-     ERROR(fatal): NETWORK_ERROR→startLoad 重试≤2；MEDIA_ERROR→recoverMediaError 重试≤2；其余→错误面板
-     MANIFEST_PARSED → video.play()
-  否则 Safari 原生 HLS → video.src
-  否则（mp4 等）→ video.src + play()
-```
-
-- **切集/连播**：`ended` → `openVodPlayer(..., epIdx+1)`；`history.replaceState` 同步地址栏（不增加历史记录）。
-- **关闭**：销毁 hls.js、暂停、清 `src`、隐藏遮罩；VOD 用 `replaceState(hashFor('detail'))` + `renderRoute()` 回详情（Back 不回到播放页）；直播调用 `onClose` 重渲染频道列表并聚焦原频道。
-- **换解析**：`parseTry` 循环：`null(自动) → 0 → 1 … → 末尾 → null`；每次调用 `resolveAndPlay`，期间视频保留到新地址就绪再切换。
-- **直播**：频道 URL 直接走 `/api/proxy`（带频道级 `ref/ua`）；`playable=false` 的频道点击仅提示；上下频道重新 `playChannel`。
-- **错误呈现**：`#player-msg` 覆盖层：解析中（spinner）、无法播放（原因 + tried 列表 + 提示「换解析」）、HLS 致命错误、video error 兜底。
-
-### 6.5 兼容性约定
-
-- 不使用可选链 `?.`、空值合并 `??` 等较新语法，降低老旧电视浏览器（Chrome 60~70 内核）报错概率；
-- 不依赖任何构建工具，`app.js` / `style.css` / `hls.min.js` 由 `include_str!` 打进二进制；
-- 鼠标/触屏/键盘/遥控器共用一套 `[data-act]` 事件委托，无框架状态管理。
+| `src/main.rs` | 入口、CLI（`--version` / `--data-dir` / `--web` / `probe`）、GUI 子系统与父控制台接管 |
+| `src/config.rs` | TVBox 配置解析（容错注释 / 尾逗号 / `urls[]`）、站点类型判定 |
+| `src/maccms.rs` | 苹果 CMS v10 适配器（分类 / 分页 / 搜索 / 详情 / 线路 / 选集） |
+| `src/tvbox.rs` / `src/http.rs` | 聚合搜索、详情、解析器（网页 / JSON）、HTTP 客户端与缓存 |
+| `src/api.rs` / `src/proxy.rs` / `src/web/` | `--web` 浏览器模式：REST、m3u8 重写、分片 / 图片代理、内嵌 SPA |
+| `src/dlna.rs` | SSDP 逐接口发现、设备描述解析、AVTransport SOAP（Stop → SetURI → 等就绪 → Play 重试 → Stop） |
+| `src/castrelay.rs` | 老设备兼容投屏中继：HLS 快速路径（m3u8 获取 / 裁剪）、探测、ffmpeg 参数、MPEG-TS 流式输出、本机 HTTP `/cast/<token>.ts` 与 `/cast/<token>.m3u8`、磁盘缓存 + 时间背压、会话世代号、状态快照、排障日志 |
+| `src/mpv.rs` | libmpv 动态加载与播放器封装（D3D11 渲染到子窗口、`hwdec=auto-safe`） |
+| `src/webview.rs` / `web/wv.html` / `web/wv.js` | WebView2 播放引擎（`<video>` + hls.js、命令 / 事件桥、加载层、缓冲上报） |
+| `src/gui/mod.rs` | `App`、路由与状态机、消息循环（`Msg`）、投屏会话管理（`cast_*`、`spawn_cast_play`、`spawn_cast_next_prefetch`、`try_adopt_next_relay`）、窗口标题、窗口几何 |
+| `src/gui/player.rs` | 播放界面绘制（控制条、进度条与时间气泡、按钮、更多菜单、选集浮窗、信息卡片、暂停浮标、全屏顶栏）、键盘 / 鼠标交互、播放状态机（选择线路 / 解析 / 续播 / 自动连播 / 片头片尾 / 进度记忆） |
+| `src/gui/views.rs` | 点播双栏 / 首页 / 列表 / 详情 / 搜索 / 直播 / 收藏 / 设置页 |
+| `src/gui/theme.rs` | 调色板、圆角 / 阴影 / 颜色混合、矢量图标、`ThemePref`、按钮 / 芯片 / 输入条绘制、焦点系统 |
+| `src/gui/sites.rs` | 频道名解析、标签统计与清洗、筛选与响应时间排序 |
+| `src/win.rs` | Win32 集成：原生标题栏配色、exe 图标、分层浮窗（暂停浮标 / 信息卡片 / 选集浮窗 / 菜单 / toast）、全屏 / 最大化窗口几何 |
 
 ---
 
-## 7. 关键时序
+## 5. 测试与验证
 
-**点播：**
-
-```mermaid
-sequenceDiagram
-  participant U as 前端
-  participant S as tvbox 服务
-  participant P as 解析器站点
-  participant C as 播放 CDN
-  U->>S: GET /api/detail?site&id
-  S-->>U: 详情 + sources(线路/剧集 URL)
-  U->>S: GET /api/resolve?url=网页地址
-  S->>P: 并发 GET rule.url + url (×4)
-  P-->>S: 含 m3u8 的 HTML/JSON
-  S-->>U: {ok, play_url:/api/proxy?…, raw_url, via}
-  U->>S: GET /api/proxy?url=index.m3u8&ref=origin
-  S->>C: GET index.m3u8 (Referer/UA)
-  C-->>S: m3u8 原文
-  S-->>U: 重写后的 m3u8（分片/密钥→代理）
-  U->>S: GET /api/proxy?url=seg.ts&ref=…
-  S->>C: GET seg.ts
-  C-->>S: 字节流（Range 透传）
-  S-->>U: 流式响应 → hls.js → video
-```
-
-**配置加载：** `URL` → 抓取原文 → `clean_jsonc` → JSON 解析 → 判定（TVBox 配置 / 裸 CMS 响应合成 / 报错）→ `normalize` → 应用 + 写 `source.json` / `config_cache.json` + 清缓存。
+- 单元与集成测试：`cargo test --release` → **111 项全部通过**（另有 1 项 `#[ignore]` 的手动局域网发现测试 `manual_lan_discover`）；其中 `castrelay::tests` 19 项（含真实 ffmpeg 直拷 / 转码 / 起点偏移 / HLS 快速路径只抓目标分片 / 帧率探测，`bin/ffmpeg.exe` 不存在时自动跳过）。
+- 真实片源端到端验证（`https://svip.dyttai.com/20261225/18950_7d5e9e8f/index.m3u8`，46:10，692 分片，第 30 分钟起播）：`relay_start took≈3.1s start_ms=1798492 dur_ms=2770612 live=false trimmed=true`，ffmpeg 0.4ms 取走 27339 字节裁剪列表并直接抓分片 449，`wait_ready(256_000, 2000)` ≈5.5s，电视取流首字节 12ms。
+- 真窗口回归脚本在仓库外 `.tools/`（不上传）：`drive_v325.py c`（老设备兼容投屏预缓存回归）7 项全 PASS；`drive_v326.py`（控制栏改版）11 项全 PASS。
 
 ---
 
-## 8. 设计决策记录（ADR）
+## 6. 已知限制
 
-| # | 决策 | 理由 / 备选与代价 |
-| --- | --- | --- |
-| 1 | v0.1 只做 HTTP CMS 驱动，不执行 JAR/JS | 执行 JVM 需要外部运行时或 JNI，与"单二进制"目标冲突；按 `api` 形态判定最稳，不依赖各家 `type` 语义；代价是覆盖率受限于配置里直连 CMS 的比例 → 由"裸 CMS 地址即可当配置"+#13 路线图补足 |
-| 2 | 所有播放统一走服务端代理并重写 m3u8 | 浏览器无法设置 Referer/UA、且跨域；重写相对地址/KEY URI 才能稳定播放；代价是流量经本机（局域网无压力），长视频/直播对单连接有一定吞吐要求（流式透传，不落盘） |
-| 3 | 前端与 hls.js 用 `include_str!` 内嵌 | 单文件分发、无需 Node/构建、离线局域网可用；代价是改前端需重新编译（release 约 1 分钟） |
-| 4 | `reqwest` 选 `native-tls` | Windows gnu 工具链无 OpenSSL；schannel 天然可用；Linux/macOS 用系统 TLS；代价是不同平台 TLS 行为略有差异（v0.1 不影响功能） |
-| 5 | 持久化用 JSON 文件而非 SQLite | v0.1 只需保存"当前配置来源 + 上次原文"；历史/收藏留在浏览器 localStorage；避免为小状态引入数据库与迁移 |
-| 6 | `/api/resolve` 业务失败返回 HTTP 200 + `ok:false` | 前端需要拿到 `tried[]` 展示和"换解析"；若用非 2xx 会和网络错误混淆；HTTP 错误只表示请求本身有问题 |
-| 7 | 解析器并发 4 路取最快成功 | 配置常有 10~30 个解析器且不少已失效；串行体验差；并发过高对解析站不友好；失败列表用于排障 |
-| 8 | 支持把裸 CMS 地址当配置 | 大幅降低上手门槛：任意苹果 CMS 接口直接可用，不必先找现成 TVBox 订阅 |
-| 9 | 站点支持性**判定并暴露原因** | 不做"静默丢弃"：设置页列出不支持站点及 `reason`，避免用户误以为配置没生效 |
-| 10 | 配置来源保存规则 | 优先 `--config`，否则 `source.json`；URL 失败自动回退 `config_cache.json`（仅同 URL）；加载失败不覆盖旧配置 |
+- HLS 快速路径起点按分片边界对齐（常见 4 秒 / 片，误差 0～1 片）；加密 HLS 需 KEY 可被 ffmpeg 读取（KEY 状态已带到裁剪列表头部）；需 Cookie / 自定义鉴权头或 fMP4 列表等极端片源取列表失败时自动退回 `ffmpeg -i` 探测 + `-ss`；直播 HLS 不裁剪（起点 0、不可拖）。
+- 老设备兼容投屏首播等待取决于片源列表请求（约 1～3 秒）+ 预热（256KB / 2 秒媒体）+ 首分片下载速度（慢速网络下 1.24MB 分片可能 55～190KB/s，6～22 秒）；界面「连接中…」期间界面不冻结但需等待。
+- 转码吃 CPU（libx264 veryfast CRF 23 + fps 归一 + AAC 128k），低配机器投 4K / HEVC 可能卡顿；直拷仅限单文件 H.264 + AAC/MP3 / 无音频。
+- 中继只提供单个顺序流（`Accept-Ranges: none`），电视端原生拖动不可用，拖动由本机重建中继替代；投屏中本机不能暂停（由电视遥控器控制）；普通投屏不获取电视进度、不可拖、不参与自动跳片头片尾。
+- WebView2 引擎下视频信息无编码 / 帧率 / 音频 / 硬解 / 码率细节；两个引擎均无法播放 DRM 或浏览器 / mpv 不支持的编码；`libmpv-2.dll` / `ffmpeg.exe` 自动下载为预留功能。
+- 播放进度、片头片尾偏移等以 `data/native.json` 为准；换站点或换影片 id 的同一部片需重新标记偏移；片头片尾按每部片一组偏移，各集片头长度差异大时只能取折中值。
+- 其他：测速只做一次；设置页频道列表最多列 120 个、详情最多绘前 600 集；浅色主题下不提供独立位图图标资源；`--web` 默认监听 `0.0.0.0:9527` 会触发防火墙提示（仅本机可加 `--host 127.0.0.1`）。
 
 ---
 
-## 9. 安全与合规
+## 7. 术语
 
-- **默认绑定 `0.0.0.0`** 是为了局域网电视/手机可直接访问；服务**无鉴权**且内置通用代理（`/api/proxy` 可请求任意 http/https 地址），**只应在可信局域网使用**，不要做端口映射/公网暴露；仅本机使用请加 `--host 127.0.0.1`。
-- 代理与图片代理只允许 `http/https`，拒绝 `file:` 等协议；静态路由白名单防路径穿越。
-- 来自配置的自定义 Header 经 `valid_header` 校验（合法 HeaderName + HeaderValue），防止脏数据导致请求构造失败或头注入。
-- 图片响应体上限 10MB、m3u8 文本判定上限 2MB，避免误把大文件读入内存（其余流式）。
-- 配置/响应文本仅用于解析展示；前端所有动态内容经 `esc()` HTML 转义，属性同样转义。
-- **合规**：项目不内置任何影视/直播源；`configs/demo.json` 仅含 iptv-org 公开频道列表；用户需自行确保所填配置与内容合法。
-
----
-
-## 10. 测试与验证
-
-1. **单元测试**（`cargo test`，13 项）：JSONC 清洗、直链判定、URL join、配置归一化（重复 key / csp 标记 / lives.urls）、裸 CMS 合成、剧集与线路解析、CMS URL 构造（中文编码）、HTML 转义 m3u8 提取、JSON 解析器路径、m3u8 重写（相对/绝对/KEY URI）、TXT/M3U 直播解析。
-2. **端到端**（`scripts/mock_server.py` + `scripts/e2e_check.py`，**67 项断言全过**）：见 README「自测」。覆盖成功/失败/边界/状态码/缓存外行为/配置热加载/非法配置不破坏旧配置。
-3. **真实网络验证**：
-   - iptv-org 中国 M3U（HTTPS，2026-12-25）：28 分组 / 165 频道解析成功；
-   - Apple BipBop HLS：主清单 → 子清单（308 行 → 100 分片）→ 分片（video/mp4）三级代理全通；
-   - ABN China 直播 m3u8 代理成功重写；失效源（如过期 IPTV 频道）正确返回 502。
-4. **界面验证**：Edge 159 无头模式截图检查 首页 / 搜索 / 详情 / 直播 / 设置 / 播放页；确认播放页 hls.js 解析 mock m3u8 并显示时长（20s）。
-5. **构建/运行验证**：`cargo build --release`（thin LTO，约 59s，产物 7.9MB）；`objdump -p` 确认仅依赖系统 DLL；在清空 PATH 的环境下 `--help` 正常运行。
-
----
-
-## 11. 已知限制（v0.1）
-
-| 类别 | 限制 | 影响/备注 |
-| --- | --- | --- |
-| 站点驱动 | 不支持 `csp_*`/JAR/drpy 站点 | 设置页列出原因；可用站点取决于配置里 HTTP CMS 的比例 |
-| CMS 协议 | 仅 MacCMS v10 风格 JSON；GBK/GB2312 响应按 UTF-8 有损解码 | 少数老站中文会乱码 |
-| 筛选 | `filters` 定义与 `f=` 参数未做 UI，仅透传 `f` | 分类页只有分页 |
-| 推荐 | 无豆瓣推荐/热播榜 | 首页为"各站点最新" |
-| 播放 | HLS 仅 m3u8；`.mpd`/flv 直链依赖浏览器能力；`flv` 需后端代理但无 flv.js；有 DRM/加密私有协议不支持 | m3u8 AES-128 可播（KEY 已重写） |
-| 解析 | 仅 type 0/1 两类；不做 WebView 嗅探；按 flag 路由未实现；只取第一个匹到的媒体地址 | 部分站点需专用解析或 `flag` 匹配 |
-| 直播 | 无 EPG、无台标兜底、无"同一频道多源自动换源"、无收藏 | 频道列表和换台可用 |
-| 播放进度 | 只记录看到第几集，不记录秒数（无断点续播） | 可后续加 `timeupdate` 节流上报/本地存 |
-| 服务 | 无鉴权、无 HTTPS、单实例内存缓存、无速率限制 | 仅限可信内网；重启缓存清空 |
-| 前端 | 无分页搜索（每站只取第 1 页）、无结果去重合并 | 搜索第一页通常够用 |
-| 数据 | 配置持久化是单份；无多订阅切换/定时更新 | 可手工换 URL |
-
----
-
-## 12. 路线图与后续迭代方式
-
-**迭代约定（配合用户需求）**：
-1. 新需求先落到本文档：更新对应章节 + 追加 ADR + 在 §14 变更记录写一行；
-2. 实现后补 `cargo test` / `e2e_check.py` 用例；接口变化同步更新 §5；
-3. 程序版本与文档版本递增；对外交付文件按约定保留旧版（`xxxV2`、`V3`…），不覆盖。
-
-**候选路线（按优先级，待需求确认）**：
-
-- **v0.2 体验向（低成本、收益直接）**
-  - 播放进度续播（本地记录秒数）；搜索每站多页；详情页筛选 UI（`filters` → `f=`）；
-  - 直播：EPG 显示、频道收藏、同频道多源切换；收藏/历史导出导入；
-  - 缓存落盘、配置定时刷新；`/api/health` + 简单访问令牌（`?token=` / Header）。
-- **v0.3 兼容性向（扩大可用站点）**
-  - 内置常用 `csp` 逻辑的 Rust 原生重写：如 `csp_Douban`（豆瓣推荐/分类/搜索，公开 API）、`csp_AppysV2`、360kan 等常见源；
-  - 解析器按 `flag` 优先路由；type 2/更高版本解析器兼容；WebView 式嗅探（可选无头浏览器，或服务端 regex 加强）；
-  - 多配置档案与快速切换、订阅自动更新。
-- **v0.4 平台与分发**
-  - Docker 镜像 / Linux 服务；Tauri 或 Android 壳（WebView + 内嵌服务）方便直接装电视；DLNA 投屏；下载与离线缓存。
-- **长期（谨慎评估）**
-  - 兼容 JAR 爬虫：JVM sidecar（外部 java 进程 + 本地 RPC）或 Graal 静态编译原型；QuickJS（rquickjs）运行 drpy 类 JS 爬虫。
-
----
-
-## 13. 构建与运行环境（本机）
-
-| 项 | 值 |
+| 术语 | 含义 |
 | --- | --- |
-| Rust | 1.101.0（2026-12-22），`stable-x86_64-pc-windows-gnu`，`RUSTUP_HOME=~/.rustup`，`CARGO_HOME=~/.cargo`（通过 rsproxy 安装） |
-| 链接器 | MinGW-w64 gcc 16.2.0，位于项目上级 `.tools/mingw64/bin`（从清华 MSYS2 镜像获取，仅编译需要） |
-| Cargo 源 | `tvbox-rs/.cargo/config.toml`：`sparse+https://rsproxy.cn/index/` |
-| 构建命令 | `source scripts/env.sh && cargo build --release` |
-| 产物 | `target/release/tvbox.exe`（已复制到 `bin/tvbox.exe`） |
-| 运行时依赖 | 仅 Windows 系统 DLL（kernel32/crypt32/secur32/ws2_32/msvcrt/…）；无需 gcc、Node、Python |
-| 前端依赖 | 无（hls.js 本地文件随二进制内嵌） |
-| 数据文件 | `data/source.json`、`data/config_cache.json` |
+| SSDP / `IP_MULTICAST_IF` | UDP 组播 `239.255.255.250:1900` 上的 `M-SEARCH` 设备发现；按每个本机 IPv4 接口分别发送 |
+| AVTransport | UPnP 服务 `urn:schemas-upnp-org:service:AVTransport:1`：`SetAVTransportURI / Play / Stop / GetTransportInfo` 等 |
+| MPEG-TS | MPEG 传输流（`video/mp2t`，188 字节包，0x47 同步字节），中继输出格式 |
+| 老设备兼容 / 中继（Relay） | 本机 ffmpeg 把片源实时封装 / 转码为 MPEG-TS，经本机 HTTP `/cast/<token>.ts` 边转边喂给电视 |
+| 直拷 / 转码 | `-c copy` 只换封装；否则 libx264 + AAC 重编码（HLS / DASH 分段流一律转码） |
+| HLS 快速路径 | 自取 m3u8 并裁剪出从目标分片开始的播放列表，经 `/cast/<token>.m3u8` 供本机 ffmpeg 直接抓目标分片 |
+| 不连续点 | HLS 播放列表的 `#EXT-X-DISCONTINUITY`（常见于插播广告）：分辨率 / 帧率 / PTS 突变处 |
+| 预热（`wait_ready`） | 等中继转出 256KB 或 2 秒媒体（≤25 秒）后再向电视下发播放，避免电视空连断开 |
+| 提前缓存时长 | 中继已转出领先电视已播的最大媒体时长（默认 1800 秒，`cast_precache_secs`，0 = 关闭，上限 6 小时） |
+| 背压 | 时间背压（领先超过提前缓存时长或缓存 2GB 时停读）或字节背压（无客户端 2MB / 有客户端领先 8MB） |
+| 世代号 `gen` | 中继每次重开会话 +1，旧连接线程与旧读 / 进度线程发现不匹配即退出 |
+| 自动续播 | 电视中途断开后按估算位置 1.2 秒重建中继并重新下发，最多 6 次 |
+| 时间气泡 | 进度条上方的 64×24 小浮层，显示悬停 / 拖动位置对应的片源时间点（窗口模式；全屏用右侧时间标签预览） |
+| 全屏顶栏 | 全屏时鼠标移到屏幕顶部 48px 内出现的 48px 黑色条，只显示剧名 |
+| 融合输入条 | 顶栏搜索框与设置页「加载新配置」共用的圆角底框（透明输入框 + 内嵌主按钮） |
+| 后台准备投屏 | 片源探测 / 中继启动 / 预热在后台线程进行，结果按 `req_seq` 校验后回 UI 线程；期间「连接中…」、界面不冻结 |
 
 ---
 
-## 14. 变更记录
+## 8. 改动记录
 
-| 文档版本 | 日期 | 程序版本 | 变更 |
-| --- | --- | --- | --- |
-| v1 | 2026-12-25 | 0.1.0 | 初版：完成配置解析 / MacCMS 适配 / 解析器链 / 播放与图片代理（含 m3u8 重写）/ 直播 / 内嵌 Web 播放器 / 单元与 e2e 测试 / 真实源验证 |
+各版本改了什么、为什么改，统一记录在独立的改动记录文档：[**CHANGELOG.md**](../CHANGELOG.md)（每个版本的 Release 说明也取自其中对应小节）。本文正文只保留最新需求，不再重复变更流水。

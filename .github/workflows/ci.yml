@@ -10,7 +10,7 @@ name: CI/CD
 #   - 创建 GitHub Release 并顺带打上标签 v<version>（指向本次构建的提交）；
 #   - 上传 zip 与 SHA256SUMS.txt。
 # 同一版本已发布过（Release 已存在）则只构建、不重复发版；版本号没改的普通提交不会再打标签。
-# 以后发新版：改 Cargo.toml 的 version + 写对应的 CHANGELOG.md 小节 / README / 设计文档 → 推送到 main 即可自动打标签发布。
+# 以后发新版：改 Cargo.toml 的 version + 更新 docs/DESIGN.md 正文（只留最新需求）+ 写 CHANGELOG.md 新小节 → 推送到 main 即可自动打标签发布。
 
 on:
   push:
@@ -79,9 +79,6 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
-          # 0.3.22 -> V3_22，对应 README_V3_22.md / docs/DESIGN_V3_22.md
-          $parts = $ver.Split('.')
-          $docTag = "V$($parts[1])_$($parts[2])"
           $name = "RustBox-v$ver-windows-x64"
           $stage = "dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -95,16 +92,11 @@ jobs:
           if (-not $loader) { throw '未找到 WebView2Loader.dll（x64）' }
           Copy-Item $loader.FullName $stage
 
-          $readme = "README_$docTag.md"
-          if (Test-Path $readme) {
-            Copy-Item $readme (Join-Path $stage 'README.md')
-            $design = "docs/DESIGN_$docTag.md"
-            if (Test-Path $design) {
-              New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
-              Copy-Item $design (Join-Path $stage 'docs')
-            }
-          } else {
-            Copy-Item README.md $stage
+          # 文档只有一份最新口径：README.md / docs/DESIGN.md（不再按版本号找历史副本），CHANGELOG.md 记录改动过程
+          Copy-Item README.md $stage
+          if (Test-Path docs/DESIGN.md) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
+            Copy-Item docs/DESIGN.md (Join-Path $stage 'docs')
           }
           if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md $stage }
           if (Test-Path configs/demo.json) {
