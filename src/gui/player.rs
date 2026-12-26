@@ -101,6 +101,8 @@ pub fn bind_native(app: &mut App, frame: &eframe::Frame) {
         use windows_sys::Win32::Foundation::HWND;
         let parent = hwnd as HWND;
         crate::win::ensure_clip_children(parent);
+        // 标题栏左上角 + 任务栏图标 = exe 内嵌图标（按系统尺寸取 16 / 32px 档，和 exe 图标一致）
+        crate::win::ensure_window_icon(parent);
         if let Some(child) = crate::win::create_video_child(parent) {
             app.video_hwnd = Some(child as isize);
         }

@@ -1,6 +1,6 @@
 [package]
 name = "rustbox"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 description = "RustBox：TVBox 兼容的轻量影视聚合 / 直播 / 原生播放器（Rust 实现）"
 license = "MIT"

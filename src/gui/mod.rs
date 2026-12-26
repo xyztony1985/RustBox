@@ -361,12 +361,27 @@ pub struct App {
     pub started: Instant,
 }
 
+/// 窗口 / 任务栏图标：与 exe 内嵌图标同源（`assets/rustbox.ico` 的 256px 预览图，黄底白色播放三角）。
+/// eframe 创建窗口时先带上它（首帧不闪默认图标）；Windows 上随后 `win::apply_window_icon` 再从
+/// exe 的图标资源里按系统尺寸（标题栏 16px / 任务栏 32px 等）取精确档位覆盖，保证清晰一致。
+fn app_icon() -> egui::IconData {
+    match image::load_from_memory(include_bytes!("../../assets/rustbox_preview.png")) {
+        Ok(im) => {
+            let rgba = im.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData { rgba: rgba.into_raw(), width, height }
+        }
+        Err(_) => egui::IconData::default(),
+    }
+}
+
 pub fn run(rt: tokio::runtime::Runtime, state: AppState, data_dir: PathBuf) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([960.0, 600.0])
-            .with_title("RustBox"),
+            .with_title("RustBox")
+            .with_icon(app_icon()),
         vsync: true,
         ..Default::default()
     };
@@ -2367,6 +2382,11 @@ impl eframe::App for App {
         // 首次拿到主窗口句柄，创建视频子窗口
         if self.main_hwnd.is_none() {
             player::bind_native(self, frame);
+        }
+        // 每帧确认标题栏 / 任务栏图标仍是 exe 内嵌图标（win/frame 可能再次覆盖 WM_SETICON；一致时只查询不设置）
+        #[cfg(windows)]
+        if let Some(h) = self.main_hwnd {
+            crate::win::ensure_window_icon(h as windows_sys::Win32::Foundation::HWND);
         }
 
         while let Ok(m) = self.rx.try_recv() {

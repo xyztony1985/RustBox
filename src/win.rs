@@ -70,6 +70,69 @@ pub fn ensure_clip_children(parent: HWND) {
     }
 }
 
+/// 本进程从 exe 图标资源加载的 (小图标, 大图标) 句柄（只加载一次）。
+static WINDOW_ICONS: std::sync::OnceLock<(isize, isize)> = std::sync::OnceLock::new();
+
+/// 从 exe 内嵌的图标资源组（`build.rs` 写入：`RT_GROUP_ICON` id = 1，含 16–256px 共 9 档）
+/// 按当前系统图标尺寸取最合适的档位：小图标（标题栏左上角）取 `SM_CXSMICON`、大图标（任务栏 / Alt-Tab）
+/// 取 `SM_CXICON`。与资源管理器里 exe 显示的图标完全同源。
+fn load_window_icons() -> (isize, isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON,
+    };
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        // MAKEINTRESOURCEW(1)：RT_GROUP_ICON 资源 id 1（与 build.rs 生成的资源树一致）
+        let res = 1usize as *const u16;
+        let small = LoadImageW(
+            hinst,
+            res,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        ) as isize;
+        let big = LoadImageW(
+            hinst,
+            res,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        ) as isize;
+        (small, big)
+    }
+}
+
+/// 保证主窗口的标题栏小图标（左上角）与任务栏大图标始终是 exe 内嵌图标（v0.3.7）。
+/// eframe/winit 在窗口创建时按 `ViewportBuilder::with_icon` 设置过一版（256px 缩放的预览图），
+/// 且可能在首帧之后再次覆盖 `WM_SETICON`；因此每帧比对 `WM_GETICON` 是否仍是我们的资源句柄，
+/// 不一致就重新设回并同步更新窗口类图标。一致时只做一次只读查询，开销可忽略。
+pub fn ensure_window_icon(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, WM_GETICON,
+        WM_SETICON,
+    };
+    let (small, big) = *WINDOW_ICONS.get_or_init(load_window_icons);
+    unsafe {
+        if small != 0 {
+            let cur = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as isize;
+            if cur != small {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small);
+                SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+            }
+        }
+        if big != 0 {
+            let cur = SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0) as isize;
+            if cur != big {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big);
+                SetClassLongPtrW(hwnd, GCLP_HICON, big);
+            }
+        }
+    }
+}
+
 /// 在主窗口内创建一个隐藏的子窗口，作为 mpv 的视频输出目标。
 pub fn create_video_child(parent: HWND) -> Option<HWND> {
     unsafe {
