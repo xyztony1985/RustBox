@@ -349,8 +349,15 @@ pub const TITLE_ACT_FULLSCREEN: u8 = 2;
 
 /// 全屏播放时「鼠标移到顶部才显示」的自绘标题栏高度（逻辑像素，与 player.rs 共用）。
 pub const FS_TOP_H: f32 = 48.0;
-/// 全屏标题栏里每个图标按钮的边长（逻辑像素）。
-pub const FS_ICON_BTN: f32 = 48.0;
+/// 全屏标题栏里每个图标按钮的宽度（逻辑像素；v0.3.20 从 48 放大到 56，图标更醒目）。
+pub const FS_ICON_BTN: f32 = 56.0;
+/// 图标字形占按钮格高度的比例（v0.3.20 从 0.46 放大到 0.68，窗口标题栏与全屏顶栏共用）。
+const TITLE_ICON_SCALE: f32 = 0.68;
+
+/// 图标字形的像素边长：按所在条高换算，至少 8px（纯函数便于测试）。
+fn title_icon_px(bar_h: i32) -> i32 {
+    ((bar_h.max(1) as f32) * TITLE_ICON_SCALE).round().max(8.0) as i32
+}
 /// 全屏标题栏图标距窗口右边缘的间距（逻辑像素）。
 pub const FS_ICON_MARGIN: f32 = 12.0;
 
@@ -533,7 +540,7 @@ unsafe fn title_overlay_rect(main: HWND) -> Option<(i32, i32, i32, i32)> {
     // 标题栏高 = 客户区上沿 - 窗口可见上沿
     let cap_h = (pt.y - vis.top).max(20);
     let sys_btn_w = ((cap_h as f32) * 1.4375).round() as i32;
-    let btn_w = ((cap_h as f32) * 1.25).round().max(24.0) as i32;
+    let btn_w = ((cap_h as f32) * 1.5).round().max(24.0) as i32; // v0.3.20：格子从 1.25 倍加宽到 1.5 倍
     let total = btn_w * 2;
     let margin = ((cap_h as f32) * 0.156).round() as i32; // 与最小化按钮间留一点空隙
     let x = vis.right - sys_btn_w * 3 - total - margin;
@@ -680,20 +687,21 @@ unsafe fn paint_title_icons(hwnd: HWND) {
             let x1 = ((i + 1) * bw).min(w);
             for y in 0..h {
                 for x in x0..x1 {
-                    buf[y * w + x] = 0xFF00_0000 | pack_rgb(32, 35, 46);
+                    buf[y * w + x] = 0xFF00_0000 | pack_rgb(40, 46, 62);
                 }
             }
         }
         let (ir, ig, ib) = if i == 0 && cast_on {
             if hovered {
-                (255, 220, 130)
+                (255, 226, 148)
             } else {
                 (255, 198, 64) // 投屏中：强调色（与底栏「投屏中」一致）
             }
         } else if hovered {
-            (244, 247, 252)
+            (255, 255, 255)
         } else {
-            (204, 211, 224)
+            // v0.3.20：普通态提亮（原 204,211,224），在黑底标题栏上更明显
+            (228, 233, 242)
         };
         // 全屏模式下第二个图标画成「退出全屏」（四角向内箭头）
         let kind = if i == 1 && fs { 2 } else { i };
@@ -726,7 +734,7 @@ unsafe fn paint_title_icons(hwnd: HWND) {
 
 /// 在按钮区域 `[bx, bx+bw) × [0, h)` 中央按覆盖率画图标（0 = 投屏，1 = 全屏，2 = 退出全屏），带抗锯齿。
 fn draw_title_icon(buf: &mut [u32], w: usize, h: usize, kind: usize, bx: usize, bw: usize, col: (u8, u8, u8)) {
-    let ip = ((h as f32) * 0.46).round().max(8.0) as i32;
+    let ip = title_icon_px(h as i32);
     let cx = bx as i32 + (bw as i32 - ip) / 2;
     let cy = (h as i32 - ip) / 2;
     let step = 24.0 / ip as f32;
@@ -1347,15 +1355,24 @@ mod tests {
 
     #[test]
     fn fs_icon_rect_sits_at_top_right_and_hides_when_too_narrow() {
-        // 100% 缩放、1920 宽：每格 48、间距 12 → 贴右上角
+        // 100% 缩放、1920 宽：每格 56（v0.3.20 放大）、间距 12 → 贴右上角
         let r = fs_icon_rect(0, 0, 1920, 1.0).unwrap();
-        assert_eq!(r, (1920 - 12 - 96, 0, 96, 48));
+        assert_eq!(r, (1920 - 12 - 112, 0, 112, 48));
         // 200% 缩放（ppp=2）：尺寸按比例放大，高 = 顶栏高 48 逻辑像素
         let r2 = fs_icon_rect(0, 0, 2560, 2.0).unwrap();
-        assert_eq!(r2, (2560 - 24 - 192, 0, 192, 96));
+        assert_eq!(r2, (2560 - 24 - 224, 0, 224, 96));
         assert_eq!(r2.3, (FS_TOP_H * 2.0) as i32);
         // 窗口比图标区还窄：不显示
         assert!(fs_icon_rect(0, 0, 100, 1.0).is_none());
+    }
+
+    #[test]
+    fn title_icon_glyph_is_large_enough_in_title_bar() {
+        // v0.3.20：字形占条高 68%，在 58px 物理标题栏（200% 缩放）里约 39px，比原来的 0.46（约 27px）明显更大
+        assert_eq!(title_icon_px(58), 39);
+        assert_eq!(title_icon_px(48), 33);
+        assert!(title_icon_px(58) >= 36);
+        assert_eq!(FS_ICON_BTN, 56.0);
     }
 
     #[test]

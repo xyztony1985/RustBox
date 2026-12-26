@@ -275,6 +275,12 @@ fn default_volume() -> f64 {
     100.0
 }
 
+/// v0.3.20：播放界面点窗口右上角关闭按钮（×）或 Alt+F4 时的去向——在播放器里只关闭播放器、
+/// 回到播放前的页面；不在播放器里才真正退出应用（纯函数便于测试）。
+pub(crate) fn close_request_returns_to_previous(playing: bool) -> bool {
+    playing
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2734,6 +2740,15 @@ impl eframe::App for App {
         // 主题：egui 已按「偏好 + 系统主题」解析出当前明暗，自绘调色板跟着切换
         theme::set_dark(ctx.theme() == egui::Theme::Dark);
 
+        // v0.3.20：播放界面点窗口右上角关闭按钮（×）/ Alt+F4 不退出整个程序，而是关闭播放器
+        // 回到播放前的页面（保存进度 / 停 mpv / 结束投屏 / 退全屏都在 close_player 里）；非播放界面照常退出
+        if ctx.input(|i| i.viewport().close_requested())
+            && close_request_returns_to_previous(self.player.is_some())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            player::close_player(self, ctx);
+        }
+
         // 首次拿到主窗口句柄，创建视频子窗口
         if self.main_hwnd.is_none() {
             player::bind_native(self, frame);
@@ -3070,5 +3085,13 @@ mod tests {
         let with = NativeData { window: Some(ok), ..Default::default() };
         let back: NativeData = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back.window, Some(ok));
+    }
+
+    #[test]
+    fn close_request_returns_to_previous_page_only_in_player() {
+        // v0.3.20：播放界面点窗口关闭按钮 → 只关闭播放器回到播放前的页面（应用不退出）
+        assert!(close_request_returns_to_previous(true));
+        // 非播放界面点关闭 → 正常退出应用
+        assert!(!close_request_returns_to_previous(false));
     }
 }
