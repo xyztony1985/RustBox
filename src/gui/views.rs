@@ -870,7 +870,18 @@ impl App {
                                 let tw = (rect.right() - 10.0 - tx).max(40.0);
                                 let name = theme::truncate(&h.name, tw, 14.5);
                                 theme::text(&p, Pos2::new(tx, rect.top() + 16.0), &name, 14.5, pal.text);
-                                let sub = format!("看到第 {} 集 · 点击继续", h.ep_idx + 1);
+                                // 有播放进度记录时顺带显示上次看到的位置（v0.3.14）
+                                let resumed = super::resume_key_for(&h.site, &h.id, h.ep_idx)
+                                    .and_then(|k| self.native.resume.get(&k).map(|r| r.pos))
+                                    .filter(|p| *p >= 1.0);
+                                let sub = match resumed {
+                                    Some(p) => format!(
+                                        "看到第 {} 集 {} · 点击继续",
+                                        h.ep_idx + 1,
+                                        super::player::fmt_time(p)
+                                    ),
+                                    None => format!("看到第 {} 集 · 点击继续", h.ep_idx + 1),
+                                };
                                 theme::text(
                                     &p,
                                     Pos2::new(tx, rect.top() + 42.0),

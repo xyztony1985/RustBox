@@ -105,6 +105,46 @@ pub struct PlayerState {
     pub skip_intro_done: bool,
     /// 本集是否已经自动跳过片尾（触发切下一集 / 重新加载本集时复位）
     pub skip_outro_done: bool,
+    // ── 播放进度记忆（v0.3.14）
+    /// 当前正在播放的这一集的进度记录键（`site|id|集序号`）；直播 / 无影片标识时为 None
+    pub resume_key: Option<String>,
+    /// 加载完成后要跳到的上次播放位置（秒）：`start_current` 从进度记录里取出，FileLoaded 时执行一次
+    pub resume_to: Option<f64>,
+    /// 最近一次把进度写盘的时刻（播放中每 5 秒自动保存一次）
+    pub progress_saved_at: Instant,
+    // ── 视频信息面板（v0.3.14）
+    /// 从 mpv 读到的媒体信息（编码 / 分辨率 / 帧率 / 码率等），播放开始时清空
+    pub info: MediaInfo,
+    /// 本次加载是否已经读到过媒体信息
+    pub info_probed: bool,
+    /// 上次刷新媒体信息的时刻（播放中低频刷新，编码等属性在 FileLoaded 后才陆续可用）
+    pub info_at: Option<Instant>,
+    /// 鼠标悬停在「i」图标或信息卡片上时续期；过期即收起
+    pub info_hover_until: Option<Instant>,
+}
+
+/// 当前播放媒体的技术信息（v0.3.14 信息面板）：全部来自 mpv 属性，播放器不自己探测。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaInfo {
+    /// 视频编码全称（如 `H264 / AVC / MPEG-4 AVC`）
+    pub video_codec: String,
+    /// 视频编码短名（如 `h264`）
+    pub video_format: String,
+    /// 音频编码全称（如 `AAC (LC)`）
+    pub audio_codec: String,
+    /// 视频宽 / 高（像素；0 = 未知）
+    pub width: i64,
+    pub height: i64,
+    /// 帧率（fps；0 = 未知）
+    pub fps: f64,
+    /// 硬件解码器名（`no` = 软解）
+    pub hwdec: String,
+    /// 视频 / 音频码率（bps；0 = 未知）
+    pub video_bitrate: f64,
+    pub audio_bitrate: f64,
+    /// 音频采样率（Hz）与声道数（0 = 未知）
+    pub sample_rate: i64,
+    pub channels: i64,
 }
 
 // ───────────────────────────── 窗口 / mpv ─────────────────────────────
@@ -237,6 +277,13 @@ pub fn play_from_detail(app: &mut App) {
         ep_kbd: false,
         skip_intro_done: false,
         skip_outro_done: false,
+        resume_key: None,
+        resume_to: None,
+        progress_saved_at: Instant::now(),
+        info: MediaInfo::default(),
+        info_probed: false,
+        info_at: None,
+        info_hover_until: None,
     });
     start_current(app);
 }
@@ -289,8 +336,120 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         ep_kbd: false,
         skip_intro_done: false,
         skip_outro_done: false,
+        resume_key: None,
+        resume_to: None,
+        progress_saved_at: Instant::now(),
+        info: MediaInfo::default(),
+        info_probed: false,
+        info_at: None,
+        info_hover_until: None,
     });
     start_current(app);
+}
+
+// ───────────────────────────── 播放进度记忆（v0.3.14） ─────────────────────────────
+
+/// 一次进度记录的判定（纯函数，便于单测）：由当前播放位置与总时长决定 记下 / 清除 / 不动。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PosAct {
+    /// 开头 3 秒内（还没开始看）或非法数值：保留原有记录不动
+    Skip,
+    /// 已播到结尾 3 秒内：清掉该集记录（下次从头播）
+    Clear,
+    /// 记下该位置（秒，四舍五入到 0.1 秒）
+    Save(f64),
+}
+
+pub(crate) fn pos_action(pos: f64, dur: f64) -> PosAct {
+    if !pos.is_finite() || pos < 0.0 {
+        return PosAct::Skip;
+    }
+    if pos < 3.0 {
+        return PosAct::Skip;
+    }
+    if dur.is_finite() && dur > 0.0 && dur - pos <= 3.0 {
+        return PosAct::Clear;
+    }
+    PosAct::Save((pos * 10.0).round() / 10.0)
+}
+
+/// 进度记录上限（不同影片 / 集数很多时只保留最近更新的这么多条）
+const RESUME_CAP: usize = 300;
+
+fn clear_resume_entry(app: &mut App, key: &str) -> bool {
+    if app.native.resume.remove(key).is_some() {
+        app.save_native();
+        true
+    } else {
+        false
+    }
+}
+
+/// 记下 / 清除当前这一集的播放进度。
+/// - `completed = true`：这一集已播完（EOF / 自动跳过片尾切下一集），直接删掉该集记录
+/// - `notify = true`：本次确实写入了进度时弹 toast（退出播放时用）
+pub(crate) fn save_progress(app: &mut App, completed: bool, notify: bool) -> Option<f64> {
+    let (key, pos, dur, allowed) = {
+        let p = app.player.as_ref()?;
+        if p.kind != PlayerKind::Vod {
+            return None;
+        }
+        let key = p.resume_key.clone()?;
+        let casting_compat = app.cast.active.is_some() && app.cast.compat;
+        let allowed = matches!(p.status, PlayStatus::Playing) || casting_compat;
+        // 兼容投屏中 p.time 是中继已转出的媒体时间（本地片源/快网络下一瞬间就跑完），
+        // 不能当作「看到了哪里」；改用电视实际播放位置的估算值（中继起点 + 电视连上后经过的时间）
+        let pos = if casting_compat { app.cast_watch_pos() } else { p.time };
+        (key, pos, p.dur, allowed)
+    };
+    if completed {
+        clear_resume_entry(app, &key);
+        return None;
+    }
+    if !allowed {
+        return None;
+    }
+    match pos_action(pos, dur) {
+        PosAct::Skip => None,
+        PosAct::Clear => {
+            clear_resume_entry(app, &key);
+            None
+        }
+        PosAct::Save(sec) => {
+            let ts = crate::util::now_ts();
+            app.native.resume.insert(
+                key,
+                super::ResumePos {
+                    pos: sec,
+                    dur: if dur.is_finite() && dur > 0.0 { (dur * 10.0).round() / 10.0 } else { 0.0 },
+                    ts,
+                },
+            );
+            if app.native.resume.len() > RESUME_CAP {
+                let mut items: Vec<(String, u64)> = app
+                    .native
+                    .resume
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.ts))
+                    .collect();
+                items.sort_by_key(|(_, t)| *t);
+                let drop_n = items.len() - RESUME_CAP;
+                for (k, _) in items.into_iter().take(drop_n) {
+                    app.native.resume.remove(&k);
+                }
+            }
+            app.save_native();
+            if notify {
+                app.toast(format!("已记住播放进度 {}", fmt_mark_time(sec)));
+            }
+            Some(sec)
+        }
+    }
+}
+
+/// 静默记下当前进度（投屏开始 / 断开前调用，不弹 toast）。
+pub fn save_progress_quiet(app: &mut App) {
+    save_progress(app, false, false);
 }
 
 /// 播放当前 player 里选中的那一集 / 那个频道。
@@ -311,6 +470,20 @@ pub fn start_current(app: &mut App) {
         None,
     }
     let job = {
+        // 换集 / 换线路 / 换解析 / 断开投屏后重新起播前：先记下上一段播放的进度
+        // （仍是同一集时随后会读回来续播；换集时写的是上一集自己的键）
+        save_progress(app, false, false);
+        let resume_key = app.player.as_ref().and_then(|p| match p.kind {
+            PlayerKind::Vod => super::resume_key_for(&p.site_key, &p.detail_id, p.ep_idx),
+            PlayerKind::Live => None,
+        });
+        let resume_to = resume_key.as_ref().and_then(|k| {
+            app.native
+                .resume
+                .get(k)
+                .map(|r| r.pos)
+                .filter(|pos| pos.is_finite() && *pos >= 1.0)
+        });
         let Some(p) = app.player.as_mut() else { return };
         p.seq += 1;
         p.err.clear();
@@ -323,6 +496,15 @@ pub fn start_current(app: &mut App) {
         // 新的一集：允许重新自动跳片头 / 片尾（v0.3.11）
         p.skip_intro_done = false;
         p.skip_outro_done = false;
+        // 播放进度（v0.3.14）：本集上次停下的位置在文件加载完成后跳回
+        p.resume_key = resume_key;
+        p.resume_to = resume_to;
+        p.progress_saved_at = Instant::now();
+        // 新媒体：技术信息重新探测（v0.3.14 信息面板）
+        p.info = MediaInfo::default();
+        p.info_probed = false;
+        p.info_at = None;
+        p.info_hover_until = None;
         match p.kind {
             PlayerKind::Live => {
                 let url = p.live_channels.get(p.live_ch).map(|c| c.url.clone()).unwrap_or_default();
@@ -471,10 +653,40 @@ pub fn on_resolved(app: &mut App, seq: u64, out: ResolveOutcome) {
 pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
     match ev {
         MpvEvent::FileLoaded => {
+            let mut resume: Option<f64> = None;
             if let Some(p) = app.player.as_mut() {
                 if matches!(p.status, PlayStatus::Starting) {
                     p.status = PlayStatus::Playing;
                 }
+                // 文件加载完成：切到上次退出时的播放位置（v0.3.14），只执行一次
+                if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
+                    if let Some(sec) = p.resume_to.take() {
+                        p.time = sec;
+                        resume = Some(sec);
+                    }
+                    // 新媒体：重新读一次技术信息（分辨率 / 编码等此时才就绪）
+                    p.info_probed = false;
+                }
+            }
+            if let Some(sec) = resume {
+                if let Some(m) = &app.mpv {
+                    let _ = m.command(&["seek", &format!("{:.3}", sec), "absolute"]);
+                }
+                // 已经回到片头之后：本集不再自动跳片头
+                let intro = app
+                    .player
+                    .as_ref()
+                    .and_then(skip_mark_key)
+                    .and_then(|k| app.native.skip_marks.get(&k))
+                    .and_then(|m| m.intro);
+                if let Some(p) = app.player.as_mut() {
+                    if let Some(i) = intro {
+                        if sec >= i {
+                            p.skip_intro_done = true;
+                        }
+                    }
+                }
+                app.toast(format!("已回到上次播放位置 {}", fmt_mark_time(sec)));
             }
         }
         MpvEvent::EndFile {
@@ -487,6 +699,7 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
                 return;
             }
             let mut auto_next = false;
+            let mut eof_finished = false;
             {
                 let Some(p) = app.player.as_mut() else { return };
                 if matches!(p.status, PlayStatus::Resolving) {
@@ -506,6 +719,14 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
                         .map(|s| s.episodes.len())
                         .unwrap_or(0);
                     auto_next = p.ep_idx + 1 < n;
+                    eof_finished = true;
+                }
+            }
+            if eof_finished {
+                // 这一集已播完：删掉它的进度记录（下次从该集开头播），再自动连播下一集
+                save_progress(app, true, false);
+                if let Some(p) = app.player.as_mut() {
+                    p.resume_key = None;
                 }
             }
             if auto_next {
@@ -528,6 +749,8 @@ pub fn set_fullscreen(app: &mut App, ctx: &egui::Context, on: bool) {
 }
 
 pub fn close_player(app: &mut App, ctx: &egui::Context) {
+    // 退出播放前记下当前这一集的播放进度（下次播放同一集回到这里；紧邻结尾则清掉记录）
+    save_progress(app, false, true);
     if let Some(m) = &app.mpv {
         m.stop();
     }
@@ -986,6 +1209,61 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
 
 // ───────────────────────────── 属性轮询 ─────────────────────────────
 
+/// 从 mpv 读取当前媒体的技术信息（v0.3.14 信息面板）：编码 / 分辨率 / 帧率 / 码率 / 硬解。
+/// 任一属性在当前片源或 mpv 版本上不可用时留空，信息面板按空值省略对应行。
+fn read_media_info(m: &Mpv) -> MediaInfo {
+    let raw = |k: &str| -> String {
+        m.get_prop_string(k).map(|v| v.trim().to_string()).unwrap_or_default()
+    };
+    let numv = |k: &str| -> f64 {
+        if let Some(v) = m.get_prop_f64(k) {
+            if v.is_finite() && v > 0.0 {
+                return v;
+            }
+        }
+        m.get_prop_i64(k).map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(0.0)
+    };
+    let intv = |k: &str| -> i64 {
+        if let Some(v) = m.get_prop_i64(k) {
+            if v > 0 {
+                return v;
+            }
+        }
+        m.get_prop_f64(k)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.round() as i64)
+            .unwrap_or(0)
+    };
+    let mut width = intv("width");
+    let mut height = intv("height");
+    if width <= 0 || height <= 0 {
+        width = intv("dwidth");
+        height = intv("dheight");
+    }
+    let mut fps = numv("container-fps");
+    if fps <= 0.0 {
+        fps = numv("estimated-vf-fps");
+    }
+    if fps > 1000.0 {
+        fps = 0.0;
+    }
+    let hwdec_raw = raw("hwdec-current");
+    let hwdec = if hwdec_raw == "no" { "no".to_string() } else { hwdec_raw };
+    MediaInfo {
+        video_codec: raw("video-codec"),
+        video_format: raw("video-format"),
+        audio_codec: raw("audio-codec"),
+        width,
+        height,
+        fps,
+        hwdec,
+        video_bitrate: numv("video-bitrate"),
+        audio_bitrate: numv("audio-bitrate"),
+        sample_rate: intv("audio-params/samplerate"),
+        channels: intv("audio-params/channel-count"),
+    }
+}
+
 pub fn poll_player(app: &mut App) {
     if app.player.is_none() {
         return;
@@ -994,10 +1272,13 @@ pub fn poll_player(app: &mut App) {
         return;
     }
     app.last_probe = Instant::now();
-    let Some(m) = app.mpv.as_ref() else { return };
+    let Some(m) = app.mpv.clone() else { return };
     let time = m.get_prop_f64("time-pos");
     let dur = m.get_prop_f64("duration");
     let paused = m.get_prop_flag("pause");
+    let now = Instant::now();
+    let mut want_info = false;
+    let mut want_save = false;
     if let Some(p) = app.player.as_mut() {
         if let Some(t) = time {
             if t.is_finite() && t >= 0.0 {
@@ -1012,6 +1293,34 @@ pub fn poll_player(app: &mut App) {
         if let Some(pa) = paused {
             p.paused = pa;
         }
+        if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
+            let casting = app.cast.active.is_some();
+            // 信息面板：刚起播 / 每秒半刷新一次（编码等属性在 FileLoaded 后才陆续就绪）
+            if !casting
+                && (!p.info_probed
+                    || p.info_at
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(1500))
+                        .unwrap_or(true))
+            {
+                want_info = true;
+                p.info_at = Some(now);
+            }
+            // 播放进度：每 5 秒自动写盘一次（异常退出 / 直接关窗口也不丢进度）
+            if p.progress_saved_at.elapsed() >= Duration::from_secs(5) {
+                p.progress_saved_at = now;
+                want_save = true;
+            }
+        }
+    }
+    if want_info {
+        let info = read_media_info(&m);
+        if let Some(p) = app.player.as_mut() {
+            p.info = info;
+            p.info_probed = true;
+        }
+    }
+    if want_save {
+        save_progress(app, false, false);
     }
     apply_auto_skip(app);
 }
@@ -1321,19 +1630,25 @@ fn apply_auto_skip(app: &mut App) {
 /// 自动连播 / 跳过片尾：切到当前线路的下一集并开始播放（没有下一集时返回 false）。
 /// 同步详情页当前选中的剧集（退出播放器回到详情时高亮不会停在上一集）与选集浮窗光标。
 fn advance_next_episode(app: &mut App) -> bool {
+    let can = app
+        .player
+        .as_ref()
+        .map(|p| {
+            p.kind == PlayerKind::Vod
+                && p.sources
+                    .get(p.src_idx)
+                    .map(|s| p.ep_idx + 1 < s.episodes.len())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !can {
+        return false;
+    }
+    // 当前这一集到此为止（播完 / 跳过片尾）：清掉它的进度记录，再切下一集
+    save_progress(app, true, false);
     let next = {
         let Some(p) = app.player.as_mut() else { return false };
-        if p.kind != PlayerKind::Vod {
-            return false;
-        }
-        let n = p
-            .sources
-            .get(p.src_idx)
-            .map(|s| s.episodes.len())
-            .unwrap_or(0);
-        if p.ep_idx + 1 >= n {
-            return false;
-        }
+        p.resume_key = None;
         p.ep_idx += 1;
         p.ep_cursor = p.ep_idx;
         p.ep_reveal = true;
@@ -1497,6 +1812,276 @@ pub(crate) fn ep_move_cursor(cur: usize, n: usize, dx: i32, dy: i32, cols: usize
     row_start + col
 }
 
+// ───────────────────────────── 控制条自动隐藏 & 视频信息（v0.3.14） ─────────────────────────────
+
+/// 本机播放中鼠标静止多久后自动隐藏底部控制条
+pub(crate) const CTRL_IDLE_MS: u64 = 5000;
+/// 「i」视频信息圆圈半径
+pub(crate) const INFO_BTN_R: f32 = 14.0;
+/// 按钮区右侧为「i」圆圈预留的宽度（直径 28 + 8 间距）
+pub(crate) const INFO_RESERVE: f32 = 36.0;
+pub(crate) const INFO_CARD_W: f32 = 480.0;
+pub(crate) const INFO_PAD: f32 = 16.0;
+pub(crate) const INFO_LABEL_W: f32 = 62.0;
+pub(crate) const INFO_HEAD_H: f32 = 62.0;
+pub(crate) const INFO_ROW_H: f32 = 20.0;
+pub(crate) const INFO_URL_LINE_H: f32 = 16.5;
+
+/// 「i」圆圈中心：窗口模式在按钮行最右端；全屏模式在按钮区与时间标签之间。
+pub(crate) fn info_btn_center(screen: Rect, fullscreen: bool, bar_top: f32) -> Pos2 {
+    if fullscreen {
+        Pos2::new(screen.right() - 22.0 - 140.0 - INFO_BTN_R, bar_top + 46.0)
+    } else {
+        Pos2::new(screen.right() - 16.0 - INFO_BTN_R, bar_top + 44.0)
+    }
+}
+
+fn fmt_fps(fps: f64) -> String {
+    if !fps.is_finite() || fps <= 0.0 {
+        return String::new();
+    }
+    if (fps - fps.round()).abs() < 0.005 {
+        format!("{} fps", fps.round() as i64)
+    } else {
+        format!("{:.2} fps", fps)
+    }
+}
+
+pub(crate) fn fmt_bitrate(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return String::new();
+    }
+    if bps >= 1_000_000.0 {
+        format!("{:.2} Mbps", bps / 1_000_000.0)
+    } else {
+        format!("{} kbps", ((bps / 1000.0).round() as i64).max(1))
+    }
+}
+
+fn fmt_hz(hz: i64) -> String {
+    if hz <= 0 {
+        return String::new();
+    }
+    if hz % 1000 == 0 {
+        format!("{} kHz", hz / 1000)
+    } else {
+        format!("{} Hz", hz)
+    }
+}
+
+/// 信息卡片里的技术信息行（标签 + 值）：视频编码、画面、音频编码、解码方式、码率。
+/// 投屏中本机不解码：只给一行说明（标题 / 地址仍由卡片头部与地址块展示）。
+pub(crate) fn info_tech_rows(info: &MediaInfo, casting: bool) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    if casting {
+        rows.push(("状态", "投屏中：由电视播放，本机不解码".to_string()));
+        return rows;
+    }
+    let vc = if info.video_codec.is_empty() {
+        info.video_format.clone()
+    } else if info.video_format.is_empty()
+        || info
+            .video_codec
+            .to_ascii_lowercase()
+            .contains(&info.video_format.to_ascii_lowercase())
+    {
+        info.video_codec.clone()
+    } else {
+        format!("{}（{}）", info.video_codec, info.video_format)
+    };
+    if !vc.is_empty() {
+        rows.push(("视频编码", vc));
+    }
+    let mut pic: Vec<String> = Vec::new();
+    if info.width > 0 && info.height > 0 {
+        pic.push(format!("{} × {}", info.width, info.height));
+    }
+    let fps = fmt_fps(info.fps);
+    if !fps.is_empty() {
+        pic.push(fps);
+    }
+    if !pic.is_empty() {
+        rows.push(("画面", pic.join(" · ")));
+    }
+    let mut ac: Vec<String> = Vec::new();
+    if !info.audio_codec.is_empty() {
+        ac.push(info.audio_codec.clone());
+    }
+    let hz = fmt_hz(info.sample_rate);
+    if !hz.is_empty() {
+        ac.push(hz);
+    }
+    if info.channels > 0 {
+        ac.push(format!("{} 声道", info.channels));
+    }
+    if !ac.is_empty() {
+        rows.push(("音频编码", ac.join(" · ")));
+    }
+    if !info.hwdec.is_empty() {
+        let d = if info.hwdec == "no" {
+            "软件解码".to_string()
+        } else {
+            format!("硬件解码（{}）", info.hwdec)
+        };
+        rows.push(("解码方式", d));
+    } else if !info.video_codec.is_empty() || info.width > 0 {
+        rows.push(("解码方式", "软件解码".to_string()));
+    }
+    let vb = fmt_bitrate(info.video_bitrate);
+    let ab = fmt_bitrate(info.audio_bitrate);
+    if !vb.is_empty() || !ab.is_empty() {
+        let mut parts = Vec::new();
+        if !vb.is_empty() {
+            parts.push(format!("视频 {}", vb));
+        }
+        if !ab.is_empty() {
+            parts.push(format!("音频 {}", ab));
+        }
+        rows.push(("码率", parts.join(" · ")));
+    }
+    rows
+}
+
+/// 按字符数把长地址折行（最多 `max_lines` 行；截断时末行以省略号结尾）。
+pub(crate) fn wrap_chars(s: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let max_chars = max_chars.max(8);
+    let max_lines = max_lines.max(1);
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() && out.len() < max_lines {
+        let end = (i + max_chars).min(chars.len());
+        let mut line: String = chars[i..end].iter().collect();
+        if out.len() + 1 == max_lines && end < chars.len() {
+            line.pop();
+            line.push('…');
+        }
+        out.push(line);
+        i = end;
+    }
+    out
+}
+
+/// 信息卡片高度：头部 + 技术行（20px/行）+ 地址块（16.5px/行）+ 上下留白。
+pub(crate) fn info_card_height(tech_rows: usize, url_line_counts: &[usize]) -> f32 {
+    let mut h = INFO_HEAD_H + tech_rows as f32 * INFO_ROW_H;
+    let url_lines: usize = url_line_counts.iter().sum();
+    if url_lines > 0 {
+        if tech_rows > 0 {
+            h += 6.0;
+        }
+        h += url_lines as f32 * INFO_URL_LINE_H;
+    }
+    h + 12.0
+}
+
+/// 信息卡片矩形：贴在「i」圆圈与控制条上方；水平右对齐到圆圈并夹在屏幕内，顶部不越界。
+pub(crate) fn info_card_rect(screen: Rect, anchor: Pos2, bar_top: f32, h: f32) -> Rect {
+    let w = INFO_CARD_W.min((screen.width() - 32.0).max(240.0));
+    let min_x = screen.left() + 12.0;
+    let max_x = (screen.right() - 12.0 - w).max(min_x);
+    let x = (anchor.x - w + INFO_BTN_R + 8.0).clamp(min_x, max_x);
+    let top = (bar_top - 12.0 - h).max(screen.top() + 12.0);
+    Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, h))
+}
+
+fn draw_info_icon(p: &egui::Painter, pal: &theme::Palette, center: Pos2, hovered: bool) {
+    let fill = if hovered { pal.accent_deep } else { Color32::from_rgb(24, 29, 44) };
+    let border = if hovered { pal.accent } else { Color32::from_rgb(58, 69, 94) };
+    p.circle_filled(center, INFO_BTN_R, fill);
+    p.circle_stroke(center, INFO_BTN_R, Stroke::new(1.2_f32, border));
+    let col = if hovered { pal.accent_soft } else { pal.dim };
+    // 小写 i：上面一个圆点 + 下面一根圆角竖条
+    p.circle_filled(Pos2::new(center.x, center.y - 5.2), 1.9, col);
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(center.x - 1.7, center.y - 1.6), Vec2::new(3.4, 8.2)),
+        Rounding::same(1.6),
+        col,
+    );
+}
+
+fn draw_info_card(
+    p: &egui::Painter,
+    pal: &theme::Palette,
+    card: Rect,
+    subtitle: &str,
+    tech: &[(&'static str, String)],
+    urls: &[(&'static str, Vec<String>)],
+) {
+    theme::soft_shadow(p, card, 12.0);
+    p.rect_filled(card, Rounding::same(12.0), Color32::from_rgb(18, 22, 33));
+    p.rect_stroke(card, Rounding::same(12.0), Stroke::new(1.0_f32, Color32::from_rgb(54, 64, 86)));
+    let x = card.left() + INFO_PAD;
+    let right = card.right() - INFO_PAD;
+    p.text(
+        Pos2::new(x, card.top() + 12.0),
+        egui::Align2::LEFT_TOP,
+        "视频信息",
+        egui::FontId::proportional(15.5),
+        pal.text,
+    );
+    p.text(
+        Pos2::new(x, card.top() + 35.0),
+        egui::Align2::LEFT_TOP,
+        &theme::truncate(subtitle, right - x, 12.0),
+        egui::FontId::proportional(12.0),
+        pal.dim,
+    );
+    p.line_segment(
+        [Pos2::new(x, card.top() + 56.0), Pos2::new(right, card.top() + 56.0)],
+        Stroke::new(1.0_f32, Color32::from_rgb(36, 43, 60)),
+    );
+    let vx = x + INFO_LABEL_W;
+    let vw = (right - vx).max(40.0);
+    let mut y = card.top() + INFO_HEAD_H;
+    for (label, val) in tech {
+        p.text(
+            Pos2::new(x, y),
+            egui::Align2::LEFT_TOP,
+            *label,
+            egui::FontId::proportional(12.0),
+            pal.dim,
+        );
+        p.text(
+            Pos2::new(vx, y - 0.5),
+            egui::Align2::LEFT_TOP,
+            &theme::truncate(val, vw, 12.5),
+            egui::FontId::proportional(12.5),
+            pal.text,
+        );
+        y += INFO_ROW_H;
+    }
+    if !urls.is_empty() {
+        if !tech.is_empty() {
+            y += 6.0;
+        }
+        for (label, lines) in urls {
+            for (i, line) in lines.iter().enumerate() {
+                if i == 0 {
+                    p.text(
+                        Pos2::new(x, y + 1.0),
+                        egui::Align2::LEFT_TOP,
+                        *label,
+                        egui::FontId::proportional(12.0),
+                        pal.dim,
+                    );
+                }
+                p.text(
+                    Pos2::new(vx, y),
+                    egui::Align2::LEFT_TOP,
+                    line,
+                    egui::FontId::monospace(11.5),
+                    pal.content,
+                );
+                y += INFO_URL_LINE_H;
+            }
+        }
+    }
+}
+
 /// 计算控制条上每个按钮的矩形（绘制与「选集」按钮悬停判定共用同一套布局）。
 fn layout_player_buttons(
     screen: Rect,
@@ -1516,12 +2101,12 @@ fn layout_player_buttons(
     let btn_area = if fullscreen {
         Rect::from_min_max(
             Pos2::new(screen.left() + left_pad + left_w, btns_cy - bh / 2.0),
-            Pos2::new(screen.right() - 22.0 - time_w, btns_cy + bh / 2.0),
+            Pos2::new(screen.right() - 22.0 - time_w - INFO_RESERVE, btns_cy + bh / 2.0),
         )
     } else {
         Rect::from_min_max(
             Pos2::new(screen.left() + left_w, btns_cy - bh / 2.0 - 2.0),
-            Pos2::new(screen.right() - 16.0, btns_cy + bh / 2.0 + 2.0),
+            Pos2::new(screen.right() - 16.0 - INFO_RESERVE, btns_cy + bh / 2.0 + 2.0),
         )
     };
     let n = list.len();
@@ -1536,6 +2121,7 @@ fn layout_player_buttons(
     let gap = if fullscreen { 8.0 } else { 10.0 };
     let total: f32 = widths.iter().sum::<f32>() + gap * (n.saturating_sub(1)) as f32;
     let scale = (btn_area.width() / total.max(1.0)).min(1.0);
+    let gap = gap * scale;
     let mut x = btn_area.center().x - total * scale / 2.0;
     let mut rects = Vec::with_capacity(n);
     for w in widths {
@@ -1797,7 +2383,7 @@ fn draw_ep_panel(
     intent
 }
 
-fn fmt_time(sec: f64) -> String {
+pub(crate) fn fmt_time(sec: f64) -> String {
     if !sec.is_finite() || sec < 0.0 {
         return "00:00".to_string();
     }
@@ -1943,9 +2529,15 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         btn_list: Vec<(PlayerBtn, String, bool)>,
         /// 当前线路的剧集总数（选集浮窗用）
         ep_total: usize,
+        /// 当前集序号（信息卡片副标题用）
+        ep_idx: usize,
         /// 本片已记录的片头 / 片尾偏移（秒）：按钮激活态 + 按钮内小字 mm:ss
         intro_mark: Option<f64>,
         outro_mark: Option<f64>,
+        /// 播放地址（解析后的最终地址 / 原始地址）与媒体技术信息（v0.3.14 信息面板）
+        resolved: String,
+        raw_url: String,
+        info: MediaInfo,
     }
     let snap = {
         let Some(p) = app.player.as_ref() else { return (None, None) };
@@ -2027,16 +2619,84 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             cast_relay: relay_status.clone(),
             btn_list: btns,
             ep_total,
+            ep_idx: p.ep_idx,
             intro_mark: mark.intro,
             outro_mark: mark.outro,
+            resolved: p.resolved.clone(),
+            raw_url: p.raw_url.clone(),
+            info: p.info.clone(),
         }
     };
 
-    // 布局：窗口模式 = 上方画面 + 底部 92px 控制条；
-    // 全屏模式 = 画面铺满窗口，控制条只在“有操作”时出现（盖在底部 70px，并把画面让出这 70px），
-    // 空闲 2.8 秒后自动隐藏，画面回到整屏。
-    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    // 布局（v0.3.14）：窗口 / 全屏都 = 画面 + 底部控制条；本机播放中鼠标 5 秒没动就自动隐藏控制条
+    // （画面回到整屏），鼠标再动 / 靠近底部 / 按键 / 暂停 / 投屏 / 浮窗打开时重新出现。
+    let base_bar_h = if fullscreen { 70.0 } else { 92.0 };
+    let base_bar_top = screen.bottom() - base_bar_h;
     let cursor_pt = app.fs_cursor.map(|(x, y)| (x as f32 / ppp, y as f32 / ppp));
+
+    // 「i」视频信息圆圈与信息卡片（v0.3.14）：卡片内容只依赖快照，先算好用于悬停判定与绘制
+    let info_center = info_btn_center(screen, fullscreen, base_bar_top);
+    let info_rect = Rect::from_center_size(info_center, Vec2::splat(INFO_BTN_R * 2.0));
+    let info_tech = info_tech_rows(&snap.info, snap.casting);
+    let play_url = if !snap.resolved.trim().is_empty() {
+        snap.resolved.clone()
+    } else if !snap.raw_url.trim().is_empty() {
+        snap.raw_url.clone()
+    } else {
+        "（尚未解析出播放地址）".to_string()
+    };
+    let mut info_url_src: Vec<(&'static str, String, usize)> = vec![("播放地址", play_url, 3)];
+    if !snap.raw_url.trim().is_empty() && snap.raw_url != snap.resolved {
+        info_url_src.push(("原始地址", snap.raw_url.clone(), 2));
+    }
+    let info_card_w = INFO_CARD_W.min((screen.width() - 32.0).max(240.0));
+    let url_chars = (((info_card_w - INFO_PAD * 2.0 - INFO_LABEL_W) / 6.9).floor() as usize).max(16);
+    let info_urls: Vec<(&'static str, Vec<String>)> = info_url_src
+        .iter()
+        .map(|(l, u, ml)| (*l, wrap_chars(u, url_chars, *ml)))
+        .collect();
+    let info_line_counts: Vec<usize> = info_urls.iter().map(|(_, ls)| ls.len()).collect();
+    let info_h = info_card_height(info_tech.len(), &info_line_counts);
+    let info_card = info_card_rect(screen, info_center, base_bar_top, info_h);
+    let info_sub = match snap.kind {
+        PlayerKind::Vod => format!(
+            "{} · 第 {} / {} 集",
+            snap.title,
+            snap.ep_idx + 1,
+            snap.ep_total.max(1)
+        ),
+        PlayerKind::Live => snap.title.clone(),
+    };
+    // 「i」悬停：指针在圆圈或卡片上时续期（260ms 宽限，方便从圆圈移到卡片上）
+    {
+        let now = Instant::now();
+        let over_icon = cursor_pt
+            .map(|(x, y)| info_rect.expand(2.0).contains(Pos2::new(x, y)))
+            .unwrap_or(false);
+        let prev_open = app
+            .player
+            .as_ref()
+            .and_then(|p| p.info_hover_until)
+            .map(|t| now < t)
+            .unwrap_or(false);
+        let over_card = prev_open
+            && cursor_pt
+                .map(|(x, y)| info_card.contains(Pos2::new(x, y)))
+                .unwrap_or(false);
+        if let Some(p) = app.player.as_mut() {
+            if over_icon || over_card {
+                p.info_hover_until = Some(now + Duration::from_millis(260));
+            }
+        }
+    }
+    let info_open = app
+        .player
+        .as_ref()
+        .and_then(|p| p.info_hover_until)
+        .map(|t| Instant::now() < t)
+        .unwrap_or(false);
+
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
     let near_bottom = cursor_pt.map(|(_, y)| y > screen.bottom() - 120.0).unwrap_or(false);
     let playing = matches!(snap.status, PlayStatus::Playing) && !snap.paused && !snap.casting;
     let ep_was_open = app
@@ -2044,24 +2704,16 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         .as_ref()
         .map(|p| p.kind == PlayerKind::Vod && (p.ep_pinned || p.ep_hover_until.is_some()))
         .unwrap_or(false);
-    let show_ctrl = !fullscreen
-        || !playing
+    let show_ctrl = !playing
         || app.cast.open
         || ep_was_open
+        || info_open
         || app.toast_visible()
         || snap.btn_focus
         || pointer_down
         || near_bottom
-        || app.fs_last_activity.elapsed() < Duration::from_millis(2800);
-    let bar_h = if fullscreen {
-        if show_ctrl {
-            70.0
-        } else {
-            0.0
-        }
-    } else {
-        92.0
-    };
+        || app.fs_last_activity.elapsed() < Duration::from_millis(CTRL_IDLE_MS);
+    let bar_h = if show_ctrl { base_bar_h } else { 0.0 };
     let bar_top = screen.bottom() - bar_h;
     let video_rect = Rect::from_min_max(
         screen.min,
@@ -2154,6 +2806,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             let want_visible = !snap.casting
                 && !app.cast.open
                 && !ep_open
+                && !info_open
                 && matches!(snap.status, PlayStatus::Starting | PlayStatus::Playing);
             if want_visible {
                 if px != app.video_rect_px {
@@ -2255,6 +2908,12 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         right_clicked = Some(*btn);
                     }
                 }
+
+                // 「i」视频信息圆圈（v0.3.14）：在底部控制条最右侧，鼠标移上去展开视频信息卡片
+                let _ = ui
+                    .interact(info_rect, ui.id().with("pinfo"), egui::Sense::hover())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                draw_info_icon(&p, &pal, info_center, info_open);
 
                 // 进度条（可点击 / 拖动跳转） + 时间
                 let dur = snap.dur.max(0.0);
@@ -2386,6 +3045,11 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         pal.dim,
                     );
                 }
+            }
+
+            // 视频信息卡片（v0.3.14）：悬停「i」时浮在控制条上方（此时视频子窗口临时隐藏，卡片才不会被盖住）
+            if info_open {
+                draw_info_card(&p, &pal, info_card, &info_sub, &info_tech, &info_urls);
             }
 
             // 画面区域中的状态提示
@@ -3099,5 +3763,144 @@ mod tests {
         assert_eq!(skip_action(0.0, 20.0, intro, false, outro, false, true), SkipAct::SeekTo(3.2));
         assert_eq!(skip_action(3.2, 20.0, intro, true, outro, false, true), SkipAct::None);
         assert_eq!(skip_action(14.6, 20.0, intro, true, outro, false, true), SkipAct::NextEp);
+    }
+
+    #[test]
+    fn pos_action_classifies_and_rounds_resume_position() {
+        // 开头 3 秒内不动原有记录（退出太快不覆盖上次看到的位置）
+        assert_eq!(pos_action(0.0, 100.0), PosAct::Skip);
+        assert_eq!(pos_action(2.9, 100.0), PosAct::Skip);
+        assert_eq!(pos_action(3.0, 100.0), PosAct::Save(3.0));
+        // 0.1 秒精度
+        assert_eq!(pos_action(12.34, 600.0), PosAct::Save(12.3));
+        assert_eq!(pos_action(12.36, 600.0), PosAct::Save(12.4));
+        // 结尾 3 秒内视为看完：清掉记录，下次从头播
+        assert_eq!(pos_action(96.9, 100.0), PosAct::Save(96.9));
+        assert_eq!(pos_action(97.0, 100.0), PosAct::Clear);
+        assert_eq!(pos_action(100.0, 100.0), PosAct::Clear);
+        // 时长未知时仍可记录位置
+        assert_eq!(pos_action(30.0, 0.0), PosAct::Save(30.0));
+        // 非法位置 / 时长 - 异常值
+        assert_eq!(pos_action(-1.0, 100.0), PosAct::Skip);
+        assert_eq!(pos_action(f64::NAN, 100.0), PosAct::Skip);
+        assert_eq!(pos_action(f64::INFINITY, 100.0), PosAct::Skip);
+        assert_eq!(pos_action(30.0, f64::NAN), PosAct::Save(30.0));
+    }
+
+    #[test]
+    fn info_rows_format_codecs_resolution_and_bitrates() {
+        let info = MediaInfo {
+            video_codec: "H264 / AVC / MPEG-4 AVC".into(),
+            video_format: "h264".into(),
+            audio_codec: "AAC (LC)".into(),
+            width: 1280,
+            height: 720,
+            fps: 25.0,
+            hwdec: "d3d11va".into(),
+            video_bitrate: 1_500_000.0,
+            audio_bitrate: 128_000.0,
+            sample_rate: 48000,
+            channels: 2,
+        };
+        let rows = info_tech_rows(&info, false);
+        let get = |k: &str| rows.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone());
+        assert_eq!(get("视频编码").as_deref(), Some("H264 / AVC / MPEG-4 AVC"));
+        assert_eq!(get("画面").as_deref(), Some("1280 × 720 · 25 fps"));
+        assert_eq!(get("音频编码").as_deref(), Some("AAC (LC) · 48 kHz · 2 声道"));
+        assert_eq!(get("解码方式").as_deref(), Some("硬件解码（d3d11va）"));
+        assert_eq!(get("码率").as_deref(), Some("视频 1.50 Mbps · 音频 128 kbps"));
+        // 软解 / 小数帧率 / 音频采样率非整 kHz
+        let soft = MediaInfo {
+            video_codec: "H265".into(),
+            video_format: "hevc".into(),
+            audio_codec: "AAC".into(),
+            width: 0,
+            height: 0,
+            fps: 23.976,
+            hwdec: "no".into(),
+            video_bitrate: 0.0,
+            audio_bitrate: 96_000.0,
+            sample_rate: 44100,
+            channels: 1,
+        };
+        let rows = info_tech_rows(&soft, false);
+        let get = |k: &str| rows.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone());
+        assert_eq!(get("视频编码").as_deref(), Some("H265（hevc）"));
+        assert_eq!(get("画面").as_deref(), Some("23.98 fps"));
+        assert_eq!(get("音频编码").as_deref(), Some("AAC · 44100 Hz · 1 声道"));
+        assert_eq!(get("解码方式").as_deref(), Some("软件解码"));
+        assert_eq!(get("码率").as_deref(), Some("音频 96 kbps"));
+        // 还没拿到任何信息：技术行全空；投屏中只给一行状态说明
+        assert!(info_tech_rows(&MediaInfo::default(), false).is_empty());
+        let cast_rows = info_tech_rows(&info, true);
+        assert_eq!(cast_rows.len(), 1);
+        assert_eq!(cast_rows[0].0, "状态");
+        // 单位格式化边界
+        assert_eq!(fmt_bitrate(450.0), "1 kbps");
+        assert_eq!(fmt_bitrate(2_400_000.0), "2.40 Mbps");
+        assert_eq!(fmt_fps(30.0), "30 fps");
+        assert_eq!(fmt_fps(29.97), "29.97 fps");
+        assert_eq!(fmt_fps(0.0), "");
+    }
+
+    #[test]
+    fn info_url_wraps_and_card_stays_on_screen() {
+        assert_eq!(wrap_chars("", 10, 3), vec![String::new()]);
+        assert_eq!(
+            wrap_chars("abcdefghijklmnopqrstuvwxyz", 8, 5),
+            vec!["abcdefgh", "ijklmnop", "qrstuvwx", "yz"]
+        );
+        // 超过最大行数：末行截断并加省略号
+        assert_eq!(
+            wrap_chars("abcdefghijklmnopqrstuvwxyz", 8, 3),
+            vec!["abcdefgh", "ijklmnop", "qrstuvw…"]
+        );
+        // 卡片高度：2 行技术信息 + 1 行地址 = 62 + 40 + 6 + 16.5 + 12
+        let h = info_card_height(2, &[1]);
+        assert!((h - 136.5).abs() < 0.01);
+        let sc = screen();
+        let anchor = info_btn_center(sc, false, 628.0);
+        assert_eq!(anchor, Pos2::new(1250.0, 672.0));
+        let r = info_card_rect(sc, anchor, 628.0, h);
+        assert_eq!(r.right(), sc.right() - 12.0);
+        assert_eq!(r.bottom(), 628.0 - 12.0);
+        assert!((r.width() - 480.0).abs() < 0.01);
+        assert!(r.top() >= sc.top() + 12.0);
+        // 全屏：圆圈在按钮区与时间标签之间；卡片贴屏幕顶部而不越界
+        let fa = info_btn_center(sc, true, 650.0);
+        assert_eq!(fa, Pos2::new(1280.0 - 22.0 - 140.0 - 14.0, 696.0));
+        let fr = info_card_rect(sc, fa, 650.0, 700.0);
+        assert_eq!(fr.top(), sc.top() + 12.0);
+        assert!(fr.right() <= sc.right() - 12.0 + 0.01 && fr.left() >= sc.left() + 12.0 - 0.01);
+        // 窄屏：卡片宽度夹在屏幕内
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let nr = info_card_rect(narrow, Pos2::new(380.0, 260.0), 250.0, 140.0);
+        assert!(nr.width() <= 400.0 - 32.0 + 0.01);
+        assert!(nr.left() >= 12.0 - 0.01 && nr.right() <= narrow.right() - 12.0 + 0.01);
+    }
+
+    #[test]
+    fn info_circle_does_not_overlap_control_buttons() {
+        let sc = screen();
+        for &(fs, bar_h) in &[(false, 92.0_f32), (true, 70.0_f32)] {
+            let bar_top = sc.bottom() - bar_h;
+            let list = btn_list(PlayerKind::Vod, 2, 1, 60);
+            let rects = layout_player_buttons(sc, fs, bar_top, &list);
+            let center = info_btn_center(sc, fs, bar_top);
+            let info_rect = Rect::from_center_size(center, Vec2::splat(INFO_BTN_R * 2.0));
+            assert!(info_rect.top() >= bar_top && info_rect.bottom() <= sc.bottom());
+            let last = rects.last().unwrap();
+            assert!(
+                last.right() <= info_rect.left() - 4.0,
+                "fs={} last={:?} info={:?}",
+                fs,
+                last,
+                info_rect
+            );
+            // 全屏时圆圈在时间标签（右侧 140px 区域）左侧、不压住时间
+            if fs {
+                assert!(info_rect.right() <= sc.right() - 22.0 - 140.0);
+            }
+        }
     }
 }

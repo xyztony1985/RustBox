@@ -291,6 +291,25 @@ impl Mpv {
         }
     }
 
+    /// 读取整数属性（v0.3.14：视频信息面板读取分辨率 / 音频参数等）。
+    pub fn get_prop_i64(&self, k: &str) -> Option<i64> {
+        let k = cstr(k);
+        let mut v: i64 = 0;
+        let r = unsafe {
+            (self.lib.get_property)(
+                self.handle,
+                k.as_ptr(),
+                FMT_INT64,
+                &mut v as *mut i64 as *mut c_void,
+            )
+        };
+        if r < 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
     pub fn get_prop_flag(&self, k: &str) -> Option<bool> {
         let k = cstr(k);
         let mut v: c_int = 0;

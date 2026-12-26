@@ -319,6 +319,24 @@ pub struct NativeData {
     /// 每部片的片头 / 片尾偏移（v0.3.12）：键 = `site|id`（与观看历史同键），在播放界面点「片头」「片尾」按钮记录
     #[serde(default)]
     pub skip_marks: HashMap<String, SkipMark>,
+    /// 点播播放进度（v0.3.14）：键 = `site|id|集序号`，退出播放 / 切集 / 定时自动记录；
+    /// 下次播放同一集自动跳到上次位置继续（`ResumePos`）
+    #[serde(default)]
+    pub resume: HashMap<String, ResumePos>,
+}
+
+/// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResumePos {
+    /// 上次播放到的位置（秒，0.1 秒精度）
+    #[serde(default)]
+    pub pos: f64,
+    /// 该集总时长（秒；0 = 当时未知）
+    #[serde(default)]
+    pub dur: f64,
+    /// 最后记录时间（Unix 秒）：记录过多时按时间淘汰最旧的
+    #[serde(default)]
+    pub ts: u64,
 }
 
 impl Default for NativeData {
@@ -334,8 +352,26 @@ impl Default for NativeData {
             cast_compat: false,
             cast_recent: Vec::new(),
             skip_marks: HashMap::new(),
+            resume: HashMap::new(),
         }
     }
+}
+
+/// 播放进度的键：`site|id|集序号`（与线路无关：换线路 / 换解析后仍接着当前集的进度播）。
+/// 没有影片标识时返回 None。
+pub(crate) fn resume_key_for(site_key: &str, detail_id: &str, ep_idx: usize) -> Option<String> {
+    if detail_id.trim().is_empty() {
+        return None;
+    }
+    Some(format!("{}|{}|{}", site_key, detail_id, ep_idx))
+}
+
+/// 删除某部片（site + id）的全部播放进度记录（删除 / 清空观看历史时调用）。
+fn purge_resume_for(resume: &mut HashMap<String, ResumePos>, site: &str, id: &str) -> bool {
+    let prefix = format!("{}|{}|", site, id);
+    let n0 = resume.len();
+    resume.retain(|k, _| !k.starts_with(&prefix));
+    resume.len() != n0
 }
 
 pub enum ImgState {
@@ -1048,9 +1084,11 @@ impl App {
         self.save_native();
     }
 
-    /// 删除一条观看历史；返回是否真的删掉了。
+    /// 删除一条观看历史（同时清掉该片的播放进度记录）；返回是否真的删掉了。
     fn drop_history(&mut self, site: &str, id: &str) -> bool {
-        if drop_hist(&mut self.native.history, site, id) {
+        let dropped = drop_hist(&mut self.native.history, site, id);
+        let purged = purge_resume_for(&mut self.native.resume, site, id);
+        if dropped || purged {
             self.save_native();
             true
         } else {
@@ -1348,13 +1386,29 @@ impl App {
         true
     }
 
+    /// 投屏起点（毫秒，v0.3.14）：从本机当前播放位置接着投，不再总是从 0 开始。
+    /// 位置非法 / 不到 2 秒按从头算；有时长时夹在「时长 - 1 秒」以内（与中继起点的上限一致）。
+    pub(crate) fn cast_start_ms(pos: f64, dur: f64) -> i64 {
+        if !pos.is_finite() || pos < 2.0 {
+            return 0;
+        }
+        let mut ms = (pos * 1000.0).round() as i64;
+        if dur.is_finite() && dur > 0.0 {
+            ms = ms.min(((dur - 1.0).max(0.0) * 1000.0).round() as i64);
+        }
+        ms.max(0)
+    }
+
     /// 连接到所选设备并播放当前片源。
     /// v0.3.6：调用即返回（不阻塞界面）——先进入 `busy`（被点的那一行立刻显示「连接中…」），
     /// 老设备兼容模式把耗时的 `ffmpeg -i` 探测 / 中继启动交给后台线程，就绪后再预热并下发播放。
+    /// v0.3.14：老设备兼容投屏从本机当前播放位置接着播（本机先记下进度；普通投屏仍由电视从片源开头拉流）。
     pub fn cast_connect(&mut self, dev: CastDevice) {
         if self.cast.busy {
             return;
         }
+        // 先记下本机进度：普通投屏中途断开 / 投屏失败时本机还能接着原位置播
+        player::save_progress_quiet(self);
         let Some(p) = self.player.as_ref() else { return };
         let url = p.resolved.clone();
         if url.is_empty() {
@@ -1363,6 +1417,11 @@ impl App {
         }
         let title = p.title.clone();
         let (ua, referer) = (p.ua.clone(), p.referer.clone());
+        let start_ms = if p.kind == player::PlayerKind::Vod {
+            Self::cast_start_ms(p.time, p.dur)
+        } else {
+            0
+        };
         // 记入「最近投屏」：下次打开投屏面板时这台设备排在最前（持久化到 native.json 的 cast_recent）
         note_cast_recent(&mut self.native.cast_recent, &cast_dev_key(&dev), CAST_RECENT_CAP);
         self.save_native();
@@ -1372,8 +1431,8 @@ impl App {
         self.cast.resume_failed = false;
         self.cast.err.clear();
         if self.cast.compat {
-            // 老设备兼容：后台探测片源并启动中继（完成前界面保持响应，设备行显示「连接中…」）
-            self.spawn_cast_relay(dev, title, url, ua, referer, 0);
+            // 老设备兼容：后台探测片源并启动中继，从当前播放位置开始转（完成前界面保持响应，设备行显示「连接中…」）
+            self.spawn_cast_relay(dev, title, url, ua, referer, start_ms);
             return;
         }
         // 普通投屏：无需探测，直接下发（不阻塞）
@@ -1381,8 +1440,36 @@ impl App {
         self.spawn_cast_play(dev, url, title, "cast-play");
     }
 
-    /// 断开投屏：通知设备停止，并让本机从头续播当前集 / 频道。
+    /// 老设备兼容投屏中电视大致播到的位置（秒，v0.3.14）：
+    /// 本次中继起点 `pos_base_ms` + 电视连上后经过的时间，不超过中继已转出的媒体时长与片源总时长。
+    /// 断开投屏 / 退出播放时按这个位置记进度，本机才能接着电视播到的地方继续。
+    pub(crate) fn cast_watch_pos(&self) -> f64 {
+        let base = self.cast.pos_base_ms.max(0);
+        let elapsed = self.cast.pos_t0.map(|t| t.elapsed().as_millis() as i64).unwrap_or(0).max(0);
+        let mut ms = base + elapsed;
+        if let Some(r) = self.cast.relay.as_ref() {
+            let st = r.status();
+            let produced_cap = st.start_ms.max(0) + st.out_ms.max(0);
+            ms = ms.min(produced_cap);
+            if st.dur_ms > 0 {
+                ms = ms.min(st.dur_ms);
+            }
+        }
+        ms.max(0) as f64 / 1000.0
+    }
+
+    /// 断开投屏：通知设备停止，并让本机接着当前进度续播当前集 / 从头播放当前频道。
     pub fn cast_stop(&mut self) {
+        // 先记下投屏时播到的位置（要在 take 掉 active 之前：save_progress 靠 cast.active 判断按电视播放位置估算），
+        // 随后 start_current 会按进度记录在本机回到同一位置继续播
+        if self.cast.active.is_some() {
+            player::save_progress_quiet(self);
+            // 投屏期间 p.time 是中继已转出的媒体时间，不能当作本机位置：
+            // 清零，避免随后 start_current 开头的保存把它当成「已播到片尾」而清掉刚记下的进度
+            if let Some(p) = self.player.as_mut() {
+                p.time = 0.0;
+            }
+        }
         let Some(dev) = self.cast.active.take() else { return };
         // 先停本机转码中继（Drop 会结束 ffmpeg 与 HTTP 服务）
         self.drop_relay();
@@ -1896,6 +1983,7 @@ impl App {
             Act::ClearHistory => {
                 if !self.native.history.is_empty() {
                     self.native.history.clear();
+                    self.native.resume.clear();
                     self.save_native();
                     self.toast("已清空观看历史");
                 }
@@ -2676,6 +2764,43 @@ mod tests {
         order_cast_devices(&mut devs, &[]);
         let after: Vec<String> = devs.iter().map(|d| d.name.clone()).collect();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn resume_key_is_per_episode_and_tolerates_missing_id() {
+        assert_eq!(resume_key_for("mockep", "1", 0).as_deref(), Some("mockep|1|0"));
+        assert_eq!(resume_key_for("mockep", "1", 5).as_deref(), Some("mockep|1|5"));
+        assert_ne!(resume_key_for("mockep", "1", 0), resume_key_for("mockep", "1", 1));
+        assert_eq!(resume_key_for("mockep", "", 0), None);
+        assert_eq!(resume_key_for("mockep", "   ", 0), None);
+        // 删除历史时只清掉该片各集的进度，别的片不受影响
+        let mut map: HashMap<String, ResumePos> = HashMap::new();
+        for k in ["a|1|0", "a|1|1", "a|2|0", "b|1|0"] {
+            map.insert(k.to_string(), ResumePos { pos: 10.0, dur: 100.0, ts: 1 });
+        }
+        assert!(purge_resume_for(&mut map, "a", "1"));
+        let mut left: Vec<&String> = map.keys().collect();
+        left.sort();
+        assert_eq!(left, vec!["a|2|0", "b|1|0"]);
+        assert!(!purge_resume_for(&mut map, "a", "1"));
+    }
+
+    #[test]
+    fn cast_start_ms_uses_current_position() {
+        // 开头不到 2 秒：按从头投
+        assert_eq!(App::cast_start_ms(0.0, 20.0), 0);
+        assert_eq!(App::cast_start_ms(1.9, 20.0), 0);
+        // 3 分钟位置投屏：从 180 秒接着播
+        assert_eq!(App::cast_start_ms(180.0, 3600.0), 180_000);
+        assert_eq!(App::cast_start_ms(2.0, 20.0), 2000);
+        assert_eq!(App::cast_start_ms(12.3456, 600.0), 12_346);
+        // 夹在「时长 - 1 秒」内，避免越过片尾
+        assert_eq!(App::cast_start_ms(19.5, 20.0), 19_000);
+        assert_eq!(App::cast_start_ms(500.0, 20.0), 19_000);
+        // 时长未知：只按位置算；非法位置归零
+        assert_eq!(App::cast_start_ms(30.0, 0.0), 30_000);
+        assert_eq!(App::cast_start_ms(f64::NAN, 20.0), 0);
+        assert_eq!(App::cast_start_ms(-5.0, 20.0), 0);
     }
 
     #[test]
