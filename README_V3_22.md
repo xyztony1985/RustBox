@@ -215,6 +215,20 @@ cp target/release/WebView2Loader.dll bin/WebView2Loader.dll   # WebView2 引擎�
 - **WebView2 播放引擎（v0.3.22）**：`src/webview.rs` 用 `wry` 在主窗口里创建 `WRY_WEBVIEW` 子窗口加载本机 `http://127.0.0.1:<随机端口>/wv` 播放页（`web/wv.html` + `web/wv.js`，`<video>` + `web/hls.min.js`），片源统一走 `/api/proxy`；Rust → 页面用 `evaluate_script` 调 `window.__rb.cmd({...})`，页面 → Rust 用 `fetch POST /api/wv/event`（事件经全局 `WV_SINK` 通道回到 gui 消息循环）。不用 wry 的 `with_ipc_handler`（GNU 工具链 + wry 0.58 下它会让创建 WebView2 挂死主线程）。WebView2 Runtime 版本从注册表读取；WebView2 用户数据目录在 `data/webview2`。
 - 换机器从零构建：安装 Rust（`x86_64-pc-windows-gnu` + mingw-w64 gcc）；Linux/macOS 可编译，原生界面目前仅适配 Windows（`--web` 跨平台）。
 
+### GitHub Actions 自动构建与发布（CI / CD）
+
+仓库自带两个工作流（`.github/workflows/`），推送到 GitHub 即自动构建 Windows x64 可执行文件：
+
+| 工作流 | 触发 | 做什么 |
+| --- | --- | --- |
+| `ci.yml` | push 任意分支 / Pull Request / 手动 `workflow_dispatch` | `windows-latest` 上安装 `stable-x86_64-pc-windows-gnu` 工具链（与本机发布一致）→ `cargo build --release --locked` → `cargo test --release --locked` → 打包 `RustBox-v<版本>-windows-x64.zip` → 校验 `rustbox.exe --version` → 作为 Artifact 上传（保留 30 天，可在 Actions 运行页面直接下载） |
+| `release.yml` | 推送 `v*` 标签 | 先校验标签名与 `Cargo.toml` 的 `version` 一致（如 `0.3.22` ↔ `v0.3.22`，不一致直接失败）→ 同样的构建 / 测试 / 打包 → 生成 `SHA256SUMS.txt` → 用 `softprops/action-gh-release@v2` 创建 GitHub Release，附上 zip 与校验文件 |
+
+- 压缩包内容：`RustBox-v<版本>-windows-x64/` 下的 `rustbox.exe`、`WebView2Loader.dll`（从 `target/release/build/webview2-com-sys-*/out/x64/` 取出，WebView2 引擎必需）、`README.md`（= 当前版本的 `README_V3_x.md`）、`docs/DESIGN_V3_x.md`、`configs/demo.json`。默认 WebView2 引擎直接可播；`libmpv-2.dll`、`ffmpeg.exe` 是可选组件，不打进包里。
+- 两个工作流都会先删掉 `.cargo/config.toml`（它是国内本机开发用的 rsproxy 镜像配置），让 GitHub 托管 runner 直连官方 crates.io。
+- runner 上没有 `bin/`（被 `.gitignore` 忽略），所以 `castrelay` 的三项真实 ffmpeg 集成测试会自动跳过，其余 97 项单元测试照常执行。
+- 发布新版本的流程：改 `Cargo.toml` 的 `version` 并写好对应 `README_V3_x.md` / `docs/DESIGN_V3_x.md` → 提交推送到 `main`（`ci.yml` 自动构建出 Artifact）→ `git tag v0.3.23 && git push origin v0.3.23`（`release.yml` 自动创建带 zip 的 Release）。
+
 ---
 
 ## 自测（无需任何外部影视源）
@@ -306,6 +320,7 @@ tvbox-rs/
 ├─ web/              浏览器模式前端（include_str! 进二进制，品牌 RustBox）；v0.3.22 加 `wv.html` / `wv.js`（WebView2 播放页：`<video>` + hls.js，命令 `window.__rb.cmd`，事件 `fetch POST /api/wv/event`）
 ├─ configs/demo.json 演示配置（公开直播源）
 ├─ scripts/          mock_server.py / e2e_check.py / env.sh / make_icon.py（生成 assets/rustbox.ico）
+├─ .github/workflows/  ci.yml（push / PR / 手动：构建 + 单测 + 上传 Artifact）· release.yml（v* 标签：构建 + 创建 GitHub Release）
 ├─ docs/DESIGN_V3_22.md  当前设计文档（正文 = 最新设计要求；末尾「变更记录」）
 ├─ docs/DESIGN_V3_21.md … DESIGN.md   历史设计文档（保留）
 ├─ bin/              rustbox.exe(v0.3.22) · rustbox_v0.3.0_old.exe … rustbox_v0.3.21_old.exe · tvbox.exe(旧) · WebView2Loader.dll(必需) · libmpv-2.dll(可选，仅 MPV 引擎) · ffmpeg.exe(可选，仅老设备兼容投屏，需自行放置，不入库) · data/

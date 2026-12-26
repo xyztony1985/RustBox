@@ -1,0 +1,123 @@
+name: CI
+
+# 推送到任意分支 / 提 Pull Request / 手动触发时：
+#   1. 用与本地发布一致的 Rust 工具链（x86_64-pc-windows-gnu）构建 release 版；
+#   2. 跑全部单元测试（cargo test --release）；
+#   3. 把 rustbox.exe + WebView2Loader.dll + 当前版本文档打成 zip，作为 Artifact 上传，可直接下载运行。
+# 打 v* 标签发布正式版本见 release.yml。
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 构建与测试
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（x86_64-pc-windows-gnu）
+        shell: pwsh
+        run: |
+          # 与本地构建保持一致：GNU 目标是 build.rs 嵌入 exe 图标（.rsrc）与 WebView2Loader.dll 动态导入的前提
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup component add rust-mingw --toolchain stable-x86_64-pc-windows-gnu
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -vV
+
+      - name: 缓存 Cargo 依赖与编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-gnu
+
+      - name: 改用官方 crates.io 源
+        shell: pwsh
+        run: |
+          # 仓库里的 .cargo/config.toml 是给国内本机开发换的 rsproxy 镜像；GitHub 托管 runner 直连 crates.io 更稳更快
+          if (Test-Path .cargo/config.toml) { Remove-Item -Force .cargo/config.toml }
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $line = Get-Content Cargo.toml | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1
+          $ver = [regex]::Match($line, '"([^"]+)"').Groups[1].Value
+          if (-not $ver) { throw '无法从 Cargo.toml 读取版本号' }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "RustBox 版本: $ver"
+
+      - name: 构建（cargo build --release）
+        run: cargo build --release --locked
+
+      - name: 单元测试（cargo test --release）
+        run: cargo test --release --locked
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          # 0.3.22 -> V3_22，对应 README_V3_22.md / docs/DESIGN_V3_22.md
+          $parts = $ver.Split('.')
+          $docTag = "V$($parts[1])_$($parts[2])"
+          $name = "RustBox-v$ver-windows-x64"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          if (-not (Test-Path target/release/rustbox.exe)) { throw '未找到 target/release/rustbox.exe' }
+          Copy-Item target/release/rustbox.exe $stage
+
+          # WebView2 引擎必需的加载器（约 160KB），由 webview2-com-sys 构建脚本释放到 build 输出目录
+          $loader = Get-ChildItem target/release/build -Recurse -Filter WebView2Loader.dll |
+            Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+          if (-not $loader) { throw '未找到 WebView2Loader.dll（x64）' }
+          Copy-Item $loader.FullName $stage
+
+          $readme = "README_$docTag.md"
+          if (Test-Path $readme) {
+            Copy-Item $readme (Join-Path $stage 'README.md')
+            $design = "docs/DESIGN_$docTag.md"
+            if (Test-Path $design) {
+              New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
+              Copy-Item $design (Join-Path $stage 'docs')
+            }
+          } else {
+            Copy-Item README.md $stage
+          }
+          if (Test-Path configs/demo.json) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $stage 'configs') | Out-Null
+            Copy-Item configs/demo.json (Join-Path $stage 'configs')
+          }
+
+          $zip = "dist/$name.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path $stage -DestinationPath $zip
+          Write-Host "已生成 $zip（$((Get-Item $zip).Length) 字节）"
+
+      - name: 校验产物版本
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $out = (& ./target/release/rustbox.exe --version | Out-String).Trim()
+          Write-Host "rustbox --version -> $out"
+          if ($out -ne "rustbox $ver") { throw "版本不匹配：期望 'rustbox $ver'，实际 '$out'" }
+
+      - name: 上传构建产物（Artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustBox-v${{ steps.ver.outputs.version }}-windows-x64
+          path: dist/RustBox-v${{ steps.ver.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
