@@ -209,6 +209,10 @@ pub enum Act {
     UseSearchHistory(String),
     /// 切换外观偏好
     SetTheme(ThemePref),
+    /// 切换播放引擎偏好（v0.3.22：自动 / WebView2 / MPV）
+    SetEngine(crate::webview::EnginePref),
+    /// 预留下载 libmpv-2.dll（v0.3.22 只提示，不实际下载）
+    DownloadMpvDll,
     /// 右上角外观按钮：在浅色 / 深色之间切换（写死为显式偏好）
     ToggleTheme,
     /// 删除一条观看历史

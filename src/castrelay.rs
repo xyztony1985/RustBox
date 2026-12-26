@@ -887,7 +887,7 @@ impl Relay {
     /// 启动中继并从片源第 `start_ms` 毫秒处开始转（拖动进度条 / 快进 / 自动续播用）。
     pub fn start_from(src: &str, ua: &str, referer: &str, dev_addr: &str, start_ms: i64) -> Result<Relay, String> {
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
-            "未找到 ffmpeg：请把 ffmpeg.exe 放到 rustbox.exe 同目录（bin\\ffmpeg.exe），或加入 PATH 后重试".to_string()
+            "未找到转码组件 ffmpeg.exe（仅开启「老设备兼容」投屏时需要）：请把它放到 rustbox.exe 同目录（bin\\ffmpeg.exe）或加入 PATH 后重试；自动下载为预留功能，暂未实现".to_string()
         })?;
         Relay::start_from_with_ffmpeg(&ffmpeg, src, ua, referer, dev_addr, start_ms)
     }

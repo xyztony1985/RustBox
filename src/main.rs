@@ -21,6 +21,7 @@ mod parse;
 mod proxy;
 mod server;
 mod util;
+mod webview;
 mod win;
 
 use std::net::SocketAddr;

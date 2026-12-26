@@ -89,6 +89,8 @@ pub enum Msg {
     Resolved { seq: u64, out: ResolveOutcome },
     Image { url: String, res: Result<egui::ColorImage, String> },
     Mpv(MpvEvent),
+    /// WebView2 播放引擎（v0.3.22）：播放页通过 IPC 回传的事件（JSON 字符串）
+    WebView(String),
     /// 投屏：局域网设备扫描完成
     CastScan { seq: u64, res: Result<Vec<CastDevice>, String> },
     /// 投屏：向设备下发播放 / 切集指令的结果
@@ -379,6 +381,9 @@ pub struct NativeData {
     /// 窗口大小与位置（v0.3.15）：关闭窗口时记下，下次启动按它还原（没有记录时用默认 1280×720）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowGeom>,
+    /// 播放引擎偏好（v0.3.22）：auto / webview2 / mpv（缺省 auto：检测到 WebView2 就用它，否则 MPV）
+    #[serde(default)]
+    pub engine: String,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -410,6 +415,7 @@ impl Default for NativeData {
             skip_marks: HashMap::new(),
             resume: HashMap::new(),
             window: None,
+            engine: String::new(),
         }
     }
 }
@@ -488,6 +494,10 @@ pub struct App {
 
     pub player: Option<PlayerState>,
     pub mpv: Option<Arc<Mpv>>,
+    /// WebView2 播放引擎实例（v0.3.22；首次以 WebView2 起播时创建，之后复用）
+    pub webview: Option<crate::webview::WebEngine>,
+    /// 当前播放实际使用的引擎（None = 尚未起播 / 已关闭播放器）
+    pub engine_active: Option<crate::webview::Engine>,
     pub main_hwnd: Option<isize>,
     pub video_hwnd: Option<isize>,
     pub video_visible: bool,
@@ -572,6 +582,8 @@ impl App {
         data_dir: PathBuf,
     ) -> Self {
         let (tx, rx) = channel();
+        // WebView2 播放页的事件从本机 HTTP 端点回到这里（见 server::api_wv_event）
+        crate::server::set_webview_sink(tx.clone());
         let native_path = data_dir.join("native.json");
         let native: NativeData = std::fs::read_to_string(&native_path)
             .ok()
@@ -647,6 +659,8 @@ impl App {
             settings_input: String::new(),
             player: None,
             mpv: None,
+            webview: None,
+            engine_active: None,
             main_hwnd: None,
             video_hwnd: None,
             video_visible: false,
@@ -1359,6 +1373,10 @@ impl App {
         self.cast.compat = !self.cast.compat;
         self.native.cast_compat = self.cast.compat;
         self.save_native();
+        // v0.3.22：转码组件 ffmpeg 只在启用「老设备兼容」时才需要；缺少时立即提示（自动下载为预留功能）
+        if self.cast.compat && crate::castrelay::find_ffmpeg().is_none() {
+            self.toast("已启用老设备兼容：未找到转码组件 ffmpeg.exe，请放到 rustbox.exe 同目录（自动下载为预留功能，暂未实现）");
+        }
         self.cast.compat
     }
 
@@ -1975,6 +1993,10 @@ impl App {
                             if let Some(m) = &self.mpv {
                                 m.stop();
                             }
+                            if let Some(w) = &mut self.webview {
+                                w.stop();
+                                w.set_visible(false);
+                            }
                             if let Some(p) = self.player.as_mut() {
                                 p.paused = false;
                                 if self.cast.compat && self.cast.relay.is_some() {
@@ -2071,6 +2093,7 @@ impl App {
                 }
             },
             Msg::Mpv(ev) => player::on_mpv_event(self, ev),
+            Msg::WebView(s) => player::on_webview_msg(self, &s),
         }
     }
 
@@ -2157,6 +2180,20 @@ impl App {
                 self.save_native();
                 ctx.set_theme(pref.to_egui());
                 ctx.request_repaint();
+            }
+            Act::SetEngine(pref) => {
+                self.native.engine = pref.as_str().to_string();
+                self.save_native();
+                // 切换到 MPV 引擎：自动下载 libmpv-2.dll 为预留功能（v0.3.22 先给提示，不实际下载）
+                if pref == crate::webview::EnginePref::Mpv && !crate::mpv::Mpv::find_dll().is_some() {
+                    self.toast("已切换到 MPV 引擎：未找到 libmpv-2.dll（自动下载为预留功能，暂未实现；请先手动放到 rustbox.exe 同目录）");
+                } else {
+                    self.toast(format!("播放引擎已设为「{}」", pref.label()));
+                }
+                ctx.request_repaint();
+            }
+            Act::DownloadMpvDll => {
+                self.toast("自动下载 libmpv-2.dll 为预留功能，暂未实现：请手动把 libmpv-2.dll 放到 rustbox.exe 同目录");
             }
             Act::ToggleTheme => {
                 // 右上角按钮：当前是深色就切浅色，当前是浅色就切深色（写成显式偏好）

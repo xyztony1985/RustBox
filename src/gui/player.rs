@@ -12,6 +12,7 @@ use crate::dlna::CastDevice;
 use crate::live::LiveChannel;
 use crate::mpv::{self, Mpv, MpvEvent, REASON_EOF, REASON_ERROR};
 use crate::parse::{ResolveOutcome, Tried};
+use crate::webview::{Engine, EnginePref};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PlayerKind {
@@ -193,12 +194,44 @@ fn ensure_mpv(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_webview(app: &mut App) -> Result<(), String> {
+    if app.webview.is_some() {
+        return Ok(());
+    }
+    let Some(hwnd) = app.main_hwnd else {
+        return Err("主窗口尚未就绪，请稍后重试".to_string());
+    };
+    let state = app.state.clone();
+    let data_dir = app.state.data_dir.clone();
+    let eng = crate::webview::WebEngine::create(&app.rt, state, hwnd, &data_dir)?;
+    app.webview = Some(eng);
+    Ok(())
+}
+
+/// 起播一个片源（v0.3.22）：按引擎偏好选择 WebView2 或 MPV。
+/// 偏好「自动」时系统装了 WebView2 Runtime 就用 WebView2，否则回退 MPV（libmpv-2.dll）。
 fn load_media(app: &mut App, url: &str, ua: &str, referer: &str) -> Result<(), String> {
-    ensure_mpv(app)?;
+    let pref = EnginePref::parse(&app.native.engine);
+    let wv_ok = crate::webview::webview2_installed();
+    let mpv_ok = Mpv::find_dll().is_some();
+    let engine = crate::webview::resolve_engine(pref, wv_ok, mpv_ok)?;
     let vol = app.player.as_ref().map(|p| p.volume).unwrap_or(100.0);
-    if let Some(m) = &app.mpv {
-        m.set_prop("volume", &format!("{:.0}", vol));
-        m.loadfile(url, ua, referer);
+    match engine {
+        Engine::WebView2 => {
+            ensure_webview(app)?;
+            if let Some(w) = app.webview.as_mut() {
+                w.load(url, ua, referer, vol);
+            }
+            app.engine_active = Some(Engine::WebView2);
+        }
+        Engine::Mpv => {
+            ensure_mpv(app)?;
+            if let Some(m) = &app.mpv {
+                m.set_prop("volume", &format!("{:.0}", vol));
+                m.loadfile(url, ua, referer);
+            }
+            app.engine_active = Some(Engine::Mpv);
+        }
     }
     Ok(())
 }
@@ -211,6 +244,10 @@ pub fn hide_video(app: &mut App) {
         }
     }
     app.video_visible = false;
+    // WebView2 播放画面（子窗口盖在主窗口上）：同样在关闭 / 切走时隐藏
+    if let Some(w) = app.webview.as_mut() {
+        w.set_visible(false);
+    }
 }
 
 // ───────────────────────────── 播放入口 ─────────────────────────────
@@ -742,6 +779,137 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
     }
 }
 
+/// WebView2 播放页回传的事件（v0.3.22）：语义与 `on_mpv_event` 对齐——
+/// 加载完成（续播 / 进入 Playing）、进度与时长同步、暂停状态、播完自动连播下一集、出错置为失败。
+pub fn on_webview_msg(app: &mut App, raw: &str) {
+    tracing::debug!("webview: 事件 {}", raw);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
+    let ev = v.get("e").and_then(|x| x.as_str()).unwrap_or("");
+    match ev {
+        "ready" => {
+            if let Some(w) = app.webview.as_mut() {
+                w.on_ready();
+            }
+        }
+        "loaded" => {
+            let d = v.get("d").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let w = v.get("w").and_then(|x| x.as_i64()).unwrap_or(0);
+            let h = v.get("h").and_then(|x| x.as_i64()).unwrap_or(0);
+            let mut resume: Option<f64> = None;
+            if let Some(p) = app.player.as_mut() {
+                if d.is_finite() && d > 0.0 {
+                    p.dur = d;
+                }
+                if matches!(p.status, PlayStatus::Starting) {
+                    p.status = PlayStatus::Playing;
+                }
+                if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
+                    if let Some(sec) = p.resume_to.take() {
+                        p.time = sec;
+                        resume = Some(sec);
+                    }
+                    // WebView2 引擎能拿到的技术信息只有分辨率（编码等由浏览器内部处理，不对外暴露）
+                    if w > 0 && h > 0 {
+                        p.info.width = w;
+                        p.info.height = h;
+                    }
+                    p.info_probed = true;
+                }
+            }
+            if let Some(sec) = resume {
+                if let Some(w) = app.webview.as_mut() {
+                    w.seek(sec);
+                }
+                let intro = app
+                    .player
+                    .as_ref()
+                    .and_then(skip_mark_key)
+                    .and_then(|k| app.native.skip_marks.get(&k))
+                    .and_then(|m| m.intro);
+                if let Some(p) = app.player.as_mut() {
+                    if let Some(i) = intro {
+                        if sec >= i {
+                            p.skip_intro_done = true;
+                        }
+                    }
+                }
+                app.toast(format!("已回到上次播放位置 {}", fmt_mark_time(sec)));
+            }
+        }
+        "dur" => {
+            let d = v.get("d").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if d.is_finite() && d > 0.0 {
+                if let Some(p) = app.player.as_mut() {
+                    p.dur = d;
+                }
+            }
+        }
+        "time" => {
+            let t = v.get("t").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let d = v.get("d").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if let Some(p) = app.player.as_mut() {
+                if t.is_finite() && t >= 0.0 {
+                    p.time = t;
+                }
+                if d.is_finite() && d > 0.0 {
+                    p.dur = d;
+                }
+            }
+        }
+        "paused" => {
+            let pa = v.get("p").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(p) = app.player.as_mut() {
+                // 只在真正播放中同步：切源时页面销毁旧的 <video> 触发的 pause 事件不影响新一集
+                if matches!(p.status, PlayStatus::Playing) {
+                    p.paused = pa;
+                }
+            }
+        }
+        "playing" => {
+            if let Some(p) = app.player.as_mut() {
+                if matches!(p.status, PlayStatus::Starting) {
+                    p.status = PlayStatus::Playing;
+                }
+            }
+        }
+        "ended" => {
+            let auto_next = {
+                let Some(p) = app.player.as_mut() else { return };
+                if p.kind != PlayerKind::Vod || !matches!(p.status, PlayStatus::Playing) {
+                    return;
+                }
+                p.sources
+                    .get(p.src_idx)
+                    .map(|s| p.ep_idx + 1 < s.episodes.len())
+                    .unwrap_or(false)
+            };
+            // 这一集已播完：删掉它的进度记录（下次从该集开头播），再自动连播下一集
+            save_progress(app, true, false);
+            if let Some(p) = app.player.as_mut() {
+                p.resume_key = None;
+            }
+            if auto_next {
+                advance_next_episode(app);
+            }
+        }
+        "error" => {
+            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if let Some(p) = app.player.as_mut() {
+                if matches!(p.status, PlayStatus::Resolving) {
+                    return;
+                }
+                p.status = PlayStatus::Failed;
+                p.err = if msg.is_empty() {
+                    "播放失败（可能是地址失效、格式不支持或有防盗链）".to_string()
+                } else {
+                    format!("播放失败：{}", msg)
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 切换窗口 / 播放器全屏，并刷新“最近操作时间”（全屏下控制条据此显示）。
 pub fn set_fullscreen(app: &mut App, ctx: &egui::Context, on: bool) {
     if app.fullscreen != on {
@@ -759,6 +927,11 @@ pub fn close_player(app: &mut App, ctx: &egui::Context) {
     if let Some(m) = &app.mpv {
         m.stop();
     }
+    if let Some(w) = app.webview.as_mut() {
+        w.stop();
+        w.set_visible(false);
+    }
+    app.engine_active = None;
     app.player = None;
     hide_video(app);
     crate::win::hide_info_card();
@@ -780,6 +953,16 @@ fn toggle_pause(app: &mut App) {
     let target = app.player.as_ref().map(|p| !p.paused).unwrap_or(false);
     if let Some(p) = app.player.as_mut() {
         p.paused = target;
+    }
+    if app.engine_active == Some(Engine::WebView2) {
+        if let Some(w) = app.webview.as_mut() {
+            if target {
+                w.pause();
+            } else {
+                w.play();
+            }
+        }
+        return;
     }
     if let Some(m) = &app.mpv {
         m.set_prop("pause", if target { "yes" } else { "no" });
@@ -804,6 +987,21 @@ fn seek_rel(app: &mut App, delta: f64) {
             return;
         }
     }
+    if app.engine_active == Some(Engine::WebView2) {
+        let target = {
+            let Some(p) = app.player.as_mut() else { return };
+            let dur = if p.dur > 0.0 { p.dur } else { f64::INFINITY };
+            let t = (p.time + delta).clamp(0.0, (dur - 0.3).max(0.0));
+            p.time = t;
+            t
+        };
+        if app.cast.active.is_none() {
+            if let Some(w) = app.webview.as_mut() {
+                w.seek(target);
+            }
+        }
+        return;
+    }
     if let Some(m) = &app.mpv {
         let _ = m.command(&["seek", &format!("{:.2}", delta), "relative"]);
     }
@@ -817,9 +1015,20 @@ fn cast_seek_to(app: &mut App, sec: f64) {
     }
     if !app.cast_seek(sec) {
         // 中继已被清掉（例如刚断开）：退回本地播放器跳转
-        if let Some(m) = &app.mpv {
-            let _ = m.command(&["seek", &format!("{:.3}", sec), "absolute"]);
+        local_seek(app, sec);
+    }
+}
+
+/// 本机播放器绝对跳转（按当前引擎分发给 WebView2 或 mpv）。
+fn local_seek(app: &mut App, sec: f64) {
+    if app.engine_active == Some(Engine::WebView2) {
+        if let Some(w) = app.webview.as_mut() {
+            w.seek(sec);
         }
+        return;
+    }
+    if let Some(m) = &app.mpv {
+        let _ = m.command(&["seek", &format!("{:.3}", sec), "absolute"]);
     }
 }
 
@@ -842,9 +1051,7 @@ fn seek_abs(app: &mut App, sec: f64) {
         // 普通投屏（电视直接拉片源地址）不支持拖动进度
         return;
     }
-    if let Some(m) = &app.mpv {
-        let _ = m.command(&["seek", &format!("{:.3}", target), "absolute"]);
-    }
+    local_seek(app, target);
 }
 
 fn step_ep(app: &mut App, delta: i64) {
@@ -1284,31 +1491,42 @@ pub fn poll_player(app: &mut App) {
         return;
     }
     app.last_probe = Instant::now();
-    let Some(m) = app.mpv.clone() else { return };
-    let time = m.get_prop_f64("time-pos");
-    let dur = m.get_prop_f64("duration");
-    let paused = m.get_prop_flag("pause");
+    let mpv = app.mpv.clone();
+    let is_webview = app.engine_active == Some(Engine::WebView2);
+    if mpv.is_none() && !is_webview {
+        return;
+    }
     let now = Instant::now();
     let mut want_info = false;
     let mut want_save = false;
+    if let Some(m) = &mpv {
+        let time = m.get_prop_f64("time-pos");
+        let dur = m.get_prop_f64("duration");
+        let paused = m.get_prop_flag("pause");
+        if let Some(p) = app.player.as_mut() {
+            if let Some(t) = time {
+                if t.is_finite() && t >= 0.0 {
+                    p.time = t;
+                }
+            }
+            if let Some(d) = dur {
+                if d.is_finite() && d > 0.0 {
+                    p.dur = d;
+                }
+            }
+            if let Some(pa) = paused {
+                p.paused = pa;
+            }
+        }
+    }
+    // WebView2 引擎的进度 / 时长 / 暂停状态由播放页事件（on_webview_msg）直接写入 PlayerState，
+    // 这里只做两种引擎共用的信息刷新判定与 5 秒定时存进度。
     if let Some(p) = app.player.as_mut() {
-        if let Some(t) = time {
-            if t.is_finite() && t >= 0.0 {
-                p.time = t;
-            }
-        }
-        if let Some(d) = dur {
-            if d.is_finite() && d > 0.0 {
-                p.dur = d;
-            }
-        }
-        if let Some(pa) = paused {
-            p.paused = pa;
-        }
         if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
             let casting = app.cast.active.is_some();
-            // 信息面板：刚起播 / 每秒半刷新一次（编码等属性在 FileLoaded 后才陆续就绪）
-            if !casting
+            // 信息面板：刚起播 / 每秒半刷新一次（编码等属性在 FileLoaded 后才陆续就绪；仅 MPV 引擎需要）
+            if mpv.is_some()
+                && !casting
                 && (!p.info_probed
                     || p.info_at
                         .map(|t| now.duration_since(t) >= Duration::from_millis(1500))
@@ -1325,10 +1543,12 @@ pub fn poll_player(app: &mut App) {
         }
     }
     if want_info {
-        let info = read_media_info(&m);
-        if let Some(p) = app.player.as_mut() {
-            p.info = info;
-            p.info_probed = true;
+        if let Some(m) = &mpv {
+            let info = read_media_info(m);
+            if let Some(p) = app.player.as_mut() {
+                p.info = info;
+                p.info_probed = true;
+            }
         }
     }
     if want_save {
@@ -2089,7 +2309,9 @@ pub(crate) fn info_tech_rows(info: &MediaInfo, casting: bool) -> Vec<(&'static s
             format!("硬件解码（{}）", info.hwdec)
         };
         rows.push(("解码方式", d));
-    } else if !info.video_codec.is_empty() || info.width > 0 {
+    } else if !info.video_codec.is_empty() {
+        // 只有编码信息、拿不到 hwdec 时按软解显示；WebView2 引擎（v0.3.22）只有分辨率、
+        // 编码 / 硬解都由浏览器内部处理，没有这一行
         rows.push(("解码方式", "软件解码".to_string()));
     }
     let vb = fmt_bitrate(info.video_bitrate);
@@ -2646,6 +2868,8 @@ struct CastSnap {
     tick: u128,
     /// 老设备兼容（本机转码）开关
     compat: bool,
+    /// 未找到转码组件 ffmpeg.exe（v0.3.22：仅启用老设备兼容时才需要它，缺少时面板给出提示）
+    ffmpeg_missing: bool,
     /// 本机转码中继状态（未启用时为 None）
     relay: Option<crate::castrelay::Status>,
 }
@@ -2690,6 +2914,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             active: app.cast.active.as_ref().map(|d| d.name.clone()),
             tick: app.started.elapsed().as_millis(),
             compat: app.cast.compat,
+            ffmpeg_missing: crate::castrelay::find_ffmpeg().is_none(),
             relay: relay_status.clone(),
         })
     } else {
@@ -2985,6 +3210,13 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         if let Some(p) = app.player.as_mut() {
             p.video_click_down = down;
         }
+        // WebView2 子窗口被点到时可能把键盘焦点带走：点击后把焦点还给主窗口，保证播放快捷键仍有效
+        if down && !prev && app.engine_active == Some(Engine::WebView2) {
+            if let Some(h) = app.main_hwnd {
+                #[cfg(windows)]
+                crate::win::focus_window(h as windows_sys::Win32::Foundation::HWND);
+            }
+        }
         let can_toggle = matches!(snap.status, PlayStatus::Playing)
             && !snap.casting
             && !app.cast.open
@@ -3002,7 +3234,14 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         }
     }
 
-    // 同步 mpv 子窗口的位置与可见性（投屏中由电视播放，本机不显示视频子窗口）
+    // 同步视频画面（MPV 子窗口 / WebView2 子窗口）的位置与可见性（投屏中由电视播放，本机不显示视频；
+    // 投屏面板 / 选集浮窗打开时也要隐藏——子窗口永远盖在 egui 画布之上，不隐藏面板会被视频挡住；
+    // 视频信息卡片（v0.3.21）是独立浮窗、浮在视频之上，不需要隐藏画面）
+    let want_visible = !snap.casting
+        && !app.cast.open
+        && !ep_open
+        && matches!(snap.status, PlayStatus::Starting | PlayStatus::Playing);
+    let active_engine = app.engine_active;
     if let Some(h) = app.video_hwnd {
         let px = (
             (video_rect.min.x * ppp).round() as i32,
@@ -3014,14 +3253,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         {
             use windows_sys::Win32::Foundation::HWND;
             let hw = h as HWND;
-            // 投屏面板 / 选集浮窗打开时也要隐藏视频子窗口：mpv 子 HWND 永远盖在 egui 画布之上，
-            // 不隐藏的话面板会被视频画面挡住（只在 egui 层画了遮罩和面板）。
-            // 视频信息卡片（v0.3.21）是独立浮窗、浮在视频之上，不再需要隐藏视频子窗口（不再黑屏）
-            let want_visible = !snap.casting
-                && !app.cast.open
-                && !ep_open
-                && matches!(snap.status, PlayStatus::Starting | PlayStatus::Playing);
-            if want_visible {
+            let show_mpv = want_visible && active_engine != Some(Engine::WebView2);
+            if show_mpv {
                 if px != app.video_rect_px {
                     crate::win::set_child_rect(hw, px.0, px.1, px.2, px.3);
                     app.video_rect_px = px;
@@ -3034,6 +3267,15 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 crate::win::show_child(hw, false);
                 app.video_visible = false;
             }
+        }
+    }
+    // WebView2 引擎（v0.3.22）：WebView2 子窗口直接承载视频画面，随 video_rect 定位 / 显隐
+    if let Some(w) = app.webview.as_mut() {
+        if want_visible && active_engine == Some(Engine::WebView2) {
+            w.set_bounds(video_rect.min.x, video_rect.min.y, video_rect.width(), video_rect.height());
+            w.set_visible(true);
+        } else {
+            w.set_visible(false);
         }
     }
 
@@ -3513,7 +3755,9 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
     let row_step = 48.0f32;
     let list_h = rows.max(1) as f32 * row_step - 4.0;
     // 78（标题+状态） + 列表 + 8 + 30（老设备兼容开关） + 10 + 36（按钮） + 9 + 16（提示） + 14（下边距）
-    let h = 201.0 + list_h;
+    // 缺 ffmpeg 时的警告分两行显示，面板加高一行的量
+    let ff_warn = s.compat && s.ffmpeg_missing;
+    let h = 201.0 + list_h + if ff_warn { 18.0 } else { 0.0 };
     let card = Rect::from_center_size(screen.center(), Vec2::new(w, h));
     let list_top = card.top() + 78.0;
     let toggle_y = list_top + list_h + 8.0;
@@ -3800,7 +4044,26 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             }
 
             // 提示
-            let (hint, hcolor) = if s.compat {
+            if ff_warn {
+                let hy = btn_y + 36.0 + 9.0;
+                p.text(
+                    Pos2::new(card.left() + 24.0, hy),
+                    egui::Align2::LEFT_TOP,
+                    theme::truncate("已开启老设备兼容，但未找到转码组件 ffmpeg.exe（请放到 rustbox.exe 同目录）", w - 48.0, 11.5),
+                    egui::FontId::proportional(11.5),
+                    pal.accent,
+                );
+                p.text(
+                    Pos2::new(card.left() + 24.0, hy + 16.0),
+                    egui::Align2::LEFT_TOP,
+                    "自动下载为该功能的预留项，暂未实现。",
+                    egui::FontId::proportional(11.5),
+                    pal.accent,
+                );
+            }
+            let (hint, hcolor) = if ff_warn {
+                ("", pal.accent)
+            } else if s.compat {
                 (
                     "已开启老设备兼容：本机转码为 MPEG-TS 边转边播（支持 HLS / 防盗链片源）；首次使用请在 Windows 防火墙弹窗点「允许访问」。",
                     pal.dim,

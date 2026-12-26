@@ -1804,6 +1804,76 @@ impl App {
                     }
                     y = c_app.bottom() + 12.0;
 
+                    // 2.5 播放引擎（v0.3.22）：默认自动检测 WebView2；可切换 MPV；组件可选，最小化分发体积
+                    let wv_ver = crate::webview::webview2_version();
+                    let mpv_ok = crate::mpv::Mpv::find_dll().is_some();
+                    let eng_pref = crate::webview::EnginePref::parse(&self.native.engine);
+                    let c_eng = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 172.0));
+                    theme::soft_shadow(&p, c_eng, r);
+                    theme::panel_box(&p, c_eng, pal.panel, false, r);
+                    p.rect_stroke(c_eng, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c_eng.min + Vec2::new(18.0, 14.0), "播放引擎", 15.0);
+                    theme::text(
+                        &p,
+                        c_eng.min + Vec2::new(18.0, 43.0),
+                        &theme::truncate(
+                            "默认「自动」：检测到系统自带的 WebView2 就用它播放（无需分发 libmpv-2.dll），否则用 MPV；转码组件 ffmpeg.exe 仅在启用「老设备兼容」投屏时才需要。",
+                            w - 36.0,
+                            12.5,
+                        ),
+                        12.5,
+                        pal.dim,
+                    );
+                    let mut ox = c_eng.min.x + 18.0;
+                    for pref in crate::webview::EnginePref::ALL {
+                        let rr = Rect::from_min_size(Pos2::new(ox, c_eng.min.y + 68.0), Vec2::new(112.0, 34.0));
+                        let resp = theme::hit(ui, rr, ("rb_engine", pref.label()));
+                        let focused = self.focus.push(rr, Act::SetEngine(pref));
+                        theme::draw_chip(&p, rr, focused, resp.hovered(), pref.label(), eng_pref == pref, 13.5);
+                        theme::ensure_visible(ui, rr, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(Act::SetEngine(pref));
+                        }
+                        ox += 122.0;
+                    }
+                    let wv_txt = match &wv_ver {
+                        Some(v) => format!("WebView2：已检测到 WebView2 Runtime {}", v),
+                        None => "WebView2：未检测到 WebView2 Runtime（安装后即可使用）".to_string(),
+                    };
+                    p.text(
+                        Pos2::new(c_eng.min.x + 18.0, c_eng.min.y + 112.0),
+                        egui::Align2::LEFT_TOP,
+                        &theme::truncate(&wv_txt, w - 240.0, 12.5),
+                        egui::FontId::proportional(12.5),
+                        if wv_ver.is_some() { pal.ok } else { pal.dim },
+                    );
+                    let mpv_txt = if mpv_ok {
+                        "MPV：已找到 libmpv-2.dll".to_string()
+                    } else {
+                        "MPV：未找到 libmpv-2.dll（切到 MPV 引擎时需要；自动下载为预留功能，暂未实现）".to_string()
+                    };
+                    p.text(
+                        Pos2::new(c_eng.min.x + 18.0, c_eng.min.y + 134.0),
+                        egui::Align2::LEFT_TOP,
+                        &theme::truncate(&mpv_txt, w - 18.0 - 150.0 - 24.0, 12.5),
+                        egui::FontId::proportional(12.5),
+                        if mpv_ok { pal.ok } else { pal.faint },
+                    );
+                    if !mpv_ok {
+                        let db = Rect::from_min_size(
+                            Pos2::new(c_eng.right() - 18.0 - 118.0, c_eng.min.y + 128.0),
+                            Vec2::new(118.0, 28.0),
+                        );
+                        let dresp = theme::hit(ui, db, "rb_engine_dl");
+                        let dfocused = self.focus.push(db, Act::DownloadMpvDll);
+                        theme::draw_button(&p, db, dfocused, dresp.hovered(), "下载（预留）", false);
+                        theme::ensure_visible(ui, db, dfocused, self.focus.moved);
+                        if dresp.clicked() {
+                            self.pending = Some(Act::DownloadMpvDll);
+                        }
+                    }
+                    y = c_eng.bottom() + 12.0;
+
                     // 3. 加载配置
                     let c2 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 160.0));
                     theme::soft_shadow(&p, c2, r);

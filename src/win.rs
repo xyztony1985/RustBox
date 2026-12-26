@@ -19,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON,
+    GetAsyncKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
@@ -250,6 +250,13 @@ pub fn set_child_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             h.max(1),
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
         );
+    }
+}
+
+/// 把键盘焦点设回指定窗口（WebView2 子窗口被点到后，重新让主窗口接收播放快捷键）。
+pub fn focus_window(hwnd: HWND) {
+    unsafe {
+        SetFocus(hwnd);
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "rustbox"
-version = "0.3.21"
+version = "0.3.22"
 edition = "2021"
 description = "RustBox：TVBox 兼容的轻量影视聚合 / 直播 / 原生播放器（Rust 实现）"
 license = "MIT"
@@ -43,7 +43,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Graphics_Dwm",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Registry",
 ] }
+# WebView2 播放引擎（v0.3.22）：使用系统自带的 WebView2 Runtime，避免分发 120MB 的 libmpv-2.dll
+wry = { version = "0.58.2", default-features = false }
 
 # 调试构建也保留优化，界面（egui）与图片解码不至于卡顿
 [profile.dev]

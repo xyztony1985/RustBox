@@ -1,7 +1,7 @@
 //! HTTP 服务层：REST API + 内嵌 Web 播放器。
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -20,6 +20,7 @@ use crate::config::{
     self, AppConfig, ConfigKind, ConfigSource, LoadedConfig, LiveSource, Site,
 };
 use crate::error::AppError;
+use crate::gui::Msg;
 use crate::live;
 use crate::parse;
 use crate::proxy;
@@ -195,6 +196,8 @@ pub async fn load_and_apply(state: &AppState, src: ConfigSource) -> Result<Value
 pub fn app_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_html))
+        // 原生客户端的 WebView2 播放页（v0.3.22）：仅本机 127.0.0.1 访问
+        .route("/wv", get(wv_html))
         .route("/static/{file}", get(static_file))
         .route("/api/status", get(api_status))
         .route("/api/config", get(api_config))
@@ -206,6 +209,7 @@ pub fn app_router(state: AppState) -> Router {
         .route("/api/resolve", get(api_resolve))
         .route("/api/live", get(api_live))
         .route("/api/live/channels", get(api_live_channels))
+        .route("/api/wv/event", post(api_wv_event))
         .route("/api/proxy", get(proxy::proxy_handler))
         .route("/api/image", get(proxy::image_handler))
         .layer(CorsLayer::permissive())
@@ -225,11 +229,25 @@ async fn index_html() -> Response {
         .into_response()
 }
 
+async fn wv_html() -> Response {
+
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../web/wv.html"),
+    )
+        .into_response()
+}
+
 async fn static_file(Path(file): Path<String>) -> Response {
+    tracing::debug!("webview: 静态资源 {}", file);
     let (body, ct): (&'static str, &'static str) = match file.as_str() {
         "app.js" => (include_str!("../web/app.js"), "application/javascript; charset=utf-8"),
         "style.css" => (include_str!("../web/style.css"), "text/css; charset=utf-8"),
         "hls.min.js" => (include_str!("../web/hls.min.js"), "application/javascript; charset=utf-8"),
+        "wv.js" => (include_str!("../web/wv.js"), "application/javascript; charset=utf-8"),
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     (
@@ -240,6 +258,28 @@ async fn static_file(Path(file): Path<String>) -> Response {
         body,
     )
         .into_response()
+}
+
+// ───────────────────────────── WebView2 播放页事件 ─────────────────────────────
+
+/// 原生客户端启动时把 gui 消息通道注册进来；WebView2 播放页通过 POST /api/wv/event 上报事件。
+/// 纯 `--web` 模式没有注册（返回 204 丢弃）。
+static WV_SINK: OnceLock<Mutex<Option<std::sync::mpsc::Sender<Msg>>>> = OnceLock::new();
+
+pub fn set_webview_sink(tx: std::sync::mpsc::Sender<Msg>) {
+    let slot = WV_SINK.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = Some(tx);
+}
+
+async fn api_wv_event(body: String) -> StatusCode {
+    tracing::debug!("webview: 事件 {}", body);
+    if body.len() > 16 * 1024 {
+        return StatusCode::PAYLOAD_TOO_LARGE;
+    }
+    if let Some(tx) = WV_SINK.get().and_then(|m| m.lock().unwrap().clone()) {
+        let _ = tx.send(Msg::WebView(body));
+    }
+    StatusCode::NO_CONTENT
 }
 
 // ───────────────────────────── 配置类 API ─────────────────────────────
