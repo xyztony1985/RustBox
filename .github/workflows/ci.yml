@@ -1,15 +1,23 @@
-name: CI
+name: CI/CD
 
-# 推送到任意分支 / 提 Pull Request / 手动触发时：
-#   1. 用与本地发布一致的 Rust 工具链（x86_64-pc-windows-gnu）构建 release 版；
+# 推送到任意分支 / PR / 手动触发时：
+#   1. Windows x64（x86_64-pc-windows-gnu，与本地发布一致）构建 release 版；
 #   2. 跑全部单元测试（cargo test --release）；
-#   3. 把 rustbox.exe + WebView2Loader.dll + 当前版本文档打成 zip，作为 Artifact 上传，可直接下载运行。
-# 打 v* 标签发布正式版本见 release.yml。
+#   3. 打包 rustbox.exe + WebView2Loader.dll + 当前版本文档 → 上传 Artifact（保留 30 天，可从运行页面下载）。
+#
+# 推送到 main（或推送 v* 标签 / 手动在 main 上触发）且 Cargo.toml 的 version 还没发布过时，release job 会自动：
+#   - 从 CHANGELOG.md 取该版本的小节作为发布说明；
+#   - 创建 GitHub Release 并顺带打上标签 v<version>（指向本次构建的提交）；
+#   - 上传 zip 与 SHA256SUMS.txt。
+# 同一版本已发布过（Release 已存在）则只构建、不重复发版；版本号没改的普通提交不会再打标签。
+# 以后发新版：改 Cargo.toml 的 version + 写对应的 CHANGELOG.md 小节 / README / 设计文档 → 推送到 main 即可自动打标签发布。
 
 on:
   push:
     branches:
       - "**"
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -25,6 +33,8 @@ jobs:
     name: Windows x64 构建与测试
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -47,7 +57,7 @@ jobs:
         shell: pwsh
         run: |
           # 仓库里的 .cargo/config.toml 是给国内本机开发换的 rsproxy 镜像；GitHub 托管 runner 直连 crates.io 更稳更快
-          if (Test-Path .cargo/config.toml) { Remove-Item -Force .cargo/config.toml }
+          if (Test-Path .cargo/config.toml) { Remove-Item -Force -Path .cargo/config.toml }
 
       - name: 读取版本号
         id: ver
@@ -96,6 +106,7 @@ jobs:
           } else {
             Copy-Item README.md $stage
           }
+          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md $stage }
           if (Test-Path configs/demo.json) {
             New-Item -ItemType Directory -Force -Path (Join-Path $stage 'configs') | Out-Null
             Copy-Item configs/demo.json (Join-Path $stage 'configs')
@@ -121,3 +132,64 @@ jobs:
           path: dist/RustBox-v${{ steps.ver.outputs.version }}-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: 自动打标签并发布 Release
+    needs: build
+    # 只在 main 分支的 push / 手动触发，或 v* 标签触发时跑；PR 与其他分支只构建不发版
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: RustBox-v${{ needs.build.outputs.version }}-windows-x64
+          path: dist
+
+      - name: 生成校验文件并提取更新日志
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.build.outputs.version }}"
+          TAG="v$VER"
+          # 由标签触发时确认标签名与 Cargo.toml 的 version 一致
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "$TAG" ]; then
+            echo "::error::标签 ${GITHUB_REF_NAME} 与 Cargo.toml 的版本 $VER 不一致（应为 $TAG）"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::notice::$TAG 已发布过，跳过发布（本次只保留构建 Artifact）"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ZIP="dist/RustBox-$TAG-windows-x64.zip"
+          test -f "$ZIP"
+          (cd dist && sha256sum "RustBox-$TAG-windows-x64.zip" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          python3 .github/release_notes.py "$VER" release_body.md
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: 打标签并创建 GitHub Release
+        if: steps.prep.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.build.outputs.version }}"
+          TAG="v$VER"
+          # 标签不存在时 gh 会按 --target 自动创建标签（指向本次构建的提交）；
+          # 标签已存在（例如之前手动打过）则直接在该标签上创建 Release
+          gh release create "$TAG" \
+            --target "${{ github.sha }}" \
+            --title "RustBox $TAG" \
+            --notes-file release_body.md \
+            --latest \
+            "dist/RustBox-$TAG-windows-x64.zip" \
+            "dist/SHA256SUMS.txt"
