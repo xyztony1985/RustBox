@@ -1517,6 +1517,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                     app.cast_toggle_compat();
                 }
             }
+            // 立刻再画一帧：点击设备行后选中高亮与「连接中…」马上出现（v0.3.6；不等下一次鼠标移动 / 定时重绘）
+            ctx.request_repaint();
         }
     }
 

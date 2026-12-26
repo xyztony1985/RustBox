@@ -93,6 +93,14 @@ pub enum Msg {
     CastScan { seq: u64, res: Result<Vec<CastDevice>, String> },
     /// 投屏：向设备下发播放 / 切集指令的结果
     CastPlayed { seq: u64, dev: CastDevice, res: Result<(), String> },
+    /// 投屏（v0.3.6）：后台探测片源并启动本机转码中继完成；成功后再预热下发（不阻塞界面）
+    CastRelayReady {
+        seq: u64,
+        dev: CastDevice,
+        title: String,
+        start_ms: i64,
+        res: Result<Arc<crate::castrelay::Relay>, String>,
+    },
     /// 投屏：停止指令的结果
     CastStopped { seq: u64, res: Result<(), String> },
 }
@@ -1020,31 +1028,42 @@ impl App {
         }
     }
 
-    /// 计算实际发给电视的地址：普通模式原样直投；老设备兼容模式启动本机转码中继并返回本地地址。
-    /// `start_ms`：本机转码的片源起点偏移（毫秒；拖动进度 / 自动续播时 > 0，0 = 从头开始）。
-    fn cast_target_url(
-        &mut self,
-        src: &str,
-        ua: &str,
-        referer: &str,
-        dev_addr: &str,
-        start_ms: i64,
-    ) -> Result<String, String> {
+    /// 换代投屏目标前停掉旧中继，并清空本机转码会话状态（新目标从零开始）。
+    fn reset_cast_session(&mut self) {
         self.drop_relay();
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
         self.cast.pos_base_ms = 0;
         self.cast.pos_t0 = None;
         self.cast.relay_client = false;
-        if !self.cast.compat {
-            return Ok(src.to_string());
-        }
-        let start = start_ms.max(0);
-        let r = crate::castrelay::Relay::start_from(src, ua, referer, dev_addr, start)?;
-        self.cast.pos_base_ms = start;
-        let u = r.url().to_string();
-        self.cast.relay = Some(std::sync::Arc::new(r));
-        Ok(u)
+    }
+
+    /// 后台启动本机转码中继（老设备兼容）：`ffmpeg -i` 探测片源最长 6 秒、扫描大 HLS 列表也要数秒，
+    /// 放到后台线程避免冻结界面（v0.3.6：之前同步探测，点设备后界面卡住数秒、选中高亮迟迟不刷新）。
+    /// 界面此时保持 `busy = true`（被点的那一行显示「连接中…」），完成后经 `Msg::CastRelayReady` 继续预热并下发。
+    /// 过渡期间若用户断开 / 关闭 / 再次操作，`req_seq` 变化后旧回包直接丢弃（`Relay` 的 Drop 会停掉 ffmpeg）。
+    fn spawn_cast_relay(
+        &mut self,
+        dev: CastDevice,
+        title: String,
+        src: String,
+        ua: String,
+        referer: String,
+        start_ms: i64,
+    ) {
+        self.reset_cast_session();
+        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        let seq = self.cast.req_seq;
+        self.cast.busy = true;
+        let tx = self.tx.clone();
+        let dev_addr = dev.addr.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-prepare".into())
+            .spawn(move || {
+                let res = crate::castrelay::Relay::start_from(&src, &ua, &referer, &dev_addr, start_ms)
+                    .map(Arc::new);
+                let _ = tx.send(Msg::CastRelayReady { seq, dev, title, start_ms, res });
+            });
     }
 
     /// 切换投屏「老设备兼容」（本机转码）开关并写入 native.json；返回切换后的状态。
@@ -1203,19 +1222,16 @@ impl App {
             "auto_resume try={} from={}ms to={}ms",
             self.cast.resume_tries, self.cast.pos_base_ms, target
         ));
-        let target_url = match self.cast_target_url(&url, &ua, &referer, &dev.addr, target) {
-            Ok(u) => u,
-            Err(e) => {
-                self.cast.err = format!("本机转码启动失败：{}", e);
-                self.cast.busy = false;
-                self.cast.resume_at = Some(Instant::now() + Duration::from_millis(1500));
-                return;
-            }
-        };
         if let Some(p) = self.player.as_mut() {
             p.time = target as f64 / 1000.0;
         }
-        self.spawn_cast_play(dev, target_url, title, "cast-resume");
+        if self.cast.compat {
+            // 后台重建中继（不阻塞界面）；失败由 Msg::CastRelayReady 按续播策略退避重试
+            self.spawn_cast_relay(dev, title, url, ua, referer, target);
+            return;
+        }
+        self.reset_cast_session();
+        self.spawn_cast_play(dev, url, title, "cast-resume");
     }
 
     /// 老设备兼容模式下拖动进度：以 `sec` 秒为起点重建中继并让电视从该位置继续播放。
@@ -1248,23 +1264,17 @@ impl App {
         self.cast.resume_since = None;
         self.cast.resume_at = None;
         self.cast.resume_failed = false;
-        let target_url = match self.cast_target_url(&url, &ua, &referer, &dev.addr, start_ms) {
-            Ok(u) => u,
-            Err(e) => {
-                let msg = format!("本机转码启动失败：{}", e);
-                self.cast.err = msg.clone();
-                self.toast(msg);
-                return true;
-            }
-        };
         if let Some(p) = self.player.as_mut() {
             p.time = start_ms as f64 / 1000.0;
         }
-        self.spawn_cast_play(dev, target_url, title, "cast-seek");
+        // 后台重建中继：ffmpeg 探测 / 起转不再阻塞界面（拖动进度条松手后不卡顿）
+        self.spawn_cast_relay(dev, title, url, ua, referer, start_ms);
         true
     }
 
     /// 连接到所选设备并播放当前片源。
+    /// v0.3.6：调用即返回（不阻塞界面）——先进入 `busy`（被点的那一行立刻显示「连接中…」），
+    /// 老设备兼容模式把耗时的 `ffmpeg -i` 探测 / 中继启动交给后台线程，就绪后再预热并下发播放。
     pub fn cast_connect(&mut self, dev: CastDevice) {
         if self.cast.busy {
             return;
@@ -1281,18 +1291,15 @@ impl App {
         self.cast.resume_since = None;
         self.cast.resume_at = None;
         self.cast.resume_failed = false;
-        let target = match self.cast_target_url(&url, &ua, &referer, &dev.addr, 0) {
-            Ok(u) => u,
-            Err(e) => {
-                let msg = format!("本机转码启动失败：{}", e);
-                self.cast.err = msg.clone();
-                self.toast(msg);
-                return;
-            }
-        };
-        self.cast.busy = true;
         self.cast.err.clear();
-        self.spawn_cast_play(dev, target, title, "cast-play");
+        if self.cast.compat {
+            // 老设备兼容：后台探测片源并启动中继（完成前界面保持响应，设备行显示「连接中…」）
+            self.spawn_cast_relay(dev, title, url, ua, referer, 0);
+            return;
+        }
+        // 普通投屏：无需探测，直接下发（不阻塞）
+        self.reset_cast_session();
+        self.spawn_cast_play(dev, url, title, "cast-play");
     }
 
     /// 断开投屏：通知设备停止，并让本机从头续播当前集 / 频道。
@@ -1346,22 +1353,16 @@ impl App {
             .as_ref()
             .map(|p| (p.ua.clone(), p.referer.clone()))
             .unwrap_or_default();
-        // 老设备兼容：换集 / 换台时重建中继（从头转新片源），普通模式直接用原地址
-        let target = match self.cast_target_url(url, &ua, &referer, &dev.addr, start_ms) {
-            Ok(u) => u,
-            Err(e) => {
-                let msg = format!("本机转码启动失败：{}", e);
-                self.cast.err = msg.clone();
-                self.toast(msg);
-                return true;
-            }
-        };
+        // 老设备兼容：换集 / 换台时重建中继（从头转新片源；后台准备不阻塞界面），普通模式直接用原地址
         if self.cast.compat {
             if let Some(p) = self.player.as_mut() {
                 p.time = start_ms.max(0) as f64 / 1000.0;
             }
+            self.spawn_cast_relay(dev, title.to_string(), url.to_string(), ua, referer, start_ms);
+            return true;
         }
-        self.spawn_cast_play(dev, target, title.to_string(), "cast-play");
+        self.reset_cast_session();
+        self.spawn_cast_play(dev, url.to_string(), title.to_string(), "cast-play");
         true
     }
 
@@ -1649,6 +1650,40 @@ impl App {
                             self.cast.err = msg.clone();
                             self.toast(msg);
                         }
+                    }
+                }
+            }
+            Msg::CastRelayReady { seq, dev, title, start_ms, res } => {
+                if seq != self.cast.req_seq {
+                    // 已被新的请求 / 断开投屏 / 关闭播放器取代：丢弃（Relay 的 Drop 会停掉 ffmpeg）
+                    return;
+                }
+                match res {
+                    Ok(relay) => {
+                        let target = relay.url().to_string();
+                        self.cast.relay = Some(relay);
+                        self.cast.pos_base_ms = start_ms.max(0);
+                        self.cast.pos_t0 = None;
+                        self.cast.relay_client = false;
+                        self.cast.relay_err.clear();
+                        self.cast.relay_warned = false;
+                        self.cast.err.clear();
+                        // 中继已就绪：后台预热后向电视下发（spawn_cast_play 会再次递增 req_seq 并保持 busy）
+                        self.spawn_cast_play(dev, target, title, "cast-play");
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        self.cast.busy = false;
+                        let msg = format!("本机转码启动失败：{}", e);
+                        self.cast.err = msg.clone();
+                        if self.cast.resume_tries > 0 && !self.cast.resume_failed {
+                            // 自动续播途中失败：不打扰用户，稍后重试（次数用尽会统一提示）
+                            crate::castrelay::dbg_log(&format!("auto_resume relay_err={}", e));
+                            self.cast.resume_at = Some(Instant::now() + Duration::from_millis(1500));
+                        } else {
+                            self.toast(msg);
+                        }
+                        ctx.request_repaint();
                     }
                 }
             }
