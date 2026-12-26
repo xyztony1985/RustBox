@@ -488,6 +488,8 @@ pub struct App {
     pub video_rect_px: (i32, i32, i32, i32),
     pub last_probe: Instant,
     pub fullscreen: bool,
+    /// 全屏播放时鼠标是否贴近顶部（显示自绘标题栏 + 标题栏图标，v0.3.19；由 draw_player 每帧更新）
+    pub fs_top_bar: bool,
     /// 全屏播放时最近一次轮询到的光标位置（客户区物理像素）
     pub fs_cursor: Option<(i32, i32)>,
     /// 全屏播放时最近一次“有操作”（移动鼠标 / 按键）的时刻：控制条据此自动隐藏
@@ -645,6 +647,7 @@ impl App {
             video_rect_px: (0, 0, 64, 64),
             last_probe: Instant::now(),
             fullscreen: false,
+            fs_top_bar: false,
             fs_cursor: None,
             fs_last_activity: Instant::now(),
             cast: CastState {
@@ -2830,18 +2833,23 @@ impl eframe::App for App {
             player::hide_video(self);
         }
 
-        // 标题栏图标按钮（v0.3.18）：「投屏」「全屏」在播放界面以图标形式显示在系统标题栏上
-        // （全屏时没有标题栏，图标隐藏；全屏下按 C 打开投屏、Esc / F 退出全屏）
+        // 标题栏图标按钮（v0.3.18）：播放界面以图标形式显示「投屏」「全屏」。
+        // 窗口模式下贴在系统标题栏上（图标覆盖窗）；全屏模式下没有系统标题栏（v0.3.19）：
+        // 鼠标移到屏幕顶部时显示自绘顶栏，图标覆盖窗同时出现在右上角（第二个图标变成「退出全屏」）
         #[cfg(windows)]
         {
-            let icon_visible = self.player.is_some() && !self.fullscreen;
+            let icon_visible = self.player.is_some() && (!self.fullscreen || self.fs_top_bar);
             if let Some(h) = self.main_hwnd {
                 crate::win::sync_title_icons(
                     h as windows_sys::Win32::Foundation::HWND,
                     ctx,
                     icon_visible,
                     self.cast.active.is_some(),
+                    self.fullscreen,
                 );
+            }
+            if self.player.is_none() {
+                crate::win::hide_pause_badge();
             }
             match crate::win::take_title_action() {
                 crate::win::TITLE_ACT_CAST => self.cast_open(),

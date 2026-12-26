@@ -1818,10 +1818,23 @@ const EP_CHIP_H: f32 = 36.0;
 const EP_GAP: f32 = 8.0;
 const EP_MAX_ROWS: usize = 7;
 const EP_PAD: f32 = 16.0;
-const EP_HEAD_H: f32 = 66.0;
-const EP_FOOT_H: f32 = 40.0;
+const EP_HEAD_H: f32 = 62.0;
+const EP_FOOT_H: f32 = 48.0;
 /// 鼠标离开「选集」按钮与浮窗后，浮窗保留的时间（便于从按钮平滑移到浮窗上）
 const EP_HOVER_GRACE: Duration = Duration::from_millis(280);
+
+/// 选集浮窗底部「上一集 / 下一集」按钮矩形（纯计算，便于测试）：
+/// v0.3.19 从头部挪到底部左侧——鼠标在控制条上的选集入口时，这是离鼠标最近的一排，横向移动一点点就能点到。
+pub(crate) fn ep_quick_rects(panel: Rect) -> (Rect, Rect) {
+    let w = 80.0;
+    let h = 30.0;
+    let gap = 8.0;
+    let bottom_pad = 9.0;
+    let y = panel.bottom() - bottom_pad - h;
+    let prev = Rect::from_min_size(Pos2::new(panel.left() + EP_PAD, y), Vec2::new(w, h));
+    let next = Rect::from_min_size(Pos2::new(prev.right() + gap, y), Vec2::new(w, h));
+    (prev, next)
+}
 
 /// 选集浮窗几何（纯计算，便于测试）：浮在控制条上方、水平对齐「选集」按钮并夹在屏幕内。
 #[derive(Clone, Copy, Debug)]
@@ -1913,6 +1926,26 @@ pub(crate) fn ep_move_cursor(cur: usize, n: usize, dx: i32, dy: i32, cols: usize
 
 /// 本机播放中鼠标静止多久后自动隐藏底部控制条
 pub(crate) const CTRL_IDLE_MS: u64 = 5000;
+/// 暂停时画面正中大号「播放」浮标的直径（逻辑像素，v0.3.19）
+pub(crate) const PAUSE_BADGE_D: f32 = 136.0;
+
+/// 全屏播放时「鼠标移到顶部」的判定（纯函数，v0.3.19）：仅全屏且光标落在顶部自绘标题栏高度内才显示顶栏。
+pub(crate) fn fs_top_bar_visible(fullscreen: bool, cursor_y: Option<f32>, screen_top: f32) -> bool {
+    fullscreen
+        && cursor_y
+            .map(|y| y <= screen_top + crate::win::FS_TOP_H)
+            .unwrap_or(false)
+}
+
+/// 是否显示暂停大浮标（纯函数，v0.3.19）：本机播放中、已暂停、且没有被投屏面板 / 选集浮窗 / 信息卡片盖住。
+pub(crate) fn pause_badge_wanted(
+    status: PlayStatus,
+    paused: bool,
+    casting: bool,
+    overlay_open: bool,
+) -> bool {
+    paused && matches!(status, PlayStatus::Playing) && !casting && !overlay_open
+}
 /// 「i」视频信息圆圈半径
 pub(crate) const INFO_BTN_R: f32 = 14.0;
 /// 按钮区右侧为「i」圆圈预留的宽度（直径 28 + 8 间距）
@@ -2431,52 +2464,34 @@ fn draw_ep_panel(
             );
             ui.interact(panel, ui.id().with("ep_card"), egui::Sense::click());
 
-            // 头部：标题 + 当前集计数 / 当前集名，右侧上一集 / 下一集
+            // 头部：标题 + 当前集计数 / 当前集名（v0.3.19：上一集 / 下一集挪到浮窗底部）
             let hx = panel.left() + EP_PAD;
             pnt.text(
-                Pos2::new(hx, panel.top() + 13.0),
+                Pos2::new(hx, panel.top() + 12.0),
                 egui::Align2::LEFT_TOP,
                 "选集",
                 egui::FontId::proportional(16.0),
                 pal.text,
             );
             pnt.text(
-                Pos2::new(hx + 40.0, panel.top() + 16.5),
+                Pos2::new(hx + 40.0, panel.top() + 15.5),
                 egui::Align2::LEFT_TOP,
                 &format!("第 {} / {} 集", ep_idx + 1, n),
                 egui::FontId::proportional(12.5),
                 pal.dim,
             );
-            let nb_w = 80.0;
-            let nb_h = 30.0;
-            let nb_gap = 8.0;
-            let next_r = Rect::from_min_size(
-                Pos2::new(panel.right() - EP_PAD - nb_w, panel.top() + 13.0),
-                Vec2::new(nb_w, nb_h),
-            );
-            let prev_r = Rect::from_min_size(
-                Pos2::new(next_r.left() - nb_gap - nb_w, next_r.top()),
-                Vec2::new(nb_w, nb_h),
-            );
-            let name_w = (prev_r.left() - 10.0 - hx).max(60.0);
             let sub = if cur_name.is_empty() {
                 format!("共 {} 集", n)
             } else {
                 format!("正在播放：{}", cur_name)
             };
             pnt.text(
-                Pos2::new(hx, panel.top() + 38.0),
+                Pos2::new(hx, panel.top() + 35.0),
                 egui::Align2::LEFT_TOP,
-                &theme::truncate(&sub, name_w, 12.5),
+                &theme::truncate(&sub, panel.width() - EP_PAD * 2.0, 12.5),
                 egui::FontId::proportional(12.5),
                 pal.dim,
             );
-            if ep_quick_btn(ui, &pnt, prev_r, "上一集", ep_idx > 0, ("ep_prev", 0)) {
-                intent = Some(EpIntent::Prev);
-            }
-            if ep_quick_btn(ui, &pnt, next_r, "下一集", ep_idx + 1 < n, ("ep_next", 0)) {
-                intent = Some(EpIntent::Next);
-            }
             // 头部分隔线
             pnt.line_segment(
                 [
@@ -2542,16 +2557,24 @@ fn draw_ep_panel(
                 pnt.rect_filled(thumb, Rounding::same(2.0), Color32::from_rgb(86, 100, 136));
             }
 
-            // 底部提示
+            // 底部（v0.3.19）：上一集 / 下一集放在浮窗最下面一排左侧（离控制条上的选集入口最近），提示文字靠右
+            let (prev_r, next_r) = ep_quick_rects(panel);
+            if ep_quick_btn(ui, &pnt, prev_r, "上一集", ep_idx > 0, ("ep_prev", 0)) {
+                intent = Some(EpIntent::Prev);
+            }
+            if ep_quick_btn(ui, &pnt, next_r, "下一集", ep_idx + 1 < n, ("ep_next", 0)) {
+                intent = Some(EpIntent::Next);
+            }
             let hint = if g.max_scroll > 0.0 {
-                "滚轮滚动列表 · 点击剧集切换 · PgUp / PgDn 上一集 / 下一集"
+                "滚轮滚动 · 点击切换 · PgUp / PgDn 上下集"
             } else {
                 "点击剧集切换 · PgUp / PgDn 上一集 / 下一集"
             };
+            let hint_w = (panel.right() - EP_PAD - 12.0 - next_r.right()).max(60.0);
             pnt.text(
-                Pos2::new(panel.left() + EP_PAD, g.grid.bottom() + 12.5),
-                egui::Align2::LEFT_TOP,
-                hint,
+                Pos2::new(panel.right() - EP_PAD, prev_r.center().y),
+                egui::Align2::RIGHT_CENTER,
+                &theme::truncate(hint, hint_w, 11.5),
                 egui::FontId::proportional(11.5),
                 pal.faint,
             );
@@ -2879,9 +2902,16 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         || app.fs_last_activity.elapsed() < Duration::from_millis(CTRL_IDLE_MS);
     let bar_h = if show_ctrl { base_bar_h } else { 0.0 };
     let bar_top = screen.bottom() - bar_h;
+    // 全屏顶栏（v0.3.19）：鼠标移到屏幕顶部才出现（里面是剧名 + 右上角投屏 / 退出全屏图标）
+    let top_bar = fs_top_bar_visible(fullscreen, cursor_pt.map(|(_, y)| y), screen.top());
+    app.fs_top_bar = top_bar;
+    let top_h = if top_bar { crate::win::FS_TOP_H } else { 0.0 };
     let video_rect = Rect::from_min_max(
-        screen.min,
-        Pos2::new(screen.right(), (screen.bottom() - bar_h).max(screen.top() + 10.0)),
+        Pos2::new(screen.left(), screen.top() + top_h),
+        Pos2::new(
+            screen.right(),
+            (screen.bottom() - bar_h).max(screen.top() + top_h + 10.0),
+        ),
     );
 
     // 控制条按钮矩形（与绘制共用）；「选集」入口在剧名旁（v0.3.18），由 ep_chip_geom 计算
@@ -3023,6 +3053,25 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         }
     }
 
+    // 暂停时画面正中的大号「播放」浮标（v0.3.19）：画面被 mpv 子窗口盖住，用分层弹窗浮在视频上方；
+    // 点击浮标和点击画面一样由上面的左键轮询判定，所以点它即可恢复播放。
+    #[cfg(windows)]
+    if let Some(h) = app.main_hwnd {
+        let badge = pause_badge_wanted(
+            snap.status,
+            snap.paused,
+            snap.casting,
+            app.cast.open || ep_open || info_open,
+        );
+        crate::win::sync_pause_badge(
+            h as windows_sys::Win32::Foundation::HWND,
+            badge,
+            (video_rect.center().x, video_rect.center().y),
+            PAUSE_BADGE_D,
+            ppp,
+        );
+    }
+
     let mut clicked: Option<PlayerBtn> = None;
     let mut right_clicked: Option<PlayerBtn> = None;
     let mut ep_clicked = false;
@@ -3036,6 +3085,30 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             ui.interact(screen, ui.id().with("bg"), egui::Sense::click());
             p.rect_filled(screen, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
             p.rect_filled(video_rect, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
+
+            // 全屏顶栏（v0.3.19）：鼠标移到顶部时出现的自绘标题栏——纯黑底与右上角图标覆盖窗无缝衔接，
+            // 左侧显示剧名（投屏中带设备名）；投屏 / 退出全屏两个图标由 win.rs 的覆盖窗画在右上角。
+            if top_bar {
+                let bar = Rect::from_min_max(screen.min, Pos2::new(screen.right(), screen.top() + top_h));
+                p.rect_filled(bar, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
+                p.line_segment(
+                    [Pos2::new(bar.left(), bar.bottom()), Pos2::new(bar.right(), bar.bottom())],
+                    Stroke::new(1.0, pal.line),
+                );
+                let icons_w = 2.0 * crate::win::FS_ICON_BTN + crate::win::FS_ICON_MARGIN;
+                let t = theme::truncate(
+                    &title_full,
+                    (screen.width() - 24.0 - icons_w - 16.0).max(80.0),
+                    15.5,
+                );
+                p.text(
+                    Pos2::new(screen.left() + 24.0, screen.top() + top_h / 2.0),
+                    egui::Align2::LEFT_CENTER,
+                    &t,
+                    egui::FontId::proportional(15.5),
+                    pal.text,
+                );
+            }
 
             if bar_h > 0.0 {
                 let bar = Rect::from_min_max(Pos2::new(screen.left(), bar_top), screen.max);
@@ -4283,5 +4356,58 @@ mod tests {
         // 控制条隐藏时画面占满整屏（含底部原控制条区域）
         let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
         assert!(video_click_toggles(true, false, true, false, bar, full));
+    }
+
+    #[test]
+    fn fs_top_bar_shows_only_in_fullscreen_when_cursor_near_top() {
+        // 窗口模式：鼠标再靠上也不显示自绘顶栏（有系统标题栏）
+        assert!(!fs_top_bar_visible(false, Some(0.0), 0.0));
+        assert!(!fs_top_bar_visible(false, Some(10.0), 0.0));
+        // 全屏：光标落在顶栏高度内才显示
+        assert!(fs_top_bar_visible(true, Some(0.0), 0.0));
+        assert!(fs_top_bar_visible(true, Some(crate::win::FS_TOP_H - 1.0), 0.0));
+        assert!(fs_top_bar_visible(true, Some(crate::win::FS_TOP_H), 0.0));
+        assert!(!fs_top_bar_visible(true, Some(crate::win::FS_TOP_H + 0.5), 0.0));
+        assert!(!fs_top_bar_visible(true, Some(200.0), 0.0));
+        // 光标位置未知（刚切全屏 / 鼠标不在窗口上）→ 不显示
+        assert!(!fs_top_bar_visible(true, None, 0.0));
+        // 不假定屏幕顶为 0：按 screen_top 偏移计算
+        assert!(fs_top_bar_visible(true, Some(110.0), 100.0));
+        assert!(!fs_top_bar_visible(true, Some(160.0), 100.0));
+    }
+
+    #[test]
+    fn pause_badge_only_when_local_playback_is_paused_and_clear() {
+        // 本机播放中暂停 → 显示
+        assert!(pause_badge_wanted(PlayStatus::Playing, true, false, false));
+        // 正在播放 / 未起播 / 失败 → 不显示
+        assert!(!pause_badge_wanted(PlayStatus::Playing, false, false, false));
+        assert!(!pause_badge_wanted(PlayStatus::Starting, true, false, false));
+        assert!(!pause_badge_wanted(PlayStatus::Failed, true, false, false));
+        // 投屏中（电视控制）→ 不显示；有投屏面板 / 选集浮窗 / 信息卡片盖着 → 不显示
+        assert!(!pause_badge_wanted(PlayStatus::Playing, true, true, false));
+        assert!(!pause_badge_wanted(PlayStatus::Playing, true, false, true));
+    }
+
+    #[test]
+    fn ep_panel_quick_buttons_move_to_footer_next_to_bar() {
+        let sc = screen();
+        let bar_top = sc.bottom() - 92.0;
+        let anchor = Rect::from_min_size(Pos2::new(320.0, bar_top + 23.0), Vec2::new(90.0, 28.0));
+        let g = ep_panel_geom(sc, bar_top, anchor, 60);
+        // 底部预留 EP_FOOT_H：网格底与面板底之间正好一栏
+        assert!((g.panel.bottom() - g.grid.bottom() - EP_FOOT_H).abs() < 0.01);
+        let (prev, next) = ep_quick_rects(g.panel);
+        // 按钮在面板底部左侧，紧邻面板下沿（面板下沿离控制条上的选集入口只有 10px）
+        assert!((prev.left() - (g.panel.left() + EP_PAD)).abs() < 0.01);
+        assert!((next.left() - (prev.right() + 8.0)).abs() < 0.01);
+        assert!(prev.bottom() <= g.panel.bottom() - 4.0);
+        assert!(prev.top() >= g.grid.bottom());
+        assert!((prev.top() + prev.bottom()) / 2.0 > g.grid.center().y);
+        assert_eq!(prev.size(), Vec2::new(80.0, 30.0));
+        // 面板被夹到屏幕左边界时按钮仍完整在面板内
+        let g2 = ep_panel_geom(sc, bar_top, Rect::from_min_size(Pos2::new(10.0, bar_top), Vec2::new(40.0, 28.0)), 60);
+        let (p2, n2) = ep_quick_rects(g2.panel);
+        assert!(p2.left() >= g2.panel.left() && n2.right() <= g2.panel.right());
     }
 }
