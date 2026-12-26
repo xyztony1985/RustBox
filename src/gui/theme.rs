@@ -213,6 +213,8 @@ pub enum Act {
     SetEngine(crate::webview::EnginePref),
     /// 预留下载 libmpv-2.dll（v0.3.22 只提示，不实际下载）
     DownloadMpvDll,
+    /// 播放时鼠标静止多少秒后自动隐藏底部控制栏（v0.3.23）：0 = 永不隐藏
+    SetCtrlHide(u64),
     /// 右上角外观按钮：在浅色 / 深色之间切换（写死为显式偏好）
     ToggleTheme,
     /// 删除一条观看历史

@@ -4,6 +4,16 @@
 (function () {
   'use strict';
   var v = document.getElementById('v');
+  var loadEl = document.getElementById('load');
+  var loadTxt = document.getElementById('loadtxt');
+  function showLoad(t) {
+    if (!loadEl) return;
+    if (loadTxt && t) loadTxt.textContent = t;
+    loadEl.classList.remove('hide');
+  }
+  function hideLoad() {
+    if (loadEl) loadEl.classList.add('hide');
+  }
   var hls = null;
   var cur = null; // 当前加载会话 { url, isHls, triedHls, gen }
   var gen = 0;
@@ -42,6 +52,8 @@
 
   function reset() {
     gen++;
+    // 空闲 / 等待起播时页面显示加载提示（不露出纯黑画面）；真正起播（playing）后 hideLoad
+    showLoad('正在加载视频…');
     cur = null;
     if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
     try { v.pause(); } catch (e) {}
@@ -70,6 +82,7 @@
     reset();
     var g = gen;
     cur = { url: c.url, isHls: !!c.hls, triedHls: false, gen: g };
+    showLoad('正在加载视频…');
     if (c.vol != null) v.volume = clamp01(c.vol / 100);
     if (c.hls && useHls(c.url, g)) return;
     v.src = c.url;
@@ -97,7 +110,13 @@
     });
   });
   v.addEventListener('playing', function () {
-    if (cur) post({ e: 'playing' });
+    if (cur) { hideLoad(); post({ e: 'playing' }); }
+  });
+  v.addEventListener('waiting', function () {
+    if (cur) showLoad('正在缓冲…');
+  });
+  v.addEventListener('stalled', function () {
+    if (cur) showLoad('正在缓冲…');
   });
   v.addEventListener('play', function () {
     if (cur) post({ e: 'paused', p: false });
@@ -106,7 +125,7 @@
     if (cur) post({ e: 'paused', p: true });
   });
   v.addEventListener('ended', function () {
-    if (cur) post({ e: 'ended' });
+    if (cur) { hideLoad(); post({ e: 'ended' }); }
   });
   v.addEventListener('error', function () {
     if (!cur || cur.gen !== gen) return;
@@ -118,7 +137,10 @@
     }
     var g = cur.gen;
     cur = null;
-    if (g === gen) post({ e: 'error', msg: errText() });
+    if (g === gen) {
+      showLoad('播放失败：' + errText());
+      post({ e: 'error', msg: errText() });
+    }
   });
 
   // 禁用右键菜单 / 拖拽（点击与快捷键都由 Rust 侧统一处理）

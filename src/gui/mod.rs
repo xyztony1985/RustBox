@@ -148,8 +148,8 @@ pub struct CastState {
     /// 正在搜索设备
     pub scanning: bool,
     pub devices: Vec<CastDevice>,
-    /// 当前键盘 / 鼠标选中的设备下标
-    pub sel: usize,
+    /// 当前键盘 / 鼠标选中的设备下标（v0.3.23：`None` = 未选中任何设备，点列表项即连接）
+    pub sel: Option<usize>,
     /// 正在投屏的设备（None = 未投屏）
     pub active: Option<CastDevice>,
     /// 正在向设备下发指令
@@ -287,6 +287,11 @@ fn default_true() -> bool {
     true
 }
 
+/// 播放时鼠标静止多少秒后自动隐藏底部控制栏（v0.3.23）：默认 10 秒，0 表示永不隐藏。
+fn default_ctrl_hide_secs() -> u64 {
+    player::CTRL_IDLE_SECS
+}
+
 /// 某部片的片头 / 片尾偏移（秒，v0.3.12）。每部片单独记录（`native.json` 的 `skip_marks`）：
 /// 播放界面点「片头」把当前进度记为片头偏移；点「片尾」把当前位置距结尾的秒数记为片尾偏移。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -384,6 +389,9 @@ pub struct NativeData {
     /// 播放引擎偏好（v0.3.22）：auto / webview2 / mpv（缺省 auto：检测到 WebView2 就用它，否则 MPV）
     #[serde(default)]
     pub engine: String,
+    /// 播放时鼠标静止多少秒后自动隐藏底部控制栏（v0.3.23）：默认 10 秒，0 = 永不隐藏
+    #[serde(default = "default_ctrl_hide_secs")]
+    pub ctrl_hide_secs: u64,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -416,6 +424,7 @@ impl Default for NativeData {
             resume: HashMap::new(),
             window: None,
             engine: String::new(),
+            ctrl_hide_secs: player::CTRL_IDLE_SECS,
         }
     }
 }
@@ -1294,12 +1303,11 @@ impl App {
             self.cast_scan();
         } else {
             // 已有设备列表（例如上次投屏成功后再次打开面板）：按最新的「最近投屏」记录重排，
-            // 并让选中项跟随原来那台设备（找不到则选第一个，即最近投屏的设备）
-            let sel_key = self.cast.devices.get(self.cast.sel).map(cast_dev_key);
+            // 并保留原来选中的设备（若还在）；v0.3.23 起不再默认选中第一项，由用户点击列表项触发连接
+            let sel_key = self.cast.sel.and_then(|i| self.cast.devices.get(i)).map(cast_dev_key);
             order_cast_devices(&mut self.cast.devices, &self.native.cast_recent);
             self.cast.sel = sel_key
-                .and_then(|k| self.cast.devices.iter().position(|d| cast_dev_key(d) == k))
-                .unwrap_or(0);
+                .and_then(|k| self.cast.devices.iter().position(|d| cast_dev_key(d) == k));
         }
     }
 
@@ -1949,13 +1957,12 @@ impl App {
                 self.cast.scanning = false;
                 match res {
                     Ok(devs) => {
-                        // 保留扫描前选中的那台设备（若还在），否则选第一个
-                        let sel_key = self.cast.devices.get(self.cast.sel).map(cast_dev_key);
+                        // 保留扫描前选中的那台设备（若还在）；v0.3.23 起不再默认选中第一项
+                        let sel_key = self.cast.sel.and_then(|i| self.cast.devices.get(i)).map(cast_dev_key);
                         self.cast.devices = devs;
                         order_cast_devices(&mut self.cast.devices, &self.native.cast_recent);
                         self.cast.sel = sel_key
-                            .and_then(|k| self.cast.devices.iter().position(|d| cast_dev_key(d) == k))
-                            .unwrap_or(0);
+                            .and_then(|k| self.cast.devices.iter().position(|d| cast_dev_key(d) == k));
                     }
                     Err(e) => self.cast.err = e,
                 }
@@ -2194,6 +2201,16 @@ impl App {
             }
             Act::DownloadMpvDll => {
                 self.toast("自动下载 libmpv-2.dll 为预留功能，暂未实现：请手动把 libmpv-2.dll 放到 rustbox.exe 同目录");
+            }
+            Act::SetCtrlHide(secs) => {
+                self.native.ctrl_hide_secs = secs;
+                self.save_native();
+                if secs == 0 {
+                    self.toast("播放时鼠标静止不再自动隐藏底部控制栏");
+                } else {
+                    self.toast(format!("播放时鼠标静止 {} 秒后自动隐藏底部控制栏", secs));
+                }
+                ctx.request_repaint();
             }
             Act::ToggleTheme => {
                 // 右上角按钮：当前是深色就切浅色，当前是浅色就切深色（写成显式偏好）
@@ -2903,6 +2920,8 @@ impl eframe::App for App {
             if self.player.is_none() {
                 crate::win::hide_pause_badge();
                 crate::win::hide_info_card();
+                crate::win::hide_ep_panel();
+                crate::win::hide_mark_tip();
             }
             match crate::win::take_title_action() {
                 crate::win::TITLE_ACT_CAST => self.cast_open(),

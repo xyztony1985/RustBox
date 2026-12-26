@@ -1874,6 +1874,51 @@ impl App {
                     }
                     y = c_eng.bottom() + 12.0;
 
+                    // 2.6 播放控制（v0.3.23）：鼠标静止自动隐藏底部控制栏的等待秒数（默认 10 秒，0 = 永不隐藏）
+                    let c_ctrl = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
+                    theme::soft_shadow(&p, c_ctrl, r);
+                    theme::panel_box(&p, c_ctrl, pal.panel, false, r);
+                    p.rect_stroke(c_ctrl, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c_ctrl.min + Vec2::new(18.0, 14.0), "播放控制", 15.0);
+                    theme::text(
+                        &p,
+                        c_ctrl.min + Vec2::new(18.0, 43.0),
+                        &theme::truncate(
+                            "播放时鼠标静止多少秒后自动隐藏底部控制栏（默认 10 秒）；选「永不隐藏」即一直显示。也可在 native.json 的 ctrl_hide_secs 填任意秒数（0 = 永不隐藏）。",
+                            w - 36.0,
+                            12.5,
+                        ),
+                        12.5,
+                        pal.dim,
+                    );
+                    let mut ox = c_ctrl.min.x + 18.0;
+                    for (secs, label, cw) in [
+                        (5u64, "5 秒", 86.0_f32),
+                        (10u64, "10 秒", 86.0),
+                        (30u64, "30 秒", 86.0),
+                        (60u64, "60 秒", 86.0),
+                        (0u64, "永不隐藏", 112.0),
+                    ] {
+                        let rr = Rect::from_min_size(Pos2::new(ox, c_ctrl.min.y + 68.0), Vec2::new(cw, 34.0));
+                        let resp = theme::hit(ui, rr, ("rb_ctrl_hide", secs as usize));
+                        let focused = self.focus.push(rr, Act::SetCtrlHide(secs));
+                        theme::draw_chip(
+                            &p,
+                            rr,
+                            focused,
+                            resp.hovered(),
+                            label,
+                            self.native.ctrl_hide_secs == secs,
+                            13.5,
+                        );
+                        theme::ensure_visible(ui, rr, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(Act::SetCtrlHide(secs));
+                        }
+                        ox += cw + 10.0;
+                    }
+                    y = c_ctrl.bottom() + 12.0;
+
                     // 3. 加载配置
                     let c2 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 160.0));
                     theme::soft_shadow(&p, c2, r);
