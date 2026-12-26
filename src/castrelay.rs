@@ -16,11 +16,12 @@
 //!
 //! 只用标准库 + 外部 `ffmpeg.exe`（放 `rustbox.exe` 同目录，或加入 PATH，或设环境变量 `RUSTBOX_FFMPEG`）。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,14 @@ use std::time::{Duration, Instant};
 pub const PREBUF_MAX: usize = 2 * 1024 * 1024;
 /// 有电视连上时，转码最多领先已发送字节这么多（背压，内存有界）
 pub const AHEAD_MAX: usize = 8 * 1024 * 1024;
+/// 提前缓存 / 预转码默认时长（秒）：30 分钟（v0.3.24，可在 native.json 的 `cast_precache_secs` 配置，0 = 关闭）
+pub const PRECACHE_DEFAULT_SECS: u64 = 30 * 60;
+/// 提前缓存默认时长（毫秒）
+pub const PRECACHE_DEFAULT_MS: i64 = (PRECACHE_DEFAULT_SECS * 1000) as i64;
+/// 单会话磁盘缓存体积上限（防呆：高码率片源提前缓存 30 分钟可能很大）
+pub const CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 从缓存文件读出写给电视的单块大小
+const READ_CHUNK: usize = 64 * 1024;
 
 /// 输出策略：直拷（只换封装）或重编码。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +87,15 @@ pub struct Status {
     pub err: String,
     /// 中继已运行的毫秒数
     pub elapsed_ms: u64,
+    /// 提前缓存目标时长（毫秒，v0.3.24；0 = 关闭提前缓存，退回旧的字节背压）
+    pub precache_ms: i64,
+    /// 已提前缓存的媒体时长（毫秒，v0.3.24）：已转出时长超出电视已播估算位置的部分
+    pub cached_ms: i64,
+    /// 是否因达到提前缓存上限而暂停读片源（等电视继续播放 / 连上；v0.3.24）
+    pub throttled: bool,
+    /// 电视已播到的估算位置（毫秒，相对本会话起点；v0.3.24）：按已发送字节占已转出字节的比例估算，
+    /// 电视暂停 / 未连接时停住不动，界面进度用它而不是转码前沿 `out_ms`
+    pub played_ms: i64,
 }
 
 // ───────────────────────────── 片源探测与参数 ─────────────────────────────
@@ -393,8 +411,9 @@ fn random_token() -> String {
 
 struct State {
     gen: u64,
-    /// 待发送字节（含预缓冲）；`produced - sent` 即领先量
-    buf: Vec<u8>,
+    /// 磁盘缓存文件（v0.3.24）：ffmpeg 输出追加写到这里，电视连接按 `sent` 偏移读出；
+    /// 所有读写都在 State 锁内进行（同一句柄 seek + 读/写），换会话时截断清零。
+    file: std::fs::File,
     produced: u64,
     sent: u64,
     has_client: bool,
@@ -411,6 +430,46 @@ struct State {
     /// 转码线程最后一行日志（进程非 0 退出时作为错误信息）
     last_log: String,
     exit: Option<i32>,
+    /// 转码读线程正因提前缓存达到上限 / 领先太多而停读等电视（v0.3.24）
+    waiting_ahead: bool,
+    /// 电视已播到的估算位置（毫秒，单调递增；v0.3.24）
+    played_ms: i64,
+}
+
+/// 估算电视已播到的输出时间（毫秒，相对本会话起点；纯函数便于单测）：
+/// 已发送字节占已转出字节的比例 × 已转出媒体时长。电视暂停 / 断开时 `sent` 不再增长，
+/// 估算位置随之前移停止，转码便继续往前预缓存。
+pub(crate) fn estimate_served_ms(out_ms: i64, produced: u64, sent: u64) -> i64 {
+    if produced == 0 || sent == 0 {
+        return 0;
+    }
+    let out = out_ms.max(0);
+    let v = (out as i128 * sent as i128 / produced as i128) as i64;
+    v.clamp(0, out)
+}
+
+/// 背压判定（纯函数便于单测）：是否应暂停从 ffmpeg 读更多数据。
+/// - 直播 / 长度未知 / 关闭提前缓存（`precache_ms <= 0`）：沿用旧的内存字节上限
+///   （无客户端 `PREBUF_MAX`、有客户端 `AHEAD_MAX`）；
+/// - 点播 + 提前缓存：只要「已转出时长 − 电视已播估算时长」达到 `precache_ms` 就停读，
+///   内容留在磁盘缓存里；电视暂停 / 断开时 `served_ms` 不动，转码持续推进到上限为止。
+///   另设体积上限 `CACHE_MAX_BYTES` 防呆。
+pub(crate) fn should_throttle(
+    live: bool,
+    precache_ms: i64,
+    out_ms: i64,
+    served_ms: i64,
+    produced: u64,
+    sent: u64,
+    has_client: bool,
+) -> bool {
+    if live || precache_ms <= 0 {
+        let ahead = produced.saturating_sub(sent) as usize;
+        let limit = if has_client { AHEAD_MAX } else { PREBUF_MAX };
+        return ahead >= limit;
+    }
+    let ahead_ms = out_ms.max(0).saturating_sub(served_ms.max(0));
+    ahead_ms >= precache_ms || produced.saturating_sub(sent) >= CACHE_MAX_BYTES
 }
 
 struct Shared {
@@ -426,6 +485,10 @@ struct Shared {
     dur_ms: i64,
     /// 片源起点偏移（毫秒）：拖动 / 快进后由 ffmpeg `-ss` 跳到这里再开始转
     start_ms: i64,
+    /// 提前缓存目标时长（毫秒；0 = 关闭）；运行中可通过 `Relay::set_precache_ms` 修改
+    precache_ms: AtomicI64,
+    /// 磁盘缓存文件路径（Shared 释放时删除）
+    cache_path: PathBuf,
     st: Mutex<State>,
     cv: Condvar,
     child: Mutex<Option<Child>>,
@@ -433,6 +496,12 @@ struct Shared {
     /// 让阻塞在写上的连接线程立刻醒来退出（电视播放器缓冲满时会长时间不读 socket）。
     clients: Mutex<Vec<(SocketAddr, TcpStream)>>,
     started: Instant,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.cache_path);
+    }
 }
 
 /// 毫秒 → `mm:ss`（超过 1 小时为 `h:mm:ss`）。
@@ -477,7 +546,9 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
     let gen = {
         let mut st = shared.st.lock().unwrap();
         st.gen += 1;
-        st.buf.clear();
+        // 新会话从头转：截断磁盘缓存文件（同一句柄，锁内操作避免与旧读线程交叠）
+        let _ = st.file.set_len(0);
+        let _ = st.file.seek(SeekFrom::Start(0));
         st.produced = 0;
         st.sent = 0;
         st.has_client = has_client;
@@ -490,6 +561,8 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
         st.live = shared.live;
         st.last_log.clear();
         st.exit = None;
+        st.waiting_ahead = false;
+        st.played_ms = 0;
         if has_client {
             st.peer = peer.to_string();
         } else {
@@ -500,7 +573,14 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
     // 旧进程在锁外杀掉（gen 已变，旧读线程不会再往新缓冲里写）
     shutdown_clients(shared);
     kill_child(shared);
-    dbg_log(&format!("begin_session gen={} fresh={} has_client={} peer={}", gen, fresh, has_client, peer));
+    dbg_log(&format!(
+        "begin_session gen={} fresh={} has_client={} peer={} precache_ms={}",
+        gen,
+        fresh,
+        has_client,
+        peer,
+        shared.precache_ms.load(Ordering::Relaxed)
+    ));
     spawn_ffmpeg(shared, gen);
     gen
 }
@@ -540,47 +620,88 @@ fn spawn_ffmpeg(shared: &Arc<Shared>, gen: u64) {
     }
 }
 
-/// 读 ffmpeg 的 stdout（MPEG-TS），追加到共享缓冲；领先太多时等待（背压）。
+/// 读 ffmpeg 的 stdout（MPEG-TS），追加写入磁盘缓存；到提前缓存上限 / 领先太多时等待（背压）。
 fn pump_output(shared: Arc<Shared>, mut out: impl Read, gen: u64) {
     let mut buf = [0u8; 32 * 1024];
+    let mut io_err: Option<String> = None;
     loop {
-        match out.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut st = shared.st.lock().unwrap();
-                loop {
-                    if st.gen != gen {
-                        return;
-                    }
-                    let ahead = st.produced.saturating_sub(st.sent) as usize;
-                    let limit = if st.has_client { AHEAD_MAX } else { PREBUF_MAX };
-                    if ahead < limit || st.finished {
-                        break;
-                    }
-                    let (g, _) = shared.cv.wait_timeout(st, Duration::from_millis(100)).unwrap();
-                    st = g;
-                }
+        // 背压：提前缓存到上限（或旧模式的字节领先上限）时先不读 ffmpeg，管道写满后 ffmpeg 暂停产出
+        {
+            let mut st = shared.st.lock().unwrap();
+            loop {
                 if st.gen != gen {
                     return;
                 }
-                st.buf.extend_from_slice(&buf[..n]);
+                let precache = shared.precache_ms.load(Ordering::Relaxed);
+                let throttle = should_throttle(
+                    st.live || shared.live,
+                    precache,
+                    st.out_ms,
+                    st.played_ms,
+                    st.produced,
+                    st.sent,
+                    st.has_client,
+                );
+                if !throttle {
+                    break;
+                }
+                if !st.waiting_ahead {
+                    st.waiting_ahead = true;
+                    shared.cv.notify_all();
+                }
+                let (g, _) = shared.cv.wait_timeout(st, Duration::from_millis(100)).unwrap();
+                st = g;
+            }
+            if st.waiting_ahead {
+                st.waiting_ahead = false;
+                shared.cv.notify_all();
+            }
+        }
+        match out.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                // 写缓存文件与读端共用 State 里的同一句柄：全程持锁，换会话时 truncate 不会与写交叠
+                let mut st = shared.st.lock().unwrap();
+                if st.gen != gen {
+                    return;
+                }
+                let off = st.produced;
+                let wrote = match st.file.seek(SeekFrom::Start(off)) {
+                    Ok(_) => st.file.write_all(&buf[..n]),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = wrote {
+                    io_err = Some(format!("缓存写入失败：{}", e));
+                    break;
+                }
                 st.produced += n as u64;
                 shared.cv.notify_all();
             }
             Err(_) => break,
         }
     }
-    // stdout 结束：回收子进程，记录退出码
+    // stdout 结束：回收子进程，记录退出码（写缓存失败时先杀掉还在写管道的 ffmpeg）
     let code = {
         let mut g = shared.child.lock().unwrap();
         match g.take() {
-            Some(mut c) => c.wait().ok().and_then(|s| s.code()),
+            Some(mut c) => {
+                if io_err.is_some() {
+                    let _ = c.kill();
+                }
+                c.wait().ok().and_then(|s| s.code())
+            }
             None => None,
         }
     };
     let mut st = shared.st.lock().unwrap();
     if st.gen == gen {
+        if let Some(e) = io_err {
+            if st.err.is_empty() {
+                st.err = e;
+            }
+        }
         st.finished = true;
+        st.waiting_ahead = false;
         st.exit = code;
         if code.unwrap_or(0) != 0 && st.err.is_empty() {
             let msg = if st.last_log.is_empty() {
@@ -750,6 +871,8 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        // 从磁盘缓存读下一块（最多 READ_CHUNK 字节）：缓存按 `produced` 增长，按 `sent` 偏移顺序读出；
+        // 电视暂停读 socket 时阻塞在写里，`sent` 不走，转码继续往前缓存（到提前缓存上限为止）。
         let (chunk, done) = {
             let mut st = shared.st.lock().unwrap();
             loop {
@@ -765,7 +888,7 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
                     ));
                     return;
                 }
-                if !st.buf.is_empty() || st.finished || stop.load(Ordering::Relaxed) {
+                if st.sent < st.produced || st.finished || stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let (g, _) = shared.cv.wait_timeout(st, Duration::from_millis(200)).unwrap();
@@ -783,9 +906,28 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
                 ));
                 return;
             }
-            let chunk = std::mem::take(&mut st.buf);
-            let done = st.finished && chunk.is_empty();
-            (chunk, done)
+            if st.sent < st.produced {
+                let len = (st.produced - st.sent).min(READ_CHUNK as u64) as usize;
+                let off = st.sent;
+                let mut v = vec![0u8; len];
+                let ok = match st.file.seek(SeekFrom::Start(off)) {
+                    Ok(_) => st.file.read_exact(&mut v).is_ok(),
+                    Err(_) => false,
+                };
+                if ok {
+                    (v, false)
+                } else {
+                    // 缓存文件读取异常（不应发生）：记为错误并收尾
+                    if st.err.is_empty() {
+                        st.err = "缓存读取失败".to_string();
+                    }
+                    st.finished = true;
+                    shared.cv.notify_all();
+                    (Vec::new(), true)
+                }
+            } else {
+                (Vec::new(), st.finished && st.sent >= st.produced)
+            }
         };
         if !chunk.is_empty() {
             if let Err(e) = sock.write_all(&chunk) {
@@ -817,6 +959,11 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
             let mut st = shared.st.lock().unwrap();
             if st.gen == gen {
                 st.sent += chunk.len() as u64;
+                // 更新电视已播估算位置（单调递增；电视暂停 / 断开时 sent 不再增长，估算随之停住）
+                let est = estimate_served_ms(st.out_ms, st.produced, st.sent);
+                if est > st.played_ms {
+                    st.played_ms = est;
+                }
             }
             shared.cv.notify_all();
         }
@@ -880,16 +1027,30 @@ pub struct Relay {
 
 impl Relay {
     /// 启动中继（自动查找 ffmpeg）。`src` 为片源地址，`dev_addr` 为投屏设备的 "ip:port"。
+    /// 提前缓存时长取默认值 30 分钟（v0.3.24）。
     pub fn start(src: &str, ua: &str, referer: &str, dev_addr: &str) -> Result<Relay, String> {
         Relay::start_from(src, ua, referer, dev_addr, 0)
     }
 
     /// 启动中继并从片源第 `start_ms` 毫秒处开始转（拖动进度条 / 快进 / 自动续播用）。
     pub fn start_from(src: &str, ua: &str, referer: &str, dev_addr: &str, start_ms: i64) -> Result<Relay, String> {
+        Relay::start_prefetch(src, ua, referer, dev_addr, start_ms, PRECACHE_DEFAULT_MS)
+    }
+
+    /// 启动中继并指定提前缓存时长（毫秒，v0.3.24；0 = 关闭提前缓存，退回旧的字节背压）。
+    /// 同时用于当前集投屏与「下一集提前转码」（预转码用同一个实现，切集时可直接接管）。
+    pub fn start_prefetch(
+        src: &str,
+        ua: &str,
+        referer: &str,
+        dev_addr: &str,
+        start_ms: i64,
+        precache_ms: i64,
+    ) -> Result<Relay, String> {
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
             "未找到转码组件 ffmpeg.exe（仅开启「老设备兼容」投屏时需要）：请把它放到 rustbox.exe 同目录（bin\\ffmpeg.exe）或加入 PATH 后重试；自动下载为预留功能，暂未实现".to_string()
         })?;
-        Relay::start_from_with_ffmpeg(&ffmpeg, src, ua, referer, dev_addr, start_ms)
+        Relay::start_prefetch_with_ffmpeg(&ffmpeg, src, ua, referer, dev_addr, start_ms, precache_ms)
     }
 
     /// 指定 ffmpeg 路径启动中继（测试与自定义路径用）。
@@ -900,7 +1061,7 @@ impl Relay {
         referer: &str,
         dev_addr: &str,
     ) -> Result<Relay, String> {
-        Relay::start_from_with_ffmpeg(ffmpeg, src, ua, referer, dev_addr, 0)
+        Relay::start_prefetch_with_ffmpeg(ffmpeg, src, ua, referer, dev_addr, 0, PRECACHE_DEFAULT_MS)
     }
 
     /// 指定 ffmpeg 路径 + 起点偏移启动中继（测试用）。
@@ -911,6 +1072,19 @@ impl Relay {
         referer: &str,
         dev_addr: &str,
         start_ms: i64,
+    ) -> Result<Relay, String> {
+        Relay::start_prefetch_with_ffmpeg(ffmpeg, src, ua, referer, dev_addr, start_ms, PRECACHE_DEFAULT_MS)
+    }
+
+    /// 指定 ffmpeg 路径 + 起点偏移 + 提前缓存时长启动中继（测试用）。
+    pub fn start_prefetch_with_ffmpeg(
+        ffmpeg: &Path,
+        src: &str,
+        ua: &str,
+        referer: &str,
+        dev_addr: &str,
+        start_ms: i64,
+        precache_ms: i64,
     ) -> Result<Relay, String> {
         if src.trim().is_empty() {
             return Err("片源地址为空".to_string());
@@ -931,6 +1105,18 @@ impl Relay {
         let token = random_token();
         let path = format!("/cast/{}.ts", token);
         let url = format!("http://{}:{}{}", ip, port, path);
+        // 磁盘缓存文件（v0.3.24）：提前转出的 MPEG-TS 落盘，电视按偏移读取；Shared 释放时删除
+        let cache_dir = std::env::temp_dir().join("rustbox-cast-cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let cache_path = cache_dir.join(format!("{}-{}.ts", std::process::id(), token));
+        let cache_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&cache_path)
+            .map_err(|e| format!("创建缓存文件失败：{}", e))?;
+        let precache_ms = precache_ms.max(0);
         let shared = Arc::new(Shared {
             ffmpeg: ffmpeg.to_path_buf(),
             src: src.to_string(),
@@ -942,9 +1128,11 @@ impl Relay {
             live,
             dur_ms,
             start_ms,
+            precache_ms: AtomicI64::new(precache_ms),
+            cache_path,
             st: Mutex::new(State {
                 gen: 0,
-                buf: Vec::new(),
+                file: cache_file,
                 produced: 0,
                 sent: 0,
                 has_client: false,
@@ -958,6 +1146,8 @@ impl Relay {
                 peer: String::new(),
                 last_log: String::new(),
                 exit: None,
+                waiting_ahead: false,
+                played_ms: 0,
             }),
             cv: Condvar::new(),
             child: Mutex::new(None),
@@ -973,10 +1163,24 @@ impl Relay {
                 .spawn(move || accept_loop(sh, listener, st))
                 .map_err(|e| format!("启动中继线程失败：{}", e))?;
         }
-        // 立刻预转一小段，电视的 GET 一到就有数据
+        // 立刻起转（有提前缓存时继续往前转，电视的 GET 一到就能从缓存里取数据）
         begin_session(&shared, true, false, "");
-        dbg_log(&format!("relay_start url={} mode={:?} live={} dur_ms={} start_ms={} fps={:?}", url, mode, live, dur_ms, start_ms, fps));
+        dbg_log(&format!(
+            "relay_start url={} mode={:?} live={} dur_ms={} start_ms={} fps={:?} precache_ms={}",
+            url, mode, live, dur_ms, start_ms, fps, precache_ms
+        ));
         Ok(Relay { url, port, path, shared, stop })
+    }
+
+    /// 调整提前缓存时长（毫秒，v0.3.24）：设置页修改后对正在运行的中继 / 下一集预转码立即生效。
+    pub fn set_precache_ms(&self, precache_ms: i64) {
+        self.shared.precache_ms.store(precache_ms.max(0), Ordering::Relaxed);
+        self.shared.cv.notify_all();
+    }
+
+    /// 当前提前缓存目标（毫秒）。
+    pub fn precache_ms(&self) -> i64 {
+        self.shared.precache_ms.load(Ordering::Relaxed)
     }
 
     /// 中继是否已被要求停止（被新的中继替换 / 断开投屏）。后台线程在预热后据此放弃下发播放。
@@ -1025,6 +1229,12 @@ impl Relay {
     /// 当前状态快照。
     pub fn status(&self) -> Status {
         let st = self.shared.st.lock().unwrap();
+        let pc = self.shared.precache_ms.load(Ordering::Relaxed);
+        let cached_ms = if pc > 0 && !st.live {
+            st.out_ms.max(0).saturating_sub(st.played_ms.max(0))
+        } else {
+            0
+        };
         Status {
             url: self.url.clone(),
             mode: Some(self.shared.mode),
@@ -1040,6 +1250,10 @@ impl Relay {
             live: st.live,
             err: st.err.clone(),
             elapsed_ms: self.shared.started.elapsed().as_millis() as u64,
+            precache_ms: pc,
+            cached_ms,
+            throttled: st.waiting_ahead,
+            played_ms: st.played_ms,
         }
     }
     /// 停止服务并结束 ffmpeg。
@@ -1435,6 +1649,135 @@ mod tests {
             "本段只应转出约 6 秒（out_ms 从 0 重新计时），实际 {}ms",
             st.out_ms
         );
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precache_backpressure_stops_at_limit_and_live_keeps_byte_cap() {
+        // 点播 + 提前缓存：已转出 20s、电视已播 5s、上限 10s → 领先 15s ≥ 10s 要等；
+        // 电视暂停（sent 不增长 → 已播估算仍 5s）同样停住；电视看到 12s → 领先 8s < 10s 继续转
+        assert!(should_throttle(false, 10_000, 20_000, 5_000, 2_000_000, 500_000, true));
+        assert!(!should_throttle(false, 10_000, 20_000, 12_000, 2_000_000, 1_200_000, true));
+        // 无客户端（电视未连 / 断开）：已播估算为 0，转码一直推进到「提前缓存时长」为止
+        assert!(!should_throttle(false, 10_000, 9_000, 0, 900_000, 0, false));
+        assert!(should_throttle(false, 10_000, 10_000, 0, 1_000_000, 0, false));
+        // 体积上限防呆（高码率片源）：领先字节到 CACHE_MAX_BYTES 也停
+        assert!(should_throttle(false, 3_600_000, 1_000, 0, CACHE_MAX_BYTES, 0, false));
+        // 关闭提前缓存（0）/ 直播：沿用旧字节背压（无客户端 2MB、有客户端 8MB）
+        assert!(!should_throttle(false, 0, 100_000, 100_000, PREBUF_MAX as u64 - 1, 0, false));
+        assert!(should_throttle(false, 0, 100_000, 100_000, PREBUF_MAX as u64, 0, false));
+        assert!(!should_throttle(true, 10_000, 0, 0, PREBUF_MAX as u64 - 1, 0, false));
+        assert!(should_throttle(true, 10_000, 0, 0, AHEAD_MAX as u64, 0, true));
+        assert!(!should_throttle(false, 0, 100_000, 0, AHEAD_MAX as u64 - 1, 0, true));
+        // served 估算：按已发送字节比例；sent=0 / produced=0 为 0；不超过 out_ms
+        assert_eq!(estimate_served_ms(10_000, 1_000, 0), 0);
+        assert_eq!(estimate_served_ms(10_000, 0, 0), 0);
+        assert_eq!(estimate_served_ms(10_000, 1_000, 500), 5_000);
+        assert_eq!(estimate_served_ms(10_000, 1_000, 1_000), 10_000);
+        assert_eq!(estimate_served_ms(10_000, 1_000, 2_000), 10_000);
+        assert_eq!(estimate_served_ms(0, 1_000, 500), 0);
+    }
+
+    /// 真实 ffmpeg 提前缓存集成测试（v0.3.24）：提前缓存上限 4 秒、电视还没连上时，
+    /// 转码应持续推进到上限后自动刹住（`throttled`、`produced` 不再增长），
+    /// 电视连上后从磁盘缓存按偏移读完整个 TS（`out_ms` 继续推进到片尾、`finished`）。
+    #[test]
+    fn relay_precache_throttles_until_client_reads_then_finishes() {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_pc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let status = hidden_cmd(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+            .args(["-t", "30", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "64k"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 MP4 失败");
+        // 4 秒提前缓存：远小于片源 30 秒，转一小段后必须因达到上限而停读
+        let relay = Relay::start_prefetch_with_ffmpeg(
+            &ff,
+            src.to_str().unwrap(),
+            "",
+            "",
+            "192.168.3.23:9197",
+            0,
+            4_000,
+        )
+        .unwrap();
+        let st0 = relay.status();
+        assert_eq!(st0.mode, Some(Mode::Transcode), "MPEG-4 Part 2 视频应走重编码（也保证转码有足够耗时触发背压观察）");
+        assert_eq!(st0.precache_ms, 4_000);
+        assert!(!st0.live);
+        assert!(st0.dur_ms > 25_000 && st0.dur_ms < 35_000, "时长应约 30s，实际 {}", st0.dur_ms);
+
+        // 等它达到提前缓存上限（throttled）或结束（机器太快时只可能是前者：30s 片源 4s 上限）
+        let mut throttled = false;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            let st = relay.status();
+            if st.throttled {
+                throttled = true;
+                break;
+            }
+            if st.finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let st1 = relay.status();
+        assert!(throttled, "应因达到提前缓存上限而暂停读片源（out_ms={} produced={}）", st1.out_ms, st1.produced);
+        assert!(!st1.finished, "4 秒上限下不应把 30 秒片源一次转完");
+        assert!(st1.out_ms >= 4_000, "至少应已提前转出 4 秒，实际 {}", st1.out_ms);
+        assert!(st1.out_ms < 25_000, "应在远未到片尾时刹住，实际 {}", st1.out_ms);
+        assert!(st1.cached_ms >= 4_000, "已提前缓存时长应≥上限，实际 {}", st1.cached_ms);
+        assert!(st1.produced > 0 && st1.client == false);
+        // 没有电视取流：停住后缓存文件不再增长，也不继续消耗 CPU
+        std::thread::sleep(Duration::from_millis(700));
+        let st2 = relay.status();
+        assert_eq!(st2.produced, st1.produced, "达到上限后不应继续转出数据");
+        assert!(!st2.finished);
+        assert!(st2.err.is_empty(), "不应有错误：{}", st2.err);
+
+        // 电视连上：从缓存偏移 0 开始顺序读完整个 TS，期间转码恢复并跑到片尾
+        let mut sock = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(sock, "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", relay.path()).unwrap();
+        let mut all: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        let sep = find_bytes(&all, b"\r\n\r\n").expect("应有 HTTP 响应头");
+        let body = &all[sep + 4..];
+        assert!(body.len() > 200_000, "应收到完整 TS（实际 {} 字节）", body.len());
+        assert_eq!(body[0], 0x47, "MPEG-TS 应以 0x47 同步字节开头");
+        let mut ok = 0;
+        let mut total = 0;
+        for i in (0..body.len().saturating_sub(188)).step_by(188) {
+            total += 1;
+            if body[i] == 0x47 {
+                ok += 1;
+            }
+        }
+        assert!(total > 100 && ok * 100 / total.max(1) >= 99, "TS 包同步率 {}/{}", ok, total);
+        let st = relay.status();
+        assert!(st.finished, "读完后转码应已结束");
+        assert!(st.err.is_empty(), "不应有错误：{}", st.err);
+        assert!(st.out_ms > 22_000, "恢复后应转到接近片尾，实际 {}ms", st.out_ms);
+        assert!(st.sent > 200_000);
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);
     }

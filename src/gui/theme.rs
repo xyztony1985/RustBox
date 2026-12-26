@@ -215,6 +215,8 @@ pub enum Act {
     DownloadMpvDll,
     /// 播放时鼠标静止多少秒后自动隐藏底部控制栏（v0.3.23）：0 = 永不隐藏
     SetCtrlHide(u64),
+    /// 老设备兼容投屏的提前缓存 / 预转码时长（秒，v0.3.24）：0 = 关闭
+    SetCastPrecache(u64),
     /// 右上角外观按钮：在浅色 / 深色之间切换（写死为显式偏好）
     ToggleTheme,
     /// 删除一条观看历史

@@ -1931,6 +1931,24 @@ pub(crate) fn cast_start_plan(app: &App) -> (i64, Option<f64>) {
     (App::cast_start_ms(p.time, p.dur), None)
 }
 
+/// 下一集提前预转码的起转偏移（毫秒，v0.3.24）：与切到下一集后 `cast_start_plan` 的判定一致——
+/// 本片设了片头偏移（>0）时直接从片头之后起转（下一集刚切过去时位置 0、时长未知），否则从 0 开始。
+pub(crate) fn next_cast_start_ms(app: &App) -> i64 {
+    let Some(p) = app.player.as_ref() else { return 0 };
+    if p.kind != PlayerKind::Vod {
+        return 0;
+    }
+    let intro = skip_mark_key(p)
+        .and_then(|k| app.native.skip_marks.get(&k))
+        .and_then(|m| m.intro)
+        .unwrap_or(0.0);
+    if cast_intro_start(0.0, 0.0, intro, false).is_some() {
+        ((intro * 1000.0).round() as i64).max(0)
+    } else {
+        0
+    }
+}
+
 /// 按本片的片头 / 片尾偏移与当前播放位置执行一次自动跳过（每帧轮询时间后调用）。
 /// 投屏中（v0.3.17）：老设备兼容投屏（本机中继在跑、电视已连上）同样生效——
 /// 按电视播放位置估算值（`cast_watch_pos`）判定，片头以「中继从片头之后重建」实现，片尾切下一集；
@@ -2117,7 +2135,7 @@ pub(crate) fn ep_chip_geom(
     let title_size = if fullscreen { 15.5 } else { 18.0 };
     let row_cy = if fullscreen { bar_top + BAR_ROW_FS } else { bar_top + BAR_ROW_WIN };
     let x0 = screen.left() + left_pad;
-    let icon_w = INFO_BTN_R * 2.0 + INFO_TITLE_GAP;
+    let icon_w = info_btn_r(fullscreen) * 2.0 + INFO_TITLE_GAP;
     let title_x = x0 + icon_w;
     let avail = (left_w - 8.0).max(80.0);
     let title_avail = (avail - icon_w).max(40.0);
@@ -2279,8 +2297,22 @@ pub(crate) fn pause_badge_wanted(
 ) -> bool {
     paused && matches!(status, PlayStatus::Playing) && !casting && !overlay_open
 }
-/// 「i」圆圈半径
-pub(crate) const INFO_BTN_R: f32 = 14.0;
+/// 「i」圆圈半径（v0.3.24：缩小到与剧名文字等高——窗口模式 18px 字 → r=9，全屏 15.5px 字 → r=7.75）。
+/// 圆圈直径 = 剧名字号，纵向中心 = 剧名文字中线（见 `info_btn_center` / `title_metrics`）。
+pub(crate) fn info_btn_r(fullscreen: bool) -> f32 {
+    if fullscreen {
+        7.75
+    } else {
+        9.0
+    }
+}
+/// 剧名文字的字号与左上角 y（窗口 / 全屏同一套公式，绘制与「i」图标对齐共用）。
+pub(crate) fn title_metrics(fullscreen: bool, bar_top: f32) -> (f32, f32) {
+    let row_cy = if fullscreen { bar_top + BAR_ROW_FS } else { bar_top + BAR_ROW_WIN };
+    let size = if fullscreen { 15.5 } else { 18.0 };
+    let y = if fullscreen { row_cy - 8.0 } else { row_cy - 12.5 };
+    (size, y)
+}
 pub(crate) const INFO_CARD_W: f32 = 480.0;
 pub(crate) const INFO_PAD: f32 = 16.0;
 pub(crate) const INFO_LABEL_W: f32 = 62.0;
@@ -2288,11 +2320,12 @@ pub(crate) const INFO_HEAD_H: f32 = 62.0;
 pub(crate) const INFO_ROW_H: f32 = 20.0;
 pub(crate) const INFO_URL_LINE_H: f32 = 16.5;
 
-/// 「i」圆圈中心（v0.3.23：移到最左侧——剧名左边），纵向与按钮行对齐。
+/// 「i」圆圈中心（v0.3.23：移到最左侧——剧名左边；v0.3.24：缩小后与剧名文字等高、垂直居中对齐文字）。
 pub(crate) fn info_btn_center(screen: Rect, fullscreen: bool, bar_top: f32) -> Pos2 {
     let left_pad = if fullscreen { 24.0 } else { 22.0 };
-    let cy = if fullscreen { bar_top + BAR_ROW_FS } else { bar_top + BAR_ROW_WIN };
-    Pos2::new(screen.left() + left_pad + INFO_BTN_R, cy)
+    let r = info_btn_r(fullscreen);
+    let (_size, title_y) = title_metrics(fullscreen, bar_top);
+    Pos2::new(screen.left() + left_pad + r, title_y + r)
 }
 
 fn fmt_fps(fps: f64) -> String {
@@ -2524,26 +2557,30 @@ pub(crate) fn info_card_height(tech_rows: usize, url_line_counts: &[usize]) -> f
 
 /// 信息卡片矩形：贴在「i」圆圈与控制条上方；v0.3.23「i」移到最左侧后改为左对齐到圆圈、
 /// 夹在屏幕内；顶部不越界。
-pub(crate) fn info_card_rect(screen: Rect, anchor: Pos2, bar_top: f32, h: f32) -> Rect {
+pub(crate) fn info_card_rect(screen: Rect, anchor: Pos2, bar_top: f32, h: f32, fullscreen: bool) -> Rect {
     let w = INFO_CARD_W.min((screen.width() - 32.0).max(240.0));
     let min_x = screen.left() + 12.0;
     let max_x = (screen.right() - 12.0 - w).max(min_x);
-    let x = (anchor.x - INFO_BTN_R).clamp(min_x, max_x);
+    let x = (anchor.x - info_btn_r(fullscreen)).clamp(min_x, max_x);
     let top = (bar_top - 12.0 - h).max(screen.top() + 12.0);
     Rect::from_min_size(Pos2::new(x, top), Vec2::new(w, h))
 }
 
-fn draw_info_icon(p: &egui::Painter, pal: &theme::Palette, center: Pos2, hovered: bool) {
+fn draw_info_icon(p: &egui::Painter, pal: &theme::Palette, center: Pos2, hovered: bool, r: f32) {
     let fill = if hovered { pal.accent_deep } else { Color32::from_rgb(24, 29, 44) };
     let border = if hovered { pal.accent } else { Color32::from_rgb(58, 69, 94) };
-    p.circle_filled(center, INFO_BTN_R, fill);
-    p.circle_stroke(center, INFO_BTN_R, Stroke::new(1.2_f32, border));
+    p.circle_filled(center, r, fill);
+    p.circle_stroke(center, r, Stroke::new((r * 0.14).clamp(0.9_f32, 1.2_f32), border));
     let col = if hovered { pal.accent_soft } else { pal.dim };
-    // 小写 i：上面一个圆点 + 下面一根圆角竖条
-    p.circle_filled(Pos2::new(center.x, center.y - 5.2), 1.9, col);
+    // 小写 i：上面一个圆点 + 下面一根圆角竖条；按原 r=14 的比例随半径缩放（v0.3.24 缩小后仍清晰）
+    let k = r / 14.0;
+    p.circle_filled(Pos2::new(center.x, center.y - 5.2 * k), 1.9 * k, col);
     p.rect_filled(
-        Rect::from_min_size(Pos2::new(center.x - 1.7, center.y - 1.6), Vec2::new(3.4, 8.2)),
-        Rounding::same(1.6),
+        Rect::from_min_size(
+            Pos2::new(center.x - 1.7 * k, center.y - 1.6 * k),
+            Vec2::new(3.4 * k, 8.2 * k),
+        ),
+        Rounding::same(1.6 * k),
         col,
     );
 }
@@ -2898,7 +2935,20 @@ fn relay_progress(r: &crate::castrelay::Status) -> String {
     }
 }
 
-/// 画面中「正在投屏」时的第二行：老设备兼容模式下显示本机转码进度与连接状态。
+/// 提前缓存进度文案（v0.3.24）：`已预缓 05:00 / 30:00`；未启用提前缓存 / 直播时为空。
+fn relay_cache_text(r: &crate::castrelay::Status) -> String {
+    if r.precache_ms > 0 && !r.live {
+        format!(
+            "已预缓 {} / {}",
+            crate::castrelay::fmt_ms(r.cached_ms.clamp(0, r.precache_ms)),
+            crate::castrelay::fmt_ms(r.precache_ms)
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// 画面中「正在投屏」时的第二行：老设备兼容模式下显示本机转码进度、提前缓存进度与连接状态。
 fn relay_overlay_text(r: &crate::castrelay::Status) -> String {
     if !r.err.is_empty() {
         return format!("本机转码出错：{}", r.err);
@@ -2914,15 +2964,26 @@ fn relay_overlay_text(r: &crate::castrelay::Status) -> String {
     let tail = if r.finished && r.sent >= r.produced {
         "已全部发送"
     } else if r.client {
-        "电视已连接，边转边播"
+        if r.throttled && r.precache_ms > 0 {
+            "电视已连接，已预缓到上限"
+        } else {
+            "电视已连接，边转边播"
+        }
     } else if r.finished {
         "转码完成，等待电视连接…"
     } else if r.had_client {
         "电视连接中断，正在自动续播…"
+    } else if r.throttled && r.precache_ms > 0 {
+        "已预缓到上限，等待电视连接…"
     } else {
         "等待电视连接…"
     };
-    format!("{} {} · {}", verb, prog, tail)
+    let cache = relay_cache_text(r);
+    if cache.is_empty() {
+        format!("{} {} · {}", verb, prog, tail)
+    } else {
+        format!("{} {}（{}）· {}", verb, prog, cache, tail)
+    }
 }
 
 struct CastSnap {
@@ -3093,7 +3154,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
 
     // 「i」视频信息圆圈与信息卡片（v0.3.14）：卡片内容只依赖快照，先算好用于悬停判定与绘制
     let info_center = info_btn_center(screen, fullscreen, base_bar_top);
-    let info_rect = Rect::from_center_size(info_center, Vec2::splat(INFO_BTN_R * 2.0));
+    let info_r = info_btn_r(fullscreen);
+    let info_rect = Rect::from_center_size(info_center, Vec2::splat(info_r * 2.0));
     // 来源行（v0.3.18：原剧名底下的信息行）+ 技术信息行
     let info_tech: Vec<(&'static str, String)> = {
         let src = info_source_rows(
@@ -3129,7 +3191,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         .collect();
     let info_line_counts: Vec<usize> = info_urls.iter().map(|(_, ls)| ls.len()).collect();
     let info_h = info_card_height(info_tech.len(), &info_line_counts);
-    let info_card = info_card_rect(screen, info_center, base_bar_top, info_h);
+    let info_card = info_card_rect(screen, info_center, base_bar_top, info_h, fullscreen);
     // 卡片副标题只留剧名（集数 / 集名等已作为来源行列在卡片里，避免重复）
     let info_sub = snap.title.clone();
     // 「i」悬停：指针在圆圈或卡片上时续期（260ms 宽限，方便从圆圈移到卡片上）
@@ -3449,10 +3511,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
 
                 // 左侧信息（v0.3.18）：剧名 + 紧挨着的「选集」入口（v0.3.23：最左侧先放「i」信息圆圈）
                 let left_pad = if fullscreen { 24.0 } else { 22.0 };
-                let title_size = if fullscreen { 15.5 } else { 18.0 };
-                let row_cy = if fullscreen { bar_top + BAR_ROW_FS } else { bar_top + BAR_ROW_WIN };
-                let title_y = if fullscreen { row_cy - 8.0 } else { row_cy - 12.5 };
-                let title_x = bar.left() + left_pad + INFO_BTN_R * 2.0 + INFO_TITLE_GAP;
+                let (title_size, title_y) = title_metrics(fullscreen, bar_top);
+                let title_x = bar.left() + left_pad + info_btn_r(fullscreen) * 2.0 + INFO_TITLE_GAP;
                 theme::text(
                     &p,
                     Pos2::new(title_x, title_y),
@@ -3517,7 +3577,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 let _ = ui
                     .interact(info_rect, ui.id().with("pinfo"), egui::Sense::hover())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                draw_info_icon(&p, &pal, info_center, info_open);
+                draw_info_icon(&p, &pal, info_center, info_open, info_r);
 
                 // 进度条（可点击 / 拖动跳转） + 时间（v0.3.23：移到控制条上方——按钮行之上）
                 let dur = snap.dur.max(0.0);
@@ -4487,7 +4547,7 @@ mod tests {
         assert_eq!(t, "选集测试剧");
         let chip = chip.unwrap();
         let title_w = theme::text_w(&t, 18.0);
-        let title_x = 22.0 + INFO_BTN_R * 2.0 + INFO_TITLE_GAP;
+        let title_x = 22.0 + info_btn_r(false) * 2.0 + INFO_TITLE_GAP;
         assert!((chip.left() - (title_x + title_w + 12.0)).abs() < 0.01);
         assert!((chip.center().y - (bar_top + BAR_ROW_WIN)).abs() < 0.01);
         assert!((chip.height() - 42.0).abs() < 0.01);
@@ -4506,7 +4566,7 @@ mod tests {
         let fchip = fchip.unwrap();
         assert!((fchip.center().y - (fbar + BAR_ROW_FS)).abs() < 0.01);
         assert!((fchip.height() - 34.0).abs() < 0.01);
-        assert!(fchip.left() >= 24.0 + INFO_BTN_R * 2.0 + INFO_TITLE_GAP);
+        assert!(fchip.left() >= 24.0 + info_btn_r(true) * 2.0 + INFO_TITLE_GAP);
         // 全屏时锚点仍在屏幕内，浮窗可贴其上方展开
         let g = ep_panel_geom(sc, fbar, fchip, 60);
         assert_eq!(g.panel.bottom(), fbar - 10.0);
@@ -4804,24 +4864,31 @@ mod tests {
         let h = info_card_height(2, &[1]);
         assert!((h - 136.5).abs() < 0.01);
         let sc = screen();
-        // v0.3.23：「i」圆圈移到最左侧（剧名左边），卡片改为左对齐到圆圈上方
+        // v0.3.23：「i」圆圈移到最左侧（剧名左边），卡片改为左对齐到圆圈上方；
+        // v0.3.24：圆圈缩小到与剧名文字等高（直径 = 字号），中心对齐文字中线
+        let (tsize, ty) = title_metrics(false, 628.0);
+        let r0 = info_btn_r(false);
+        assert!((r0 * 2.0 - tsize).abs() < 0.01, "窗口模式圆圈直径应等于剧名字号");
         let anchor = info_btn_center(sc, false, 628.0);
-        assert_eq!(anchor, Pos2::new(22.0 + INFO_BTN_R, 628.0 + BAR_ROW_WIN));
-        let r = info_card_rect(sc, anchor, 628.0, h);
+        assert_eq!(anchor, Pos2::new(22.0 + r0, ty + r0));
+        let rect = info_card_rect(sc, anchor, 628.0, h, false);
         // 卡片左缘对齐「i」圆圈左缘（窗口模式内边距 22）
-        assert_eq!(r.left(), sc.left() + 22.0);
-        assert_eq!(r.bottom(), 628.0 - 12.0);
-        assert!((r.width() - 480.0).abs() < 0.01);
-        assert!(r.top() >= sc.top() + 12.0);
-        // 全屏：圆圈同样在左侧、与按钮行对齐；卡片贴屏幕顶部而不越界
+        assert_eq!(rect.left(), sc.left() + 22.0);
+        assert_eq!(rect.bottom(), 628.0 - 12.0);
+        assert!((rect.width() - 480.0).abs() < 0.01);
+        assert!(rect.top() >= sc.top() + 12.0);
+        // 全屏：圆圈同样在左侧、与剧名文字等高对齐；卡片贴屏幕顶部而不越界
+        let (fsize, fty) = title_metrics(true, 650.0);
+        let r1 = info_btn_r(true);
+        assert!((r1 * 2.0 - fsize).abs() < 0.01, "全屏圆圈直径应等于剧名字号");
         let fa = info_btn_center(sc, true, 650.0);
-        assert_eq!(fa, Pos2::new(24.0 + INFO_BTN_R, 650.0 + BAR_ROW_FS));
-        let fr = info_card_rect(sc, fa, 650.0, 700.0);
+        assert_eq!(fa, Pos2::new(24.0 + r1, fty + r1));
+        let fr = info_card_rect(sc, fa, 650.0, 700.0, true);
         assert_eq!(fr.top(), sc.top() + 12.0);
         assert!(fr.right() <= sc.right() - 12.0 + 0.01 && fr.left() >= sc.left() + 12.0 - 0.01);
         // 窄屏：卡片宽度夹在屏幕内
         let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
-        let nr = info_card_rect(narrow, Pos2::new(380.0, 260.0), 250.0, 140.0);
+        let nr = info_card_rect(narrow, Pos2::new(380.0, 260.0), 250.0, 140.0, false);
         assert!(nr.width() <= 400.0 - 32.0 + 0.01);
         assert!(nr.left() >= 12.0 - 0.01 && nr.right() <= narrow.right() - 12.0 + 0.01);
     }
@@ -4869,19 +4936,23 @@ mod tests {
             let list = btn_list(PlayerKind::Vod, 2, 1, 60);
             let rects = layout_player_buttons(sc, fs, bar_top, &list);
             let center = info_btn_center(sc, fs, bar_top);
-            let info_rect = Rect::from_center_size(center, Vec2::splat(INFO_BTN_R * 2.0));
+            let r = info_btn_r(fs);
+            let info_rect = Rect::from_center_size(center, Vec2::splat(r * 2.0));
             assert!(info_rect.top() >= bar_top && info_rect.bottom() <= sc.bottom());
             // 圆圈在左侧信息块内：左缘贴控制条内边距，右缘不越出剧名起点
             let left_pad = if fs { 24.0 } else { 22.0 };
             assert!((info_rect.left() - (sc.left() + left_pad)).abs() < 0.01);
-            assert!(info_rect.right() <= sc.left() + left_pad + INFO_BTN_R * 2.0 + INFO_TITLE_GAP);
+            assert!(info_rect.right() <= sc.left() + left_pad + r * 2.0 + INFO_TITLE_GAP);
             // 不与右侧按钮重叠（按钮区从左侧信息块右缘开始，全部在圆圈右边）
             for r in &rects {
                 assert!(r.left() >= info_rect.right(), "fs={} r={:?} info={:?}", fs, r, info_rect);
             }
-            // 圆圈与按钮行纵向对齐
-            let row_cy = if fs { bar_top + BAR_ROW_FS } else { bar_top + BAR_ROW_WIN };
-            assert!((center.y - row_cy).abs() < 0.01);
+            // v0.3.24：圆圈与剧名文字等高（直径 = 字号），纵向中心对齐文字中线（em 盒中心）
+            let (tsize, ty) = title_metrics(fs, bar_top);
+            assert!((r * 2.0 - tsize).abs() < 0.01, "fs={} 直径 {} 应等于字号 {}", fs, r * 2.0, tsize);
+            assert!((info_rect.top() - ty).abs() < 0.01, "fs={} 圆圈顶应与文字盒顶对齐", fs);
+            assert!((info_rect.bottom() - (ty + tsize)).abs() < 0.01, "fs={} 圆圈底应与文字盒底对齐", fs);
+            assert!((center.y - (ty + tsize / 2.0)).abs() < 0.01);
         }
     }
 
@@ -4982,7 +5053,7 @@ mod tests {
     #[test]
     fn info_card_ops_layout_matches_overlay_window() {
         let sc = screen();
-        let card = info_card_rect(sc, Pos2::new(1000.0, 600.0), 628.0, 200.0);
+        let card = info_card_rect(sc, Pos2::new(1000.0, 600.0), 628.0, 200.0, false);
         let tech = vec![("线路", "第1条".to_string()), ("编码", "h264".to_string())];
         let urls = vec![(
             "原始地址",
@@ -5015,5 +5086,42 @@ mod tests {
             assert!(op.x >= INFO_PAD - 0.01);
             assert!(op.x + op.w <= card.width() - INFO_PAD + 0.01);
         }
+    }
+
+    #[test]
+    fn relay_overlay_shows_precache_progress_and_throttled_hint() {
+        use crate::castrelay::{Mode, Status};
+        let base = Status {
+            mode: Some(Mode::Transcode),
+            start_ms: 0,
+            out_ms: 120_000,
+            dur_ms: 2_700_000,
+            precache_ms: 1_800_000,
+            cached_ms: 300_000,
+            throttled: true,
+            live: false,
+            ..Default::default()
+        };
+        // 未连电视且已缓到上限：显示「已预缓 05:00 / 30:00」，提示等待电视连接
+        let s = relay_overlay_text(&base);
+        assert!(s.contains("本机转码 02:00 / 45:00"), "s={}", s);
+        assert!(s.contains("已预缓 05:00 / 30:00"), "s={}", s);
+        assert!(s.contains("已预缓到上限，等待电视连接"), "s={}", s);
+        // 电视已连接但暂时读得慢（达到上限）：提示已预缓到上限
+        let client = Status { client: true, ..base.clone() };
+        let s = relay_overlay_text(&client);
+        assert!(s.contains("电视已连接，已预缓到上限"), "s={}", s);
+        // 电视正常边播边转：不留「已预缓到上限」
+        let normal = Status { client: true, throttled: false, sent: 500, produced: 1000, ..base.clone() };
+        let s = relay_overlay_text(&normal);
+        assert!(s.contains("电视已连接，边转边播"), "s={}", s);
+        assert!(!s.contains("已预缓到上限"), "s={}", s);
+        // 关闭提前缓存（precache_ms = 0）：不显示已预缓
+        let off = Status { precache_ms: 0, cached_ms: 0, ..base.clone() };
+        let s = relay_overlay_text(&off);
+        assert!(!s.contains("已预缓"), "s={}", s);
+        // 直播不显示提前缓存进度
+        let live = Status { live: true, precache_ms: 1_800_000, cached_ms: 10_000, ..base };
+        assert_eq!(relay_cache_text(&live), "");
     }
 }

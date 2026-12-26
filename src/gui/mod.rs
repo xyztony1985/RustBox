@@ -103,6 +103,14 @@ pub enum Msg {
         start_ms: i64,
         res: Result<Arc<crate::castrelay::Relay>, String>,
     },
+    /// 投屏（v0.3.24）：下一集提前解析 + 预转码完成；切到下一集时片源 / 起点一致即可直接接管
+    CastNextReady {
+        epoch: u64,
+        ep_idx: usize,
+        src: String,
+        start_ms: i64,
+        res: Result<Arc<crate::castrelay::Relay>, String>,
+    },
     /// 投屏：停止指令的结果
     CastStopped { seq: u64, res: Result<(), String> },
 }
@@ -178,6 +186,16 @@ pub struct CastState {
     pub resume_at: Option<std::time::Instant>,
     /// 自动续播放弃（多次失败）：界面改为提示手动重新连接
     pub resume_failed: bool,
+    /// 下一集预转码（v0.3.24）：当前集转码空闲（提前缓到上限 / 已转完）后，后台把下一集也解析并提前转好缓存
+    pub next_relay: Option<std::sync::Arc<crate::castrelay::Relay>>,
+    /// 下一集预转码对应的集序号 / 解析后的片源地址 / 起转偏移（切集时与请求一致才接管）
+    pub next_ep: Option<usize>,
+    pub next_src: String,
+    pub next_start_ms: i64,
+    /// 下一集预转码任务代号：换集 / 拖动 / 断开 / 重置时递增，迟到的回包直接丢弃
+    pub next_epoch: u64,
+    /// 已为哪一集发起过「下一集预转码」（避免每帧重复发起）
+    pub next_started: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -292,6 +310,14 @@ fn default_ctrl_hide_secs() -> u64 {
     player::CTRL_IDLE_SECS
 }
 
+/// 老设备兼容投屏的提前缓存 / 预转码时长（秒，v0.3.24）：默认 30 分钟（1800），0 = 关闭。
+fn default_cast_precache_secs() -> u64 {
+    crate::castrelay::PRECACHE_DEFAULT_SECS
+}
+
+/// 提前缓存时长上限（秒）：防呆（native.json 手改过大值）。
+pub(crate) const CAST_PRECACHE_MAX_SECS: u64 = 6 * 3600;
+
 /// 某部片的片头 / 片尾偏移（秒，v0.3.12）。每部片单独记录（`native.json` 的 `skip_marks`）：
 /// 播放界面点「片头」把当前进度记为片头偏移；点「片尾」把当前位置距结尾的秒数记为片尾偏移。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -392,6 +418,10 @@ pub struct NativeData {
     /// 播放时鼠标静止多少秒后自动隐藏底部控制栏（v0.3.23）：默认 10 秒，0 = 永不隐藏
     #[serde(default = "default_ctrl_hide_secs")]
     pub ctrl_hide_secs: u64,
+    /// 老设备兼容投屏的提前缓存 / 预转码时长（秒，v0.3.24）：提前把后续内容（含下一集）转好缓存，
+    /// 暂停 / 电视未取流时也继续；默认 30 分钟 = 1800，0 = 关闭（退回原来的边转边播）
+    #[serde(default = "default_cast_precache_secs")]
+    pub cast_precache_secs: u64,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -425,6 +455,7 @@ impl Default for NativeData {
             window: None,
             engine: String::new(),
             ctrl_hide_secs: player::CTRL_IDLE_SECS,
+            cast_precache_secs: crate::castrelay::PRECACHE_DEFAULT_SECS,
         }
     }
 }
@@ -1338,9 +1369,27 @@ impl App {
         }
     }
 
+    /// 停止并移除下一集预转码中继（v0.3.24），同时作废在途任务并清空预转码目标信息。
+    fn drop_next_relay(&mut self) {
+        if let Some(old) = self.cast.next_relay.take() {
+            old.stop();
+        }
+        self.cast.next_src.clear();
+        self.cast.next_ep = None;
+        self.cast.next_start_ms = 0;
+        self.cast.next_epoch = self.cast.next_epoch.wrapping_add(1);
+    }
+
+    /// 提前缓存秒数 → 毫秒（夹在 0..=CAST_PRECACHE_MAX_SECS；0 = 关闭提前缓存）。纯函数便于单测。
+    pub(crate) fn cast_precache_ms(secs: u64) -> i64 {
+        (secs.min(CAST_PRECACHE_MAX_SECS) as i64) * 1000
+    }
+
     /// 换代投屏目标前停掉旧中继，并清空本机转码会话状态（新目标从零开始）。
     fn reset_cast_session(&mut self) {
         self.drop_relay();
+        self.drop_next_relay();
+        self.cast.next_started = None;
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
         self.cast.pos_base_ms = 0;
@@ -1367,10 +1416,12 @@ impl App {
         self.cast.busy = true;
         let tx = self.tx.clone();
         let dev_addr = dev.addr.clone();
+        // v0.3.24：提前缓存 / 预转码时长（默认 30 分钟，可在设置页 / native.json 配置）
+        let precache_ms = Self::cast_precache_ms(self.native.cast_precache_secs);
         let _ = std::thread::Builder::new()
             .name("cast-prepare".into())
             .spawn(move || {
-                let res = crate::castrelay::Relay::start_from(&src, &ua, &referer, &dev_addr, start_ms)
+                let res = crate::castrelay::Relay::start_prefetch(&src, &ua, &referer, &dev_addr, start_ms, precache_ms)
                     .map(Arc::new);
                 let _ = tx.send(Msg::CastRelayReady { seq, dev, title, start_ms, res });
             });
@@ -1402,15 +1453,20 @@ impl App {
                 self.toast(format!("本机转码出错：{}", st.err));
             }
             if active && self.cast.compat {
-                // 老设备兼容：界面时间 = 本会话起点 + 已转出的媒体时间（与电视播放位置基本一致），时长保留片源总时长
+                // 老设备兼容：界面时间 = 本会话起点 + 电视已播估算位置（v0.3.24：转码前沿会提前缓存到
+                // 上限，不能再拿 `out_ms` 当播放位置——否则暂停时进度条会自己跑到预缓存前沿），时长保留片源总时长
                 if let Some(p) = self.player.as_mut() {
                     if st.dur_ms > 0 {
                         p.dur = st.dur_ms as f64 / 1000.0;
                     }
                     if !st.live {
-                        let pos = (st.start_ms + st.out_ms).max(0) as f64 / 1000.0;
+                        let pos = (st.start_ms + st.played_ms).max(0) as f64 / 1000.0;
                         p.time = if p.dur > 0.0 { pos.min(p.dur) } else { pos };
                     }
+                }
+                // v0.3.24：当前集已提前缓到上限 / 已全部转完 → 空闲档期用来预转下一集（只发起一次）
+                if !self.cast.busy && (st.finished || st.throttled) {
+                    self.spawn_cast_next_prefetch();
                 }
             }
             if active
@@ -1500,6 +1556,123 @@ impl App {
                 };
                 let _ = tx.send(Msg::CastPlayed { seq, dev, res });
             });
+    }
+
+    /// 发起下一集提前预转码（v0.3.24）：解析下一集地址后由本机 ffmpeg 提前转好并缓存到磁盘。
+    /// 只在当前集中继空闲（已提前缓到上限 / 已转完）时由 `poll_cast_relay` 触发，每集只发起一次；
+    /// 完成后经 `Msg::CastNextReady` 存入 `cast.next_relay`，切到下一集时由 `try_adopt_next_relay` 接管。
+    fn spawn_cast_next_prefetch(&mut self) {
+        let precache_ms = Self::cast_precache_ms(self.native.cast_precache_secs);
+        if !self.cast.compat || precache_ms <= 0 || self.cast.active.is_none() {
+            return;
+        }
+        if let Some(p) = self.player.as_ref() {
+            if self.cast.next_started == Some(p.ep_idx) || self.cast.next_relay.is_some() {
+                return;
+            }
+        } else {
+            return;
+        }
+        let Some(dev) = self.cast.active.clone() else { return };
+        let Some((ep_idx, next_idx, raw_url, ua, referer, force)) = self.player.as_ref().and_then(|p| {
+            if p.kind != player::PlayerKind::Vod {
+                return None;
+            }
+            let ep = p.sources.get(p.src_idx)?.episodes.get(p.ep_idx + 1)?;
+            Some((
+                p.ep_idx,
+                p.ep_idx + 1,
+                ep.url.clone(),
+                p.ua.clone(),
+                p.referer.clone(),
+                p.parse_force,
+            ))
+        }) else {
+            if let Some(p) = self.player.as_ref() {
+                self.cast.next_started = Some(p.ep_idx); // 没有下一集：标记已检查，避免每帧重复进入
+            }
+            return;
+        };
+        // 先标记已发起（下一集地址为空也视为已检查，不反复重试）
+        self.cast.next_started = Some(ep_idx);
+        if raw_url.trim().is_empty() {
+            return;
+        }
+        // 下一集起转偏移：与切换后 `cast_start_plan` 一致（本片设了片头偏移则从片头之后起转）
+        let start_ms = player::next_cast_start_ms(self);
+        let parses = self.state.config().parses.clone();
+        let http = self.state.http.clone();
+        self.cast.next_epoch = self.cast.next_epoch.wrapping_add(1);
+        let epoch = self.cast.next_epoch;
+        let tx = self.tx.clone();
+        let dev_addr = dev.addr.clone();
+        crate::castrelay::dbg_log(&format!(
+            "next_prefetch spawn for_ep={} next_ep={} start_ms={} precache_ms={}",
+            ep_idx, next_idx, start_ms, precache_ms
+        ));
+        self.rt.spawn(async move {
+            let out = crate::parse::resolve(&http, &raw_url, &parses, force).await;
+            if !out.ok || out.raw_url.trim().is_empty() {
+                crate::castrelay::dbg_log(&format!(
+                    "next_prefetch resolve_fail next_ep={} err={}",
+                    next_idx, out.error
+                ));
+                return;
+            }
+            let src_msg = out.raw_url.clone();
+            let src = out.raw_url.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::castrelay::Relay::start_prefetch(&src, &ua, &referer, &dev_addr, start_ms, precache_ms)
+                    .map(Arc::new)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("预转码任务异常：{}", e)));
+            let _ = tx.send(Msg::CastNextReady {
+                epoch,
+                ep_idx: next_idx,
+                src: src_msg,
+                start_ms,
+                res,
+            });
+        });
+    }
+
+    /// 切到下一集时尝试接管已提前转码好的中继（v0.3.24）：
+    /// 集序号 / 片源地址 / 起转偏移都一致才接管（缓存里已有数据，电视连上即播）；否则返回 false 走新建中继。
+    fn try_adopt_next_relay(&mut self, url: &str, start_ms: i64) -> bool {
+        let Some((ep_idx, title)) = self.player.as_ref().map(|p| (p.ep_idx, p.title.clone())) else {
+            return false;
+        };
+        let Some(dev) = self.cast.active.clone() else { return false };
+        let ok = self.cast.next_relay.is_some()
+            && self.cast.next_ep == Some(ep_idx)
+            && self.cast.next_start_ms == start_ms
+            && self.cast.next_src.trim() == url.trim();
+        if !ok {
+            return false;
+        }
+        let Some(next) = self.cast.next_relay.take() else { return false };
+        self.drop_relay();
+        self.drop_next_relay();
+        self.cast.next_started = None;
+        self.cast.relay_err.clear();
+        self.cast.relay_warned = false;
+        self.cast.pos_base_ms = start_ms.max(0);
+        self.cast.pos_t0 = None;
+        self.cast.relay_client = false;
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
+        let target = next.url().to_string();
+        let pst = next.status();
+        crate::castrelay::dbg_log(&format!(
+            "next_prefetch adopt ep={} start_ms={} produced={} out_ms={} finished={}",
+            ep_idx, start_ms, pst.produced, pst.out_ms, pst.finished
+        ));
+        self.cast.relay = Some(next);
+        self.spawn_cast_play(dev, target, title, "cast-play");
+        true
     }
 
     /// 电视中途断开后自动续播：按断开时电视大致播到的位置重建中继，并向电视重新下发播放。
@@ -1680,8 +1853,10 @@ impl App {
             }
         }
         let Some(dev) = self.cast.active.take() else { return };
-        // 先停本机转码中继（Drop 会结束 ffmpeg 与 HTTP 服务）
+        // 先停本机转码中继（Drop 会结束 ffmpeg 与 HTTP 服务）与下一集预转码
         self.drop_relay();
+        self.drop_next_relay();
+        self.cast.next_started = None;
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
         self.cast.pos_base_ms = 0;
@@ -1745,6 +1920,10 @@ impl App {
             if let Some(p) = self.player.as_mut() {
                 p.time = start_ms.max(0) as f64 / 1000.0;
             }
+            // v0.3.24：下一集已提前转码缓存好（片源 / 起点一致）→ 直接接管，电视秒开
+            if self.try_adopt_next_relay(url, start_ms) {
+                return true;
+            }
             self.spawn_cast_relay(dev, title.to_string(), url.to_string(), ua, referer, start_ms);
             return true;
         }
@@ -1760,6 +1939,8 @@ impl App {
         self.cast.scanning = false;
         self.cast.err.clear();
         self.drop_relay();
+        self.drop_next_relay();
+        self.cast.next_started = None;
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
         self.cast.pos_base_ms = 0;
@@ -2028,8 +2209,10 @@ impl App {
                         ctx.request_repaint();
                     }
                     Err(e) => {
-                        // 本次下发失败：停掉刚启动的本机转码中继
+                        // 本次下发失败：停掉刚启动的本机转码中继（含下一集预转码）
                         self.drop_relay();
+                        self.drop_next_relay();
+                        self.cast.next_started = None;
                         if self.cast.resume_tries > 0 && !self.cast.resume_failed {
                             // 自动续播途中失败：不打扰用户，稍后重试（次数用尽会统一提示）
                             crate::castrelay::dbg_log(&format!("auto_resume play_err={}", e));
@@ -2077,6 +2260,48 @@ impl App {
                             self.toast(msg);
                         }
                         ctx.request_repaint();
+                    }
+                }
+            }
+            Msg::CastNextReady { epoch, ep_idx, src, start_ms, res } => {
+                if epoch != self.cast.next_epoch {
+                    // 已换集 / 拖动 / 断开：丢弃（Relay 的 Drop 会停掉 ffmpeg）
+                    return;
+                }
+                let still_next = self.cast.active.is_some()
+                    && self.cast.compat
+                    && self
+                        .player
+                        .as_ref()
+                        .map(|p| {
+                            p.kind == player::PlayerKind::Vod
+                                && p.ep_idx + 1 == ep_idx
+                                && p.sources
+                                    .get(p.src_idx)
+                                    .map(|s| ep_idx < s.episodes.len())
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                if !still_next {
+                    return;
+                }
+                match res {
+                    Ok(relay) => {
+                        let stt = relay.status();
+                        crate::castrelay::dbg_log(&format!(
+                            "next_prefetch ready ep={} produced={} out_ms={} cached_ms={} finished={}",
+                            ep_idx, stt.produced, stt.out_ms, stt.cached_ms, stt.finished
+                        ));
+                        if let Some(old) = self.cast.next_relay.replace(relay) {
+                            old.stop();
+                        }
+                        self.cast.next_ep = Some(ep_idx);
+                        self.cast.next_src = src;
+                        self.cast.next_start_ms = start_ms;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        crate::castrelay::dbg_log(&format!("next_prefetch relay_err ep={} err={}", ep_idx, e));
                     }
                 }
             }
@@ -2209,6 +2434,27 @@ impl App {
                     self.toast("播放时鼠标静止不再自动隐藏底部控制栏");
                 } else {
                     self.toast(format!("播放时鼠标静止 {} 秒后自动隐藏底部控制栏", secs));
+                }
+                ctx.request_repaint();
+            }
+            Act::SetCastPrecache(secs) => {
+                let secs = secs.min(CAST_PRECACHE_MAX_SECS);
+                self.native.cast_precache_secs = secs;
+                self.save_native();
+                // 运行中的当前集中继 / 下一集预转码立即按新上限调整
+                let ms = Self::cast_precache_ms(secs);
+                if let Some(r) = self.cast.relay.as_ref() {
+                    r.set_precache_ms(ms);
+                }
+                if let Some(r) = self.cast.next_relay.as_ref() {
+                    r.set_precache_ms(ms);
+                }
+                if secs == 0 {
+                    self.toast("已关闭投屏提前缓存（恢复原来的边转边播）");
+                } else if secs % 60 == 0 {
+                    self.toast(format!("投屏提前缓存已设为 {} 分钟", secs / 60));
+                } else {
+                    self.toast(format!("投屏提前缓存已设为 {} 秒", secs));
                 }
                 ctx.request_repaint();
             }
@@ -3038,6 +3284,26 @@ mod tests {
         assert_eq!(list.len(), 8);
         assert_eq!(list[0], "udn:11");
         assert_eq!(list[7], "udn:4");
+    }
+
+    #[test]
+    fn cast_precache_defaults_to_thirty_minutes_and_clamps() {
+        // v0.3.24：提前缓存 / 预转码默认 30 分钟；旧 native.json 没有该字段时反序列化也用默认值
+        let d = NativeData::default();
+        assert_eq!(d.cast_precache_secs, 1800);
+        assert_eq!(App::cast_precache_ms(d.cast_precache_secs), 1_800_000);
+        let old: NativeData = serde_json::from_str("{\"volume\":80.0}").unwrap();
+        assert_eq!(old.cast_precache_secs, 1800);
+        // 配置项可改：0 = 关闭，任意秒数生效，过大的手改值夹到上限
+        assert_eq!(App::cast_precache_ms(0), 0);
+        assert_eq!(App::cast_precache_ms(60), 60_000);
+        assert_eq!(App::cast_precache_ms(3600), 3_600_000);
+        assert_eq!(App::cast_precache_ms(u64::MAX), (CAST_PRECACHE_MAX_SECS as i64) * 1000);
+        // 写入 / 读回保持字段值
+        let mut custom = NativeData::default();
+        custom.cast_precache_secs = 900;
+        let back: NativeData = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(back.cast_precache_secs, 900);
     }
 
     #[test]

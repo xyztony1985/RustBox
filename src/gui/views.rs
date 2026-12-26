@@ -1919,6 +1919,51 @@ impl App {
                     }
                     y = c_ctrl.bottom() + 12.0;
 
+                    // 2.7 投屏预缓存（v0.3.24）：老设备兼容投屏提前转码缓存后续内容（含下一集），默认 30 分钟
+                    let c_cache = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
+                    theme::soft_shadow(&p, c_cache, r);
+                    theme::panel_box(&p, c_cache, pal.panel, false, r);
+                    p.rect_stroke(c_cache, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c_cache.min + Vec2::new(18.0, 14.0), "投屏预缓存", 15.0);
+                    theme::text(
+                        &p,
+                        c_cache.min + Vec2::new(18.0, 43.0),
+                        &theme::truncate(
+                            "老设备兼容投屏（本机转码）时提前转码并缓存后续内容，包含下一集；暂停播放时也继续缓存。默认 30 分钟，选「关闭」则仍边转边播。也可在 native.json 的 cast_precache_secs 填任意秒数（0 = 关闭）。",
+                            w - 36.0,
+                            12.5,
+                        ),
+                        12.5,
+                        pal.dim,
+                    );
+                    let mut ox = c_cache.min.x + 18.0;
+                    for (secs, label, cw) in [
+                        (300u64, "5 分钟", 92.0_f32),
+                        (900u64, "15 分钟", 92.0),
+                        (1800u64, "30 分钟", 92.0),
+                        (3600u64, "60 分钟", 92.0),
+                        (0u64, "关闭", 86.0),
+                    ] {
+                        let rr = Rect::from_min_size(Pos2::new(ox, c_cache.min.y + 68.0), Vec2::new(cw, 34.0));
+                        let resp = theme::hit(ui, rr, ("rb_cast_precache", secs as usize));
+                        let focused = self.focus.push(rr, Act::SetCastPrecache(secs));
+                        theme::draw_chip(
+                            &p,
+                            rr,
+                            focused,
+                            resp.hovered(),
+                            label,
+                            self.native.cast_precache_secs == secs,
+                            13.5,
+                        );
+                        theme::ensure_visible(ui, rr, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(Act::SetCastPrecache(secs));
+                        }
+                        ox += cw + 10.0;
+                    }
+                    y = c_cache.bottom() + 12.0;
+
                     // 3. 加载配置
                     let c2 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 160.0));
                     theme::soft_shadow(&p, c2, r);
