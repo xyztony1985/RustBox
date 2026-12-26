@@ -4,6 +4,7 @@
 //! 加 `--web` 可回到 v0.1 的「本地 HTTP 服务 + 浏览器」模式，供局域网里的电视/手机访问。
 
 mod cache;
+mod castrelay;
 mod cms;
 mod config;
 mod dlna;

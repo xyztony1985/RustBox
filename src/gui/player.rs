@@ -873,6 +873,39 @@ fn fit_16_9(max: Vec2) -> (f32, f32) {
     (w.max(16.0), h.max(9.0))
 }
 
+/// 中继进度文案：`转码 00:12 / 45:10`（直播或时长未知：`转码 · 已转 00:12`）。
+fn relay_progress(r: &crate::castrelay::Status) -> String {
+    let m = r.mode.map(|m| m.label()).unwrap_or("转码");
+    if r.live || r.dur_ms <= 0 {
+        format!("{} · 已转 {}", m, crate::castrelay::fmt_ms(r.out_ms))
+    } else {
+        format!(
+            "{} {} / {}",
+            m,
+            crate::castrelay::fmt_ms(r.out_ms),
+            crate::castrelay::fmt_ms(r.dur_ms)
+        )
+    }
+}
+
+/// 画面中「正在投屏」时的第二行：老设备兼容模式下显示本机转码进度与连接状态。
+fn relay_overlay_text(r: &crate::castrelay::Status) -> String {
+    if !r.err.is_empty() {
+        return format!("本机转码出错：{}", r.err);
+    }
+    let verb = if r.mode == Some(crate::castrelay::Mode::Copy) { "本机封装" } else { "本机转码" };
+    let tail = if r.finished && r.sent >= r.produced {
+        "已全部发送"
+    } else if r.client {
+        "电视已连接，边转边播"
+    } else if r.finished {
+        "转码完成，等待电视连接…"
+    } else {
+        "等待电视连接…"
+    };
+    format!("{} {} · {}", verb, relay_progress(r), tail)
+}
+
 struct CastSnap {
     scanning: bool,
     busy: bool,
@@ -881,6 +914,10 @@ struct CastSnap {
     sel: usize,
     active: Option<String>,
     tick: u128,
+    /// 老设备兼容（本机转码）开关
+    compat: bool,
+    /// 本机转码中继状态（未启用时为 None）
+    relay: Option<crate::castrelay::Status>,
 }
 
 enum CastIntent {
@@ -888,6 +925,8 @@ enum CastIntent {
     Connect(usize),
     Disconnect,
     Close,
+    /// 切换「老设备兼容：本机转码」开关
+    ToggleCompat,
 }
 
 /// 绘制全屏播放覆盖层，返回被点击的按钮。
@@ -909,6 +948,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             }
         }
     }
+    let relay_status: Option<crate::castrelay::Status> = app.cast.relay.as_ref().map(|r| r.status());
     let cast_snap = if app.cast.open {
         Some(CastSnap {
             scanning: app.cast.scanning,
@@ -918,6 +958,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             sel: app.cast.sel,
             active: app.cast.active.as_ref().map(|d| d.name.clone()),
             tick: app.started.elapsed().as_millis(),
+            compat: app.cast.compat,
+            relay: relay_status.clone(),
         })
     } else {
         None
@@ -937,6 +979,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         btn_idx: usize,
         casting: bool,
         cast_name: Option<String>,
+        cast_relay: Option<crate::castrelay::Status>,
         btn_list: Vec<(PlayerBtn, String, bool)>,
     }
     let snap = {
@@ -1008,6 +1051,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             btn_idx: p.btn_idx,
             casting: cast_name.is_some(),
             cast_name: cast_name.clone(),
+            cast_relay: relay_status.clone(),
             btn_list: btns,
         }
     };
@@ -1291,13 +1335,29 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 p.circle_filled(c + Vec2::new(0.0, -34.0), 30.0, Color32::from_rgba_unmultiplied(255, 198, 64, 26));
                 theme::icon_cast(&p, c + Vec2::new(0.0, -34.0), 34.0, pal.accent);
                 theme::text_c(&p, c + Vec2::new(0.0, 14.0), &format!("正在投屏到 {}", cn), 20.0, pal.text);
-                theme::text_c(
-                    &p,
-                    c + Vec2::new(0.0, 46.0),
-                    "电视 / 盒子上正在播放；点「投屏中」可切换设备或断开，断开后本机接着播",
-                    13.5,
-                    pal.dim,
-                );
+                if let Some(r) = &snap.cast_relay {
+                    let (line, color) = if !r.err.is_empty() {
+                        (relay_overlay_text(r), pal.bad)
+                    } else {
+                        (relay_overlay_text(r), pal.accent)
+                    };
+                    theme::text_c(&p, c + Vec2::new(0.0, 46.0), &line, 14.0, color);
+                    theme::text_c(
+                        &p,
+                        c + Vec2::new(0.0, 74.0),
+                        "老设备兼容：由本机边转边播；首次使用如弹出 Windows 防火墙提示请选「允许访问」；点「投屏中」可断开",
+                        12.5,
+                        pal.dim,
+                    );
+                } else {
+                    theme::text_c(
+                        &p,
+                        c + Vec2::new(0.0, 46.0),
+                        "电视 / 盒子上正在播放；点「投屏中」可切换设备或断开，断开后本机接着播",
+                        13.5,
+                        pal.dim,
+                    );
+                }
             } else {
                 match snap.status {
                     PlayStatus::Resolving | PlayStatus::Starting => {
@@ -1394,6 +1454,9 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 }
                 CastIntent::Disconnect => app.cast_stop(),
                 CastIntent::Close => app.cast_close(),
+                CastIntent::ToggleCompat => {
+                    app.cast_toggle_compat();
+                }
             }
         }
     }
@@ -1410,11 +1473,12 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
     let row_h = 44.0f32;
     let row_step = 48.0f32;
     let list_h = rows.max(1) as f32 * row_step - 4.0;
-    // 78（标题+状态） + 列表 + 10 + 36（按钮） + 9 + 16（提示） + 14（下边距）
-    let h = 163.0 + list_h;
+    // 78（标题+状态） + 列表 + 8 + 30（老设备兼容开关） + 10 + 36（按钮） + 9 + 16（提示） + 14（下边距）
+    let h = 201.0 + list_h;
     let card = Rect::from_center_size(screen.center(), Vec2::new(w, h));
     let list_top = card.top() + 78.0;
-    let btn_y = list_top + list_h + 10.0;
+    let toggle_y = list_top + list_h + 8.0;
+    let btn_y = toggle_y + 30.0 + 10.0;
     let mut intent: Option<CastIntent> = None;
 
     egui::Area::new(egui::Id::new("rb_cast_modal"))
@@ -1467,8 +1531,14 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             let dots = ((s.tick / 380) % 4) as usize;
             let (status, scolor) = if !s.err.is_empty() {
                 (s.err.clone(), pal.bad)
+            } else if let Some(r) = s.relay.as_ref().filter(|r| !r.err.is_empty()) {
+                (format!("本机转码出错：{}", r.err), pal.bad)
             } else if let Some(a) = &s.active {
-                (format!("已投屏到：{}", a), pal.ok)
+                let mut t = format!("已投屏到：{}", a);
+                if let Some(r) = &s.relay {
+                    t.push_str(&format!(" · 本机{}", relay_progress(r)));
+                }
+                (t, pal.ok)
             } else if s.scanning {
                 (
                     format!("正在搜索局域网里的投屏设备{}", ".".repeat(dots)),
@@ -1590,6 +1660,48 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 }
             }
 
+            // 老设备兼容开关（列表下方）：先由本机转码为 MPEG-TS 再发给电视
+            let trow = Rect::from_min_size(
+                Pos2::new(card.left() + 20.0, toggle_y),
+                Vec2::new(w - 40.0, 30.0),
+            );
+            let tr = ui
+                .interact(trow, ui.id().with("cast_compat"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("旧电视不支持 HLS（m3u8）或片源有防盗链时勾选：由本机 ffmpeg 分块转成 MPEG-TS，边转边播");
+            if tr.hovered() {
+                p.rect_filled(trow, Rounding::same(8.0), Color32::from_rgb(25, 31, 47));
+            }
+            let on = s.compat;
+            let cb = Rect::from_min_size(
+                Pos2::new(trow.left() + 6.0, trow.center().y - 9.0),
+                Vec2::new(18.0, 18.0),
+            );
+            if on {
+                p.rect_filled(cb, Rounding::same(5.0), pal.accent);
+                p.line_segment(
+                    [Pos2::new(cb.left() + 4.5, cb.center().y + 0.5), Pos2::new(cb.left() + 8.0, cb.center().y + 4.0)],
+                    Stroke::new(2.0, Color32::WHITE),
+                );
+                p.line_segment(
+                    [Pos2::new(cb.left() + 8.0, cb.center().y + 4.0), Pos2::new(cb.left() + 13.5, cb.center().y - 3.5)],
+                    Stroke::new(2.0, Color32::WHITE),
+                );
+            } else {
+                p.rect_filled(cb, Rounding::same(5.0), Color32::from_rgb(22, 27, 40));
+                p.rect_stroke(cb, Rounding::same(5.0), Stroke::new(1.2, Color32::from_rgb(70, 84, 112)));
+            }
+            p.text(
+                Pos2::new(trow.left() + 32.0, trow.center().y),
+                egui::Align2::LEFT_CENTER,
+                &theme::truncate("老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）", trow.width() - 44.0, 13.0),
+                egui::FontId::proportional(13.0),
+                if on { pal.text } else { pal.dim },
+            );
+            if tr.clicked() && !s.busy {
+                intent = Some(CastIntent::ToggleCompat);
+            }
+
             // 底部按钮：重新搜索 / 断开投屏 …… 连接所选 / 关闭
             let mk_btn = |ui: &mut egui::Ui,
                           p: &egui::Painter,
@@ -1647,16 +1759,23 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             }
 
             // 提示
+            let (hint, hcolor) = if s.compat {
+                (
+                    "已开启老设备兼容：本机转码为 MPEG-TS 边转边播（支持 HLS / 防盗链片源）；首次使用请在 Windows 防火墙弹窗点「允许访问」。",
+                    pal.dim,
+                )
+            } else {
+                (
+                    "电视与电脑需在同一局域网，且电视能直接访问片源地址（部分有防盗链的片源无法投屏）；旧电视不支持 HLS 可勾选上方「老设备兼容」。",
+                    pal.faint,
+                )
+            };
             p.text(
                 Pos2::new(card.left() + 24.0, btn_y + 36.0 + 9.0),
                 egui::Align2::LEFT_TOP,
-                &theme::truncate(
-                    "电视与电脑需在同一局域网，且电视能直接访问片源地址（部分有防盗链的片源无法投屏）。",
-                    w - 48.0,
-                    11.5,
-                ),
+                &theme::truncate(hint, w - 48.0, 11.5),
                 egui::FontId::proportional(11.5),
-                pal.faint,
+                hcolor,
             );
         });
     intent

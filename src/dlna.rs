@@ -69,7 +69,7 @@ fn parse_search_response(text: &str) -> Option<String> {
 
 /// 本机所有「已启用且有 IPv4 地址」的网卡地址（Windows 用 GetAdaptersAddresses 枚举）。
 #[cfg(windows)]
-fn local_ipv4s() -> Vec<Ipv4Addr> {
+pub(crate) fn local_ipv4s() -> Vec<Ipv4Addr> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
         GAA_FLAG_SKIP_MULTICAST,
@@ -126,7 +126,7 @@ fn local_ipv4s() -> Vec<Ipv4Addr> {
 }
 
 #[cfg(not(windows))]
-fn local_ipv4s() -> Vec<Ipv4Addr> {
+pub(crate) fn local_ipv4s() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
@@ -559,7 +559,19 @@ pub fn didl_meta(title: &str, url: &str) -> String {
     )
 }
 
-/// 让设备播放指定地址：SetAVTransportURI + Play。
+/// 查询设备当前传输状态（`STOPPED` / `PLAYING` / `TRANSITIONING` / `NO_MEDIA_PRESENT` …），失败返回空串。
+fn transport_state(dev: &CastDevice) -> String {
+    match soap_action(dev, "GetTransportInfo", "<InstanceID>0</InstanceID>") {
+        Ok(resp) => first_tag(&resp, "CurrentTransportState")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+/// 让设备播放指定地址：Stop → SetAVTransportURI → 等设备脱离 TRANSITIONING → Play（701 等可重试错误重试）。
+/// 三星等电视若上一轮停在 TRANSITIONING / PLAYING，直接 Play 会返回 701 Transition not available；
+/// 换源后也需要一点时间稳定，所以先 Stop 再等状态就绪。
 pub fn play(dev: &CastDevice, url: &str, title: &str) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err("播放地址为空".to_string());
@@ -570,10 +582,41 @@ pub fn play(dev: &CastDevice, url: &str, title: &str) -> Result<(), String> {
         esc(url),
         esc(&didl)
     );
-    soap_action(dev, "SetAVTransportURI", &args)?;
-    std::thread::sleep(Duration::from_millis(150));
-    soap_action(dev, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")?;
-    Ok(())
+    // 1) 先把设备停下来，清掉上一轮的 TRANSITIONING / PLAYING 状态（失败忽略）
+    let _ = soap_action(dev, "Stop", "<InstanceID>0</InstanceID>");
+    // 2) 设置播放地址；偶发 7xx 错误时稍等重试一次
+    if let Err(first) = soap_action(dev, "SetAVTransportURI", &args) {
+        std::thread::sleep(Duration::from_millis(250));
+        soap_action(dev, "SetAVTransportURI", &args).map_err(|_| first)?;
+    }
+    // 3) 等设备脱离过渡状态（最多约 1.2 秒）
+    let t0 = Instant::now();
+    loop {
+        let st = transport_state(dev);
+        if st.is_empty() || st != "TRANSITIONING" {
+            break;
+        }
+        if t0.elapsed() >= Duration::from_millis(1200) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    // 4) Play：701 / 705 等「状态未就绪」类错误稍等重试
+    let mut last = String::new();
+    for i in 0..3 {
+        match soap_action(dev, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let retryable = e.contains("701") || e.contains("705");
+                last = e;
+                if !retryable {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300 + 250 * i as u64));
+            }
+        }
+    }
+    Err(last)
 }
 
 /// 让设备停止播放（断开投屏时调用）。
