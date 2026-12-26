@@ -96,6 +96,11 @@ pub struct PlayerState {
     pub ep_cursor: usize,
     /// 键盘光标环是否可见（方向键 / 键盘打开后为 true，鼠标悬停剧集后为 false）
     pub ep_kbd: bool,
+    // ── 自动跳过片头片尾（v0.3.11）
+    /// 本集是否已经自动跳过片头（每集只自动跳一次；用户手动拖回片头也不会重复跳）
+    pub skip_intro_done: bool,
+    /// 本集是否已经自动跳过片尾（触发切下一集 / 重新加载本集时复位）
+    pub skip_outro_done: bool,
 }
 
 // ───────────────────────────── 窗口 / mpv ─────────────────────────────
@@ -226,6 +231,8 @@ pub fn play_from_detail(app: &mut App) {
         ep_scroll: 0.0,
         ep_cursor: ep_idx,
         ep_kbd: false,
+        skip_intro_done: false,
+        skip_outro_done: false,
     });
     start_current(app);
 }
@@ -276,6 +283,8 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         ep_scroll: 0.0,
         ep_cursor: 0,
         ep_kbd: false,
+        skip_intro_done: false,
+        skip_outro_done: false,
     });
     start_current(app);
 }
@@ -307,6 +316,9 @@ pub fn start_current(app: &mut App) {
         p.paused = false;
         p.via.clear();
         p.resolved.clear();
+        // 新的一集：允许重新自动跳片头 / 片尾（v0.3.11）
+        p.skip_intro_done = false;
+        p.skip_outro_done = false;
         match p.kind {
             PlayerKind::Live => {
                 let url = p.live_channels.get(p.live_ch).map(|c| c.url.clone()).unwrap_or_default();
@@ -489,23 +501,11 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
                         .get(p.src_idx)
                         .map(|s| s.episodes.len())
                         .unwrap_or(0);
-                    if p.ep_idx + 1 < n {
-                        p.ep_idx += 1;
-                        p.ep_cursor = p.ep_idx;
-                        p.ep_reveal = true;
-                        auto_next = true;
-                    }
+                    auto_next = p.ep_idx + 1 < n;
                 }
             }
             if auto_next {
-                // 自动连播下一集后，同步详情页当前选中的剧集（退出播放器回到详情时高亮不会停在上一集）
-                if let Some(p) = app.player.as_ref() {
-                    let ep = p.ep_idx;
-                    if let Some(d) = app.detail.as_mut() {
-                        d.ep_idx = ep;
-                    }
-                }
-                start_current(app);
+                advance_next_episode(app);
             }
         }
         MpvEvent::Shutdown => {}
@@ -998,6 +998,129 @@ pub fn poll_player(app: &mut App) {
             p.paused = pa;
         }
     }
+    apply_auto_skip(app);
+}
+
+// ───────────────────────────── 自动跳过片头片尾（v0.3.11） ─────────────────────────────
+
+/// 自动跳过片头 / 片尾的判定结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SkipAct {
+    None,
+    /// 跳到指定秒数（跳过片头）
+    SeekTo(f64),
+    /// 自动切到下一集（跳过片尾）
+    NextEp,
+}
+
+/// 自动跳过片头 / 片尾判定（纯函数，便于单测）。
+/// - `pos` / `dur`：当前播放位置与总时长（秒）
+/// - `intro` / `outro`：设置的片头 / 片尾秒数（0 = 关闭）
+/// - `intro_done` / `outro_done`：本集是否已自动跳过（每集只自动触发一次；手动拖回片头不重复跳）
+/// - `has_next`：当前线路是否还有下一集（最后一集不跳片尾，让它自然播完）
+/// 守卫：跳过片头后至少还剩 5 秒正片、跳过片尾时同样要求总时长比片尾长 5 秒以上，
+/// 避免短片段被整段跳掉。
+pub(crate) fn skip_action(
+    pos: f64,
+    dur: f64,
+    intro: u32,
+    intro_done: bool,
+    outro: u32,
+    outro_done: bool,
+    has_next: bool,
+) -> SkipAct {
+    if !pos.is_finite() || !dur.is_finite() || pos < 0.0 || dur <= 0.0 {
+        return SkipAct::None;
+    }
+    let intro = intro as f64;
+    let outro = outro as f64;
+    // 片尾优先：只在还有下一集、且总时长足够长时才自动切下一集
+    if !outro_done && outro > 0.0 && has_next && dur > outro + 5.0 && pos >= dur - outro {
+        return SkipAct::NextEp;
+    }
+    // 片头：播放位置还在片头区间内时跳到片头之后
+    if !intro_done && intro > 0.0 && dur > intro + 5.0 && pos < intro {
+        return SkipAct::SeekTo(intro);
+    }
+    SkipAct::None
+}
+
+/// 按当前设置与播放位置执行一次自动跳过（每帧轮询时间后调用；投屏中由电视播放，不干预）。
+fn apply_auto_skip(app: &mut App) {
+    if app.cast.active.is_some() {
+        return;
+    }
+    let intro = app.native.skip_intro.min(crate::gui::MAX_SKIP_SECS);
+    let outro = app.native.skip_outro.min(crate::gui::MAX_SKIP_SECS);
+    if intro == 0 && outro == 0 {
+        return;
+    }
+    let act = {
+        let Some(p) = app.player.as_ref() else { return };
+        if p.kind != PlayerKind::Vod || !matches!(p.status, PlayStatus::Playing) {
+            return;
+        }
+        let has_next = p
+            .sources
+            .get(p.src_idx)
+            .map(|s| p.ep_idx + 1 < s.episodes.len())
+            .unwrap_or(false);
+        skip_action(
+            p.time,
+            p.dur,
+            intro,
+            p.skip_intro_done,
+            outro,
+            p.skip_outro_done,
+            has_next,
+        )
+    };
+    match act {
+        SkipAct::None => {}
+        SkipAct::SeekTo(sec) => {
+            if let Some(p) = app.player.as_mut() {
+                p.skip_intro_done = true;
+            }
+            seek_abs(app, sec);
+            app.toast(format!("已自动跳过片头 {} 秒", intro));
+        }
+        SkipAct::NextEp => {
+            if let Some(p) = app.player.as_mut() {
+                p.skip_outro_done = true;
+            }
+            if advance_next_episode(app) {
+                app.toast(format!("已自动跳过片尾 {} 秒，播放下一集", outro));
+            }
+        }
+    }
+}
+
+/// 自动连播 / 跳过片尾：切到当前线路的下一集并开始播放（没有下一集时返回 false）。
+/// 同步详情页当前选中的剧集（退出播放器回到详情时高亮不会停在上一集）与选集浮窗光标。
+fn advance_next_episode(app: &mut App) -> bool {
+    let next = {
+        let Some(p) = app.player.as_mut() else { return false };
+        if p.kind != PlayerKind::Vod {
+            return false;
+        }
+        let n = p
+            .sources
+            .get(p.src_idx)
+            .map(|s| s.episodes.len())
+            .unwrap_or(0);
+        if p.ep_idx + 1 >= n {
+            return false;
+        }
+        p.ep_idx += 1;
+        p.ep_cursor = p.ep_idx;
+        p.ep_reveal = true;
+        p.ep_idx
+    };
+    if let Some(d) = app.detail.as_mut() {
+        d.ep_idx = next;
+    }
+    start_current(app);
+    true
 }
 
 // ───────────────────────────── 绘制 ─────────────────────────────
@@ -2629,5 +2752,55 @@ mod tests {
         // 直播列表不变
         let live = btn_list(PlayerKind::Live, 0, 0, 0);
         assert!(kinds(&live).contains(&PlayerBtn::NextCh));
+    }
+
+    #[test]
+    fn skip_action_skips_intro_only_once_per_episode() {
+        // 正常：位置还在片头内 → 跳到片头之后
+        assert_eq!(skip_action(0.0, 1200.0, 90, false, 0, false, true), SkipAct::SeekTo(90.0));
+        assert_eq!(skip_action(12.5, 1200.0, 90, false, 0, false, true), SkipAct::SeekTo(90.0));
+        // 已经自动跳过（或用户手动拖回片头）→ 不再重复跳
+        assert_eq!(skip_action(5.0, 1200.0, 90, true, 0, false, true), SkipAct::None);
+        // 已在片头之后、且关闭片尾 → 不动作
+        assert_eq!(skip_action(200.0, 1200.0, 90, false, 0, false, true), SkipAct::None);
+        // 片头关闭（0）→ 不动作
+        assert_eq!(skip_action(0.0, 1200.0, 0, false, 0, false, true), SkipAct::None);
+        // 守卫：总时长不够（跳过片头后剩不到 5 秒正片）→ 不跳，避免短片段被整段跳掉
+        assert_eq!(skip_action(0.0, 90.0, 90, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, 95.0, 90, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, 96.0, 90, false, 0, false, true), SkipAct::SeekTo(90.0));
+        // 时长未知 / 非法 → 不动作
+        assert_eq!(skip_action(0.0, 0.0, 90, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, f64::NAN, 90, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(-1.0, 1200.0, 90, false, 0, false, true), SkipAct::None);
+    }
+
+    #[test]
+    fn skip_action_jumps_outro_only_with_next_episode() {
+        // 到「总时长 - 片尾」→ 自动切下一集
+        assert_eq!(skip_action(1120.0, 1200.0, 0, false, 80, false, true), SkipAct::NextEp);
+        assert_eq!(skip_action(1199.5, 1200.0, 0, false, 80, false, true), SkipAct::NextEp);
+        // 还没到片尾
+        assert_eq!(skip_action(1119.9, 1200.0, 0, false, 80, false, true), SkipAct::None);
+        // 最后一集 / 单集电影（没有下一集）→ 不跳，自然播完
+        assert_eq!(skip_action(1150.0, 1200.0, 0, false, 80, false, false), SkipAct::None);
+        // 已触发过 → 不重复
+        assert_eq!(skip_action(1150.0, 1200.0, 0, false, 80, true, true), SkipAct::None);
+        // 片尾关闭（0）→ 不动作
+        assert_eq!(skip_action(1190.0, 1200.0, 0, false, 0, false, true), SkipAct::None);
+        // 总时长比片尾长不到 5 秒 → 不跳
+        assert_eq!(skip_action(50.0, 84.0, 0, false, 80, false, true), SkipAct::None);
+        assert_eq!(skip_action(15.0, 86.0, 0, false, 80, false, true), SkipAct::NextEp);
+    }
+
+    #[test]
+    fn skip_action_handles_intro_and_outro_together() {
+        // 同时开启片头 60 秒 + 片尾 80 秒（总长 1200）
+        assert_eq!(skip_action(0.0, 1200.0, 60, false, 80, false, true), SkipAct::SeekTo(60.0));
+        assert_eq!(skip_action(60.0, 1200.0, 60, true, 80, false, true), SkipAct::None);
+        assert_eq!(skip_action(1120.0, 1200.0, 60, true, 80, false, true), SkipAct::NextEp);
+        // 片尾区间早于片头结束时也不会误跳片头（片尾条件先判）
+        assert_eq!(skip_action(0.0, 100.0, 90, false, 40, false, true), SkipAct::SeekTo(90.0));
+        assert_eq!(skip_action(60.0, 100.0, 90, false, 40, false, true), SkipAct::NextEp);
     }
 }

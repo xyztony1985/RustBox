@@ -107,6 +107,8 @@ pub enum Msg {
 
 /// 最近投屏设备最多记住多少台（超出只保留最近的前若干个）
 pub const CAST_RECENT_CAP: usize = 8;
+/// 自动跳过片头 / 片尾可设置的最大秒数（v0.3.11）
+pub const MAX_SKIP_SECS: u32 = 600;
 
 /// 投屏设备在「最近投屏」记录里的稳定键：优先用 UDN（设备唯一标识），其次控制地址，最后名称 + 地址。
 pub fn cast_dev_key(d: &CastDevice) -> String {
@@ -304,6 +306,12 @@ pub struct NativeData {
     /// 最近投屏过的设备键（最新在前，最多 CAST_RECENT_CAP 条）：投屏面板里据此把最近投屏的设备排在最前
     #[serde(default)]
     pub cast_recent: Vec<String>,
+    /// 自动跳过片头（秒，0 = 关闭；v0.3.11）：点播每集开始自动跳到该秒数之后
+    #[serde(default)]
+    pub skip_intro: u32,
+    /// 自动跳过片尾（秒，0 = 关闭；v0.3.11）：点播播到「总时长 - 该秒数」时自动切下一集（仅当前线路还有下一集）
+    #[serde(default)]
+    pub skip_outro: u32,
 }
 
 impl Default for NativeData {
@@ -318,6 +326,8 @@ impl Default for NativeData {
             search_hist: Vec::new(),
             cast_compat: false,
             cast_recent: Vec::new(),
+            skip_intro: 0,
+            skip_outro: 0,
         }
     }
 }
@@ -1858,6 +1868,22 @@ impl App {
                 self.native.theme = pref;
                 self.save_native();
                 ctx.set_theme(pref.to_egui());
+                ctx.request_repaint();
+            }
+            Act::SetSkipIntro(v) => {
+                let v = v.min(MAX_SKIP_SECS);
+                if self.native.skip_intro != v {
+                    self.native.skip_intro = v;
+                    self.save_native();
+                }
+                ctx.request_repaint();
+            }
+            Act::SetSkipOutro(v) => {
+                let v = v.min(MAX_SKIP_SECS);
+                if self.native.skip_outro != v {
+                    self.native.skip_outro = v;
+                    self.save_native();
+                }
                 ctx.request_repaint();
             }
             Act::ToggleTheme => {
