@@ -29,11 +29,11 @@ pub enum PlayStatus {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PlayerBtn {
-    PrevEp,
     Rew,
     PlayPause,
     Fwd,
-    NextEp,
+    /// 选集入口：悬停展开剧集浮窗，点击固定 / 收起（VOD 且剧集数 > 1 时出现）
+    Episodes,
     Source,
     Reparse,
     Close,
@@ -81,6 +81,21 @@ pub struct PlayerState {
     pub btn_idx: usize,
     pub volume: f64,
     pub started: Instant,
+    // ── 选集浮窗（v0.3.10）
+    /// 点击「选集」后固定展开（鼠标移开也不收起，直到再点 / Esc / 点空白处 / 选了剧集）
+    pub ep_pinned: bool,
+    /// 悬停展开状态：指针在按钮或浮窗上时不断续期；过期即自动收起
+    pub ep_hover_until: Option<Instant>,
+    /// 刚关闭浮窗后抑制「指针还在按钮上就立刻又被悬停展开」，指针离开按钮即解除
+    pub ep_hover_off: bool,
+    /// 下一帧把光标所在剧集滚入网格视野（打开浮窗 / 键盘移动 / 切集后）
+    pub ep_reveal: bool,
+    /// 网格滚动偏移（像素）
+    pub ep_scroll: f32,
+    /// 浮窗内的键盘光标（方向键移动，Enter 切换）
+    pub ep_cursor: usize,
+    /// 键盘光标环是否可见（方向键 / 键盘打开后为 true，鼠标悬停剧集后为 false）
+    pub ep_kbd: bool,
 }
 
 // ───────────────────────────── 窗口 / mpv ─────────────────────────────
@@ -201,9 +216,16 @@ pub fn play_from_detail(app: &mut App) {
         dur: 0.0,
         paused: false,
         btn_focus: false,
-        btn_idx: 2,
+        btn_idx: 1,
         volume,
         started: Instant::now(),
+        ep_pinned: false,
+        ep_hover_until: None,
+        ep_hover_off: false,
+        ep_reveal: false,
+        ep_scroll: 0.0,
+        ep_cursor: ep_idx,
+        ep_kbd: false,
     });
     start_current(app);
 }
@@ -247,6 +269,13 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         btn_idx: 1,
         volume,
         started: Instant::now(),
+        ep_pinned: false,
+        ep_hover_until: None,
+        ep_hover_off: false,
+        ep_reveal: false,
+        ep_scroll: 0.0,
+        ep_cursor: 0,
+        ep_kbd: false,
     });
     start_current(app);
 }
@@ -462,6 +491,8 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
                         .unwrap_or(0);
                     if p.ep_idx + 1 < n {
                         p.ep_idx += 1;
+                        p.ep_cursor = p.ep_idx;
+                        p.ep_reveal = true;
                         auto_next = true;
                     }
                 }
@@ -606,6 +637,8 @@ fn step_ep(app: &mut App, delta: i64) {
             app.toast("已经是最后一集");
         } else {
             p.ep_idx = next as usize;
+            p.ep_cursor = p.ep_idx;
+            p.ep_reveal = true;
             new_ep = Some(p.ep_idx);
         }
     }
@@ -614,6 +647,76 @@ fn step_ep(app: &mut App, delta: i64) {
             d.ep_idx = ep;
         }
         start_current(app);
+    }
+}
+
+/// 收起选集浮窗（含固定展开态）。会抑制「指针还停在选集按钮上时被悬停立刻重新展开」，
+/// 指针离开按钮后自动解除抑制。
+fn ep_close(app: &mut App) {
+    if let Some(p) = app.player.as_mut() {
+        p.ep_pinned = false;
+        p.ep_hover_until = None;
+        p.ep_hover_off = true;
+        p.ep_kbd = false;
+    }
+}
+
+/// 点击「选集」/ 键盘 Enter：悬停已展开则固定，未展开则固定展开，已固定则收起。
+fn ep_toggle(app: &mut App) {
+    let Some(p) = app.player.as_mut() else { return };
+    if p.kind != PlayerKind::Vod {
+        return;
+    }
+    if p.ep_pinned {
+        p.ep_pinned = false;
+        p.ep_hover_until = None;
+        p.ep_hover_off = true;
+        p.ep_kbd = false;
+    } else {
+        p.ep_pinned = true;
+        p.ep_hover_until = None;
+        p.ep_reveal = true;
+        p.ep_cursor = p.ep_idx;
+    }
+}
+
+/// 在浮窗里选中某一集：立即切换并收起浮窗；选中的就是当前集则只收起不重播。
+fn ep_pick(app: &mut App, idx: usize) {
+    let changed = {
+        let Some(p) = app.player.as_mut() else { return };
+        if p.kind != PlayerKind::Vod {
+            return;
+        }
+        let n = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+        if idx >= n {
+            return;
+        }
+        let changed = idx != p.ep_idx;
+        p.ep_idx = idx;
+        p.ep_cursor = idx;
+        p.ep_reveal = true;
+        p.ep_pinned = false;
+        p.ep_hover_until = None;
+        p.ep_hover_off = true;
+        p.ep_kbd = false;
+        changed
+    };
+    if changed {
+        if let Some(d) = app.detail.as_mut() {
+            d.ep_idx = idx;
+        }
+        start_current(app);
+    }
+}
+
+/// 浮窗头部的「上一集 / 下一集」：复用 `step_ep`，并把光标与滚动跟到新的一集。
+fn ep_step(app: &mut App, delta: i64) {
+    step_ep(app, delta);
+    if let Some(p) = app.player.as_mut() {
+        if p.kind == PlayerKind::Vod {
+            p.ep_cursor = p.ep_idx;
+            p.ep_reveal = true;
+        }
     }
 }
 
@@ -658,6 +761,8 @@ fn switch_source(app: &mut App) {
         if n > 0 && p.ep_idx >= n {
             p.ep_idx = 0;
         }
+        p.ep_cursor = p.ep_idx;
+        p.ep_reveal = true;
         ok = true;
     }
     if ok {
@@ -700,8 +805,7 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
         PlayerBtn::PlayPause => toggle_pause(app),
         PlayerBtn::Rew => seek_rel(app, -10.0),
         PlayerBtn::Fwd => seek_rel(app, 10.0),
-        PlayerBtn::PrevEp => step_ep(app, -1),
-        PlayerBtn::NextEp => step_ep(app, 1),
+        PlayerBtn::Episodes => ep_toggle(app),
         PlayerBtn::Source => switch_source(app),
         PlayerBtn::Reparse => next_parse(app),
         PlayerBtn::Close => close_player(app, ctx),
@@ -716,7 +820,7 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
 // ───────────────────────────── 键盘 ─────────────────────────────
 
 pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
-    let (left, right, up, down, enter, space, esc, full_key) = ctx.input(|i| {
+    let (left, right, up, down, enter, space, esc, full_key, page_up, page_down) = ctx.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowLeft),
             i.key_pressed(egui::Key::ArrowRight),
@@ -726,6 +830,8 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
             i.key_pressed(egui::Key::Space),
             i.key_pressed(egui::Key::Escape),
             i.key_pressed(egui::Key::F),
+            i.key_pressed(egui::Key::PageUp),
+            i.key_pressed(egui::Key::PageDown),
         )
     });
     // 任意按键都算“有操作”：全屏隐藏控制条后按键会重新显示
@@ -759,6 +865,42 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
         }
         return;
     }
+    // 选集浮窗打开时：方向键在剧集网格里移动光标、Enter 切换、Esc 只收起浮窗（不退出播放）
+    let ep_open = app
+        .player
+        .as_ref()
+        .map(|p| p.kind == PlayerKind::Vod && (p.ep_pinned || p.ep_hover_until.is_some()))
+        .unwrap_or(false);
+    if ep_open {
+        if esc {
+            ep_close(app);
+            return;
+        }
+        let (n, cur) = app
+            .player
+            .as_ref()
+            .map(|p| {
+                (
+                    p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0),
+                    p.ep_cursor,
+                )
+            })
+            .unwrap_or((0, 0));
+        if n > 0 && (left || right || up || down) {
+            if let Some(p) = app.player.as_mut() {
+                let dx = if left { -1 } else if right { 1 } else { 0 };
+                let dy = if up { -1 } else if down { 1 } else { 0 };
+                p.ep_cursor = ep_move_cursor(cur, n, dx, dy, EP_COLS);
+                p.ep_reveal = true;
+                p.ep_kbd = true;
+            }
+            return;
+        }
+        if enter && n > 0 {
+            ep_pick(app, cur);
+            return;
+        }
+    }
     if esc {
         if app.fullscreen {
             // 全屏播放时第一次 Esc 只退出全屏，再按一次才关闭播放器
@@ -771,11 +913,19 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
     if full_key {
         set_fullscreen(app, ctx, !app.fullscreen);
     }
+    // 上一集 / 下一集快捷入口（全屏、浮窗关闭时都可直接按）
+    if page_up || page_down {
+        if app.player.as_ref().map(|p| p.kind == PlayerKind::Vod).unwrap_or(false) {
+            ep_step(app, if page_up { -1 } else { 1 });
+        }
+        return;
+    }
 
     let mut act: Option<PlayerBtn> = None;
     {
         let Some(p) = app.player.as_mut() else { return };
-        let n = btn_list(p.kind, p.sources.len(), app.state.config().parses.len()).len();
+        let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+        let n = btn_list(p.kind, p.sources.len(), app.state.config().parses.len(), ep_total).len();
         if p.btn_idx >= n {
             p.btn_idx = 0;
         }
@@ -806,7 +956,7 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
             act = Some(PlayerBtn::PlayPause);
         }
         if enter {
-            let btns = btn_list(p.kind, p.sources.len(), app.state.config().parses.len());
+            let btns = btn_list(p.kind, p.sources.len(), app.state.config().parses.len(), ep_total);
             if p.btn_focus {
                 act = btns.get(p.btn_idx).map(|b| b.0);
             } else {
@@ -852,16 +1002,23 @@ pub fn poll_player(app: &mut App) {
 
 // ───────────────────────────── 绘制 ─────────────────────────────
 
-fn btn_list(kind: PlayerKind, src_total: usize, parse_total: usize) -> Vec<(PlayerBtn, String, bool)> {
+fn btn_list(
+    kind: PlayerKind,
+    src_total: usize,
+    parse_total: usize,
+    ep_total: usize,
+) -> Vec<(PlayerBtn, String, bool)> {
     match kind {
         PlayerKind::Vod => {
+            // 上一集 / 下一集不再各占一个按钮：合并为「选集」入口（悬停浮窗 + 浮窗内上一集 / 下一集 + PgUp / PgDn）
             let mut v = vec![
-                (PlayerBtn::PrevEp, "上一集".to_string(), false),
                 (PlayerBtn::Rew, "« 10 秒".to_string(), false),
                 (PlayerBtn::PlayPause, String::new(), true),
                 (PlayerBtn::Fwd, "10 秒 »".to_string(), false),
-                (PlayerBtn::NextEp, "下一集".to_string(), false),
             ];
+            if ep_total > 1 {
+                v.push((PlayerBtn::Episodes, ep_btn_label(0, ep_total), false));
+            }
             if src_total > 1 {
                 v.push((PlayerBtn::Source, "换线路".to_string(), false));
             }
@@ -882,6 +1039,413 @@ fn btn_list(kind: PlayerKind, src_total: usize, parse_total: usize) -> Vec<(Play
             (PlayerBtn::Close, "退出".to_string(), false),
         ],
     }
+}
+
+/// 「选集」按钮文案：`选集 3/24`（超过 999 集时只显示「选集」，避免把按钮撑宽）。
+fn ep_btn_label(ep_idx: usize, ep_total: usize) -> String {
+    if ep_total > 999 {
+        return "选集".to_string();
+    }
+    let cur = ep_idx.min(ep_total.saturating_sub(1)) + 1;
+    format!("选集 {}/{}", cur, ep_total)
+}
+
+// ───────────────────────────── 选集浮窗 ─────────────────────────────
+
+const EP_COLS: usize = 6;
+const EP_CHIP_H: f32 = 36.0;
+const EP_GAP: f32 = 8.0;
+const EP_MAX_ROWS: usize = 7;
+const EP_PAD: f32 = 16.0;
+const EP_HEAD_H: f32 = 66.0;
+const EP_FOOT_H: f32 = 40.0;
+/// 鼠标离开「选集」按钮与浮窗后，浮窗保留的时间（便于从按钮平滑移到浮窗上）
+const EP_HOVER_GRACE: Duration = Duration::from_millis(280);
+
+/// 选集浮窗几何（纯计算，便于测试）：浮在控制条上方、水平对齐「选集」按钮并夹在屏幕内。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EpPanelGeom {
+    pub panel: Rect,
+    pub grid: Rect,
+    pub cols: usize,
+    pub chip_w: f32,
+    pub rows_total: usize,
+    pub grid_h: f32,
+    pub content_h: f32,
+    pub max_scroll: f32,
+}
+
+impl EpPanelGeom {
+    fn row_h(&self) -> f32 {
+        EP_CHIP_H + EP_GAP
+    }
+
+    fn chip_rect(&self, idx: usize, scroll: f32) -> Rect {
+        let r = idx / self.cols;
+        let c = idx % self.cols;
+        Rect::from_min_size(
+            Pos2::new(
+                self.grid.left() + c as f32 * (self.chip_w + EP_GAP),
+                self.grid.top() + r as f32 * self.row_h() - scroll,
+            ),
+            Vec2::new(self.chip_w, EP_CHIP_H),
+        )
+    }
+
+    /// 把某一行滚到网格视野中央（夹在合法滚动范围里）。
+    fn scroll_to_row(&self, row: usize) -> f32 {
+        (row as f32 * self.row_h() - (self.grid_h - EP_CHIP_H) / 2.0).clamp(0.0, self.max_scroll)
+    }
+}
+
+pub(crate) fn ep_panel_geom(screen: Rect, bar_top: f32, anchor: Rect, ep_total: usize) -> EpPanelGeom {
+    let cols = EP_COLS;
+    let w = 560.0_f32.min(screen.width() - 32.0);
+    let rows_total = ep_total.div_ceil(cols).max(1);
+    // 浮窗在控制条上方，与屏幕顶部留 16px；窗口很矮时按可用高度减少可见行数
+    let avail = (bar_top - 10.0 - screen.top() - 16.0).max(200.0);
+    let chrome = EP_HEAD_H + EP_FOOT_H;
+    let max_rows_by_h =
+        (((avail - chrome + EP_GAP) / (EP_CHIP_H + EP_GAP)).floor().max(1.0)) as usize;
+    let rows_vis = rows_total.min(EP_MAX_ROWS).min(max_rows_by_h);
+    let grid_h = rows_vis as f32 * EP_CHIP_H + (rows_vis.saturating_sub(1)) as f32 * EP_GAP;
+    let grid_w = w - EP_PAD * 2.0;
+    let chip_w = (grid_w - EP_GAP * (cols as f32 - 1.0)) / cols as f32;
+    let content_h = rows_total as f32 * EP_CHIP_H + (rows_total.saturating_sub(1)) as f32 * EP_GAP;
+    let h = chrome + grid_h;
+    let max_x = (screen.right() - 16.0 - w).max(screen.left() + 16.0);
+    let x = (anchor.center().x - w / 2.0).clamp(screen.left() + 16.0, max_x);
+    let bottom = bar_top - 10.0;
+    let panel = Rect::from_min_size(Pos2::new(x, bottom - h), Vec2::new(w, h));
+    let grid = Rect::from_min_size(
+        Pos2::new(panel.left() + EP_PAD, panel.top() + EP_HEAD_H),
+        Vec2::new(grid_w, grid_h),
+    );
+    EpPanelGeom {
+        panel,
+        grid,
+        cols,
+        chip_w,
+        rows_total,
+        grid_h,
+        content_h,
+        max_scroll: (content_h - grid_h).max(0.0),
+    }
+}
+
+/// 剧集网格里的键盘光标移动：左右 ±1，上下 ±一行（列数 `cols`）；越界夹住，末行不满时贴到该行末尾。
+pub(crate) fn ep_move_cursor(cur: usize, n: usize, dx: i32, dy: i32, cols: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let cur = cur.min(n - 1);
+    let max_row = (n - 1) / cols;
+    let row = ((cur / cols) as i32 + dy).clamp(0, max_row as i32) as usize;
+    let row_start = row * cols;
+    let row_n = (n - row_start).min(cols);
+    let col = ((cur % cols) as i32 + dx).clamp(0, row_n as i32 - 1) as usize;
+    row_start + col
+}
+
+/// 计算控制条上每个按钮的矩形（绘制与「选集」按钮悬停判定共用同一套布局）。
+fn layout_player_buttons(
+    screen: Rect,
+    fullscreen: bool,
+    bar_top: f32,
+    list: &[(PlayerBtn, String, bool)],
+) -> Vec<Rect> {
+    let left_pad = if fullscreen { 24.0 } else { 22.0 };
+    let left_w = if fullscreen {
+        (screen.width() * 0.24).clamp(170.0, 320.0)
+    } else {
+        (screen.width() * 0.30).clamp(240.0, 400.0)
+    };
+    let btns_cy = if fullscreen { bar_top + 46.0 } else { bar_top + 44.0 };
+    let bh = if fullscreen { 34.0 } else { 42.0 };
+    let time_w = 140.0;
+    let btn_area = if fullscreen {
+        Rect::from_min_max(
+            Pos2::new(screen.left() + left_pad + left_w, btns_cy - bh / 2.0),
+            Pos2::new(screen.right() - 22.0 - time_w, btns_cy + bh / 2.0),
+        )
+    } else {
+        Rect::from_min_max(
+            Pos2::new(screen.left() + left_w, btns_cy - bh / 2.0 - 2.0),
+            Pos2::new(screen.right() - 16.0, btns_cy + bh / 2.0 + 2.0),
+        )
+    };
+    let n = list.len();
+    let widths: Vec<f32> = list
+        .iter()
+        .map(|(_, l, _)| {
+            let tw: f32 = l.chars().map(|c| if c.is_ascii() { 8.0 } else { 15.0 }).sum();
+            (tw + if fullscreen { 22.0 } else { 30.0 })
+                .clamp(if fullscreen { 48.0 } else { 56.0 }, if fullscreen { 118.0 } else { 132.0 })
+        })
+        .collect();
+    let gap = if fullscreen { 8.0 } else { 10.0 };
+    let total: f32 = widths.iter().sum::<f32>() + gap * (n.saturating_sub(1)) as f32;
+    let scale = (btn_area.width() / total.max(1.0)).min(1.0);
+    let mut x = btn_area.center().x - total * scale / 2.0;
+    let mut rects = Vec::with_capacity(n);
+    for w in widths {
+        let w = w * scale;
+        rects.push(Rect::from_min_size(
+            Pos2::new(x, btns_cy - bh / 2.0),
+            Vec2::new(w, bh),
+        ));
+        x += w + gap;
+    }
+    rects
+}
+
+enum EpIntent {
+    Pick(usize),
+    Prev,
+    Next,
+}
+
+/// 浮窗头部小按钮（上一集 / 下一集）：禁用态灰底灰字，可用态悬停高亮。
+fn ep_quick_btn(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    id: (&'static str, usize),
+) -> bool {
+    let pal = theme::PLAYER_PAL;
+    let resp = if enabled {
+        theme::hit(ui, rect, id)
+    } else {
+        ui.interact(rect, ui.id().with(id), egui::Sense::click())
+    };
+    let hov = enabled && resp.hovered();
+    let (fill, border, tc) = if !enabled {
+        (Color32::from_rgb(22, 26, 38), Color32::from_rgb(38, 45, 62), pal.faint)
+    } else if hov {
+        (pal.card_hi, pal.accent, pal.text)
+    } else {
+        (Color32::from_rgb(28, 34, 50), Color32::from_rgb(58, 69, 94), pal.text)
+    };
+    p.rect_filled(rect, Rounding::same(8.0), fill);
+    p.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, border));
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        tc,
+    );
+    enabled && resp.clicked()
+}
+
+/// 绘制选集浮窗（独立前景层，盖在控制条上方）：头部上一集 / 下一集 + 剧集网格 + 滚动条 + 提示。
+fn draw_ep_panel(
+    ctx: &egui::Context,
+    screen: Rect,
+    g: &EpPanelGeom,
+    p: &mut PlayerState,
+) -> Option<EpIntent> {
+    let pal = theme::PLAYER_PAL;
+    let n = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+    if n == 0 {
+        return None;
+    }
+    // 状态收敛：光标不越界；刚打开 / 刚切集时把光标所在行滚到视野中央；滚动不越界
+    p.ep_cursor = p.ep_cursor.min(n - 1);
+    if p.ep_reveal {
+        p.ep_scroll = g.scroll_to_row(p.ep_cursor / g.cols);
+        p.ep_reveal = false;
+    }
+    p.ep_scroll = p.ep_scroll.clamp(0.0, g.max_scroll);
+
+    // 滚轮：指针在网格上时滚动剧集列表
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    let over_grid = pointer.map(|pt| g.grid.contains(pt)).unwrap_or(false);
+    if over_grid && g.max_scroll > 0.0 {
+        let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            p.ep_scroll = (p.ep_scroll - dy).clamp(0.0, g.max_scroll);
+        }
+    }
+
+    // 只取可见行的剧集名称（克隆少量字符串，避免与下面的可变借用冲突）
+    let row_h = g.row_h();
+    let first_row = ((p.ep_scroll / row_h).floor() as usize).min(g.rows_total - 1);
+    let last_row = ((((p.ep_scroll + g.grid_h) / row_h).floor() as usize) + 1).min(g.rows_total);
+    let ep_idx = p.ep_idx.min(n - 1);
+    let cursor = p.ep_cursor;
+    let kbd = p.ep_kbd;
+    let scroll = p.ep_scroll;
+    let cur_name = p
+        .sources
+        .get(p.src_idx)
+        .and_then(|s| s.episodes.get(ep_idx))
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    let mut chips: Vec<(usize, String)> = Vec::new();
+    if let Some(src) = p.sources.get(p.src_idx) {
+        let from = (first_row * g.cols).min(n);
+        let to = (last_row * g.cols).min(n);
+        for i in from..to {
+            let name = src.episodes.get(i).map(|e| e.name.trim().to_string()).unwrap_or_default();
+            let label = if name.is_empty() { format!("第{}集", i + 1) } else { name };
+            chips.push((i, label));
+        }
+    }
+
+    let mut intent: Option<EpIntent> = None;
+    let mut hover_chip = false;
+    egui::Area::new(egui::Id::new("rb_ep_panel"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(g.panel.min)
+        .movable(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let pnt = ui.painter().clone();
+            let panel = g.panel;
+            // 卡片
+            theme::soft_shadow(&pnt, panel, 16.0);
+            pnt.rect_filled(panel, Rounding::same(14.0), Color32::from_rgb(18, 22, 33));
+            pnt.rect_stroke(
+                panel,
+                Rounding::same(14.0),
+                Stroke::new(1.0_f32, Color32::from_rgb(54, 64, 86)),
+            );
+            ui.interact(panel, ui.id().with("ep_card"), egui::Sense::click());
+
+            // 头部：标题 + 当前集计数 / 当前集名，右侧上一集 / 下一集
+            let hx = panel.left() + EP_PAD;
+            pnt.text(
+                Pos2::new(hx, panel.top() + 13.0),
+                egui::Align2::LEFT_TOP,
+                "选集",
+                egui::FontId::proportional(16.0),
+                pal.text,
+            );
+            pnt.text(
+                Pos2::new(hx + 40.0, panel.top() + 16.5),
+                egui::Align2::LEFT_TOP,
+                &format!("第 {} / {} 集", ep_idx + 1, n),
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+            let nb_w = 80.0;
+            let nb_h = 30.0;
+            let nb_gap = 8.0;
+            let next_r = Rect::from_min_size(
+                Pos2::new(panel.right() - EP_PAD - nb_w, panel.top() + 13.0),
+                Vec2::new(nb_w, nb_h),
+            );
+            let prev_r = Rect::from_min_size(
+                Pos2::new(next_r.left() - nb_gap - nb_w, next_r.top()),
+                Vec2::new(nb_w, nb_h),
+            );
+            let name_w = (prev_r.left() - 10.0 - hx).max(60.0);
+            let sub = if cur_name.is_empty() {
+                format!("共 {} 集", n)
+            } else {
+                format!("正在播放：{}", cur_name)
+            };
+            pnt.text(
+                Pos2::new(hx, panel.top() + 38.0),
+                egui::Align2::LEFT_TOP,
+                &theme::truncate(&sub, name_w, 12.5),
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+            if ep_quick_btn(ui, &pnt, prev_r, "上一集", ep_idx > 0, ("ep_prev", 0)) {
+                intent = Some(EpIntent::Prev);
+            }
+            if ep_quick_btn(ui, &pnt, next_r, "下一集", ep_idx + 1 < n, ("ep_next", 0)) {
+                intent = Some(EpIntent::Next);
+            }
+            // 头部分隔线
+            pnt.line_segment(
+                [
+                    Pos2::new(panel.left() + EP_PAD, g.grid.top() - 10.0),
+                    Pos2::new(panel.right() - EP_PAD, g.grid.top() - 10.0),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgb(36, 43, 60)),
+            );
+
+            // 剧集网格（按网格裁剪，滚出的部分不画）
+            let gp = pnt.with_clip_rect(g.grid);
+            for (idx, label) in &chips {
+                let idx = *idx;
+                let r = g.chip_rect(idx, scroll);
+                if r.bottom() <= g.grid.top() || r.top() >= g.grid.bottom() {
+                    continue;
+                }
+                let vis = r.intersect(g.grid);
+                let resp = theme::hit(ui, vis, ("ep_chip", idx));
+                let hov = resp.hovered();
+                if hov {
+                    hover_chip = true;
+                }
+                let active = idx == ep_idx;
+                let ring = kbd && idx == cursor;
+                let (fill, tc, border, bw) = if active {
+                    (
+                        if hov { theme::mix(pal.accent_deep, pal.accent, 0.16) } else { pal.accent_deep },
+                        pal.accent_soft,
+                        if ring { pal.accent } else { pal.accent_deep },
+                        if ring { 2.0_f32 } else { 1.0_f32 },
+                    )
+                } else if ring {
+                    (pal.card_hi, pal.text, pal.accent, 2.0_f32)
+                } else if hov {
+                    (pal.card_hi, pal.text, theme::mix(pal.line, pal.accent, 0.55), 1.0_f32)
+                } else {
+                    (Color32::from_rgb(24, 29, 44), pal.btn_text, Color32::from_rgb(42, 50, 68), 1.0_f32)
+                };
+                gp.rect_filled(r, Rounding::same(8.0), fill);
+                gp.rect_stroke(r, Rounding::same(8.0), Stroke::new(bw, border));
+                gp.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &theme::truncate(label, g.chip_w - 12.0, 13.0),
+                    egui::FontId::proportional(13.0),
+                    tc,
+                );
+                if resp.clicked() {
+                    intent = Some(EpIntent::Pick(idx));
+                }
+            }
+            // 滚动条（仅当一屏放不下时出现）
+            if g.max_scroll > 0.0 {
+                let track = Rect::from_min_max(
+                    Pos2::new(panel.right() - 9.0, g.grid.top()),
+                    Pos2::new(panel.right() - 5.0, g.grid.bottom()),
+                );
+                pnt.rect_filled(track, Rounding::same(2.0), Color32::from_rgb(30, 36, 52));
+                let thumb_h = (g.grid_h * g.grid_h / g.content_h).clamp(28.0, g.grid_h);
+                let ty = g.grid.top() + (scroll / g.max_scroll) * (g.grid_h - thumb_h);
+                let thumb = Rect::from_min_size(Pos2::new(track.left(), ty), Vec2::new(track.width(), thumb_h));
+                pnt.rect_filled(thumb, Rounding::same(2.0), Color32::from_rgb(86, 100, 136));
+            }
+
+            // 底部提示
+            let hint = if g.max_scroll > 0.0 {
+                "滚轮滚动列表 · 点击剧集切换 · PgUp / PgDn 上一集 / 下一集"
+            } else {
+                "点击剧集切换 · PgUp / PgDn 上一集 / 下一集"
+            };
+            pnt.text(
+                Pos2::new(panel.left() + EP_PAD, g.grid.bottom() + 12.5),
+                egui::Align2::LEFT_TOP,
+                hint,
+                egui::FontId::proportional(11.5),
+                pal.faint,
+            );
+        });
+    // 鼠标移到某个剧集上后，键盘光标环隐藏（回到鼠标模式）
+    if hover_chip {
+        p.ep_kbd = false;
+    }
+    intent
 }
 
 fn fmt_time(sec: f64) -> String {
@@ -1027,14 +1591,20 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         /// 投屏中是否允许拖动进度（老设备兼容 + 中继在跑时可拖动）
         cast_seekable: bool,
         btn_list: Vec<(PlayerBtn, String, bool)>,
+        /// 当前线路的剧集总数（选集浮窗用）
+        ep_total: usize,
     }
     let snap = {
         let Some(p) = app.player.as_ref() else { return None };
-        let mut btns = btn_list(p.kind, p.sources.len(), parse_total);
+        let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+        let mut btns = btn_list(p.kind, p.sources.len(), parse_total, ep_total);
         for b in btns.iter_mut() {
             match b.0 {
                 PlayerBtn::PlayPause => {
                     b.1 = if p.paused { "播放".to_string() } else { "暂停".to_string() };
+                }
+                PlayerBtn::Episodes => {
+                    b.1 = ep_btn_label(p.ep_idx, ep_total);
                 }
                 PlayerBtn::Cast => {
                     b.1 = if cast_name.is_some() { "投屏中".to_string() } else { "投屏".to_string() };
@@ -1045,7 +1615,6 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 _ => {}
             }
         }
-        let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
         let ep_name = p
             .sources
             .get(p.src_idx)
@@ -1100,6 +1669,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             cast_seekable: cast_name.is_some() && app.cast.compat && relay_status.is_some(),
             cast_relay: relay_status.clone(),
             btn_list: btns,
+            ep_total,
         }
     };
 
@@ -1110,9 +1680,15 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
     let cursor_pt = app.fs_cursor.map(|(x, y)| (x as f32 / ppp, y as f32 / ppp));
     let near_bottom = cursor_pt.map(|(_, y)| y > screen.bottom() - 120.0).unwrap_or(false);
     let playing = matches!(snap.status, PlayStatus::Playing) && !snap.paused && !snap.casting;
+    let ep_was_open = app
+        .player
+        .as_ref()
+        .map(|p| p.kind == PlayerKind::Vod && (p.ep_pinned || p.ep_hover_until.is_some()))
+        .unwrap_or(false);
     let show_ctrl = !fullscreen
         || !playing
         || app.cast.open
+        || ep_was_open
         || app.toast_visible()
         || snap.btn_focus
         || pointer_down
@@ -1133,6 +1709,75 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         Pos2::new(screen.right(), (screen.bottom() - bar_h).max(screen.top() + 10.0)),
     );
 
+    // 控制条按钮矩形（与绘制共用）：用来判断鼠标是否停在「选集」按钮上，以及浮窗锚点
+    let btn_rects = if bar_h > 0.0 {
+        layout_player_buttons(screen, fullscreen, bar_top, &snap.btn_list)
+    } else {
+        Vec::new()
+    };
+    let ep_btn_rect = snap
+        .btn_list
+        .iter()
+        .position(|b| b.0 == PlayerBtn::Episodes)
+        .and_then(|i| btn_rects.get(i).copied());
+    let ep_geom = match (snap.kind, ep_btn_rect) {
+        (PlayerKind::Vod, Some(br)) if snap.ep_total > 1 => {
+            Some(ep_panel_geom(screen, bar_top, br, snap.ep_total))
+        }
+        _ => None,
+    };
+
+    // 选集浮窗的展开状态：悬停在按钮上或浮窗上即展开（离开后保留一小段宽限时间），点击则固定 / 收起
+    {
+        let now = Instant::now();
+        // 用每帧轮询的系统光标位置（换算成逻辑像素），而不是 egui 指针事件：
+        // 画面区被 mpv 子窗口盖住时鼠标在画面上移动，主窗口收不到移动消息，egui 的指针位置会停在旧坐标
+        let pointer = app
+            .fs_cursor
+            .map(|(x, y)| Pos2::new(x as f32 / ppp, y as f32 / ppp));
+        let over_btn = ep_btn_rect
+            .map(|r| r.contains(pointer.unwrap_or(Pos2::new(-9999.0, -9999.0))))
+            .unwrap_or(false);
+        let over_panel = ep_was_open
+            && pointer
+                .zip(ep_geom.as_ref())
+                .map(|(pt, g)| g.panel.contains(pt))
+                .unwrap_or(false);
+        if let Some(p) = app.player.as_mut() {
+            if p.kind != PlayerKind::Vod {
+                p.ep_pinned = false;
+                p.ep_hover_until = None;
+                p.ep_hover_off = false;
+            } else {
+                // 指针离开按钮后解除「刚关闭不立即重开」的抑制
+                if p.ep_hover_off && !over_btn {
+                    p.ep_hover_off = false;
+                }
+                if !p.ep_pinned {
+                    let opening = (over_btn && !p.ep_hover_off) || (ep_was_open && over_panel);
+                    if opening {
+                        if !ep_was_open {
+                            // 刚从悬停展开：光标回到当前集，状态栏滚到当前集
+                            p.ep_cursor = p.ep_idx;
+                            p.ep_reveal = true;
+                            p.ep_kbd = false;
+                        }
+                        p.ep_hover_until = Some(now + EP_HOVER_GRACE);
+                    } else if let Some(t) = p.ep_hover_until {
+                        if now >= t {
+                            p.ep_hover_until = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ep_open = app
+        .player
+        .as_ref()
+        .map(|p| p.kind == PlayerKind::Vod && (p.ep_pinned || p.ep_hover_until.is_some()))
+        .unwrap_or(false);
+
     // 同步 mpv 子窗口的位置与可见性（投屏中由电视播放，本机不显示视频子窗口）
     if let Some(h) = app.video_hwnd {
         let px = (
@@ -1145,10 +1790,11 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         {
             use windows_sys::Win32::Foundation::HWND;
             let hw = h as HWND;
-            // 投屏面板打开时也要隐藏视频子窗口：mpv 子 HWND 永远盖在 egui 画布之上，
+            // 投屏面板 / 选集浮窗打开时也要隐藏视频子窗口：mpv 子 HWND 永远盖在 egui 画布之上，
             // 不隐藏的话面板会被视频画面挡住（只在 egui 层画了遮罩和面板）
             let want_visible = !snap.casting
                 && !app.cast.open
+                && !ep_open
                 && matches!(snap.status, PlayStatus::Starting | PlayStatus::Playing);
             if want_visible {
                 if px != app.video_rect_px {
@@ -1167,6 +1813,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
     }
 
     let mut clicked: Option<PlayerBtn> = None;
+    let mut ep_clicked = false;
     egui::Area::new(egui::Id::new("tvbox_player_ui"))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::ZERO)
@@ -1216,45 +1863,28 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                     );
                 }
 
-                // 右侧按钮（字号统一 15，全屏控制条略矮）
-                let btns_cy = if fullscreen { bar.top() + 46.0 } else { bar.top() + 44.0 };
-                let bh = if fullscreen { 34.0 } else { 42.0 };
-                let time_w = 140.0;
-                let btn_area = if fullscreen {
-                    Rect::from_min_max(
-                        Pos2::new(bar.left() + left_pad + left_w, btns_cy - bh / 2.0),
-                        Pos2::new(bar.right() - 22.0 - time_w, btns_cy + bh / 2.0),
-                    )
-                } else {
-                    Rect::from_min_max(
-                        Pos2::new(bar.left() + left_w, btns_cy - bh / 2.0 - 2.0),
-                        Pos2::new(bar.right() - 16.0, btns_cy + bh / 2.0 + 2.0),
-                    )
-                };
-                let n = snap.btn_list.len();
-                let widths: Vec<f32> = snap
-                    .btn_list
-                    .iter()
-                    .map(|(_, l, _)| {
-                        let tw: f32 = l.chars().map(|c| if c.is_ascii() { 8.0 } else { 15.0 }).sum();
-                        (tw + if fullscreen { 22.0 } else { 30.0 })
-                            .clamp(if fullscreen { 48.0 } else { 56.0 }, if fullscreen { 118.0 } else { 132.0 })
-                    })
-                    .collect();
-                let gap = if fullscreen { 8.0 } else { 10.0 };
-                let total: f32 = widths.iter().sum::<f32>() + gap * (n.saturating_sub(1)) as f32;
-                let scale = (btn_area.width() / total.max(1.0)).min(1.0);
-                let mut x = btn_area.center().x - total * scale / 2.0;
+                // 右侧按钮（字号统一 15，全屏控制条略矮）；矩形由 layout_player_buttons 预先算好
                 for (i, (btn, label, primary)) in snap.btn_list.iter().enumerate() {
-                    let w = widths[i] * scale;
-                    let rect = Rect::from_min_size(Pos2::new(x, btns_cy - bh / 2.0), Vec2::new(w, bh));
+                    let Some(rect) = btn_rects.get(i).copied() else { continue };
                     let resp = theme::hit(ui, rect, ("pbtn", i));
                     let focused = snap.btn_focus && snap.btn_idx == i;
-                    theme::draw_button_with(&p, &pal, rect, focused, resp.hovered(), label, *primary);
+                    let active = *btn == PlayerBtn::Episodes && ep_open;
+                    theme::draw_button_with(
+                        &p,
+                        &pal,
+                        rect,
+                        focused,
+                        resp.hovered() || active,
+                        label,
+                        *primary,
+                    );
                     if resp.clicked() {
-                        clicked = Some(*btn);
+                        if *btn == PlayerBtn::Episodes {
+                            ep_clicked = true;
+                        } else {
+                            clicked = Some(*btn);
+                        }
                     }
-                    x += w + gap;
                 }
 
                 // 进度条（可点击 / 拖动跳转） + 时间
@@ -1372,7 +2002,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 };
                 if fullscreen {
                     p.text(
-                        Pos2::new(screen.right() - 22.0, btns_cy),
+                        Pos2::new(screen.right() - 22.0, bar.top() + 46.0),
                         egui::Align2::RIGHT_CENTER,
                         &tlabel,
                         egui::FontId::proportional(13.5),
@@ -1500,6 +2130,48 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 }
             }
         });
+
+    // 「选集」按钮被点击：悬停展开态 → 固定展开；已固定 → 收起
+    if ep_clicked {
+        ep_toggle(app);
+    }
+    let ep_open_after = ep_open
+        && app
+            .player
+            .as_ref()
+            .map(|p| p.ep_pinned || p.ep_hover_until.is_some())
+            .unwrap_or(false);
+
+    // 选集浮窗（独立前景层，盖在控制条上方，视频子窗口已临时隐藏）
+    if ep_open_after {
+        let mut ep_intent: Option<EpIntent> = None;
+        if let (Some(g), Some(p)) = (ep_geom.as_ref(), app.player.as_mut()) {
+            ep_intent = draw_ep_panel(ctx, screen, g, p);
+        }
+        match ep_intent {
+            Some(EpIntent::Pick(i)) => ep_pick(app, i),
+            Some(EpIntent::Prev) => ep_step(app, -1),
+            Some(EpIntent::Next) => ep_step(app, 1),
+            None if !ep_clicked => {
+                // 在浮窗和「选集」按钮之外的任何按下都收起浮窗（含固定展开态）；点空白处即可关闭
+                let press = ctx.input(|i| {
+                    if i.pointer.any_pressed() {
+                        i.pointer.latest_pos()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(pt) = press {
+                    let in_panel = ep_geom.as_ref().map(|g| g.panel.contains(pt)).unwrap_or(false);
+                    let in_btn = ep_btn_rect.map(|r| r.contains(pt)).unwrap_or(false);
+                    if !in_panel && !in_btn {
+                        ep_close(app);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     // 投屏面板（独立前景层，盖在播放器之上）
     if let Some(cs) = &cast_snap {
@@ -1844,4 +2516,118 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             );
         });
     intent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))
+    }
+
+    #[test]
+    fn ep_panel_anchors_above_bar_and_clamps_inside_screen() {
+        let sc = screen();
+        let bar_top = 628.0;
+        // 选集按钮在控制条靠右：浮窗仍不能超出屏幕右边界
+        let anchor = Rect::from_min_size(Pos2::new(1240.0, bar_top + 23.0), Vec2::new(110.0, 42.0));
+        let g = ep_panel_geom(sc, bar_top, anchor, 24);
+        assert_eq!(g.panel.right(), sc.right() - 16.0);
+        assert_eq!(g.panel.bottom(), bar_top - 10.0);
+        assert!(g.panel.left() >= sc.left() + 16.0);
+        assert_eq!(g.rows_total, 4);
+        assert_eq!(g.max_scroll, 0.0);
+        // 24 集一屏放得下：4 行 * 36 + 3 * 8 = 168
+        assert!((g.grid_h - 168.0).abs() < 0.01);
+        // 锚点在最左侧：浮窗贴屏幕左边界而不出界
+        let anchor_l = Rect::from_min_size(Pos2::new(10.0, bar_top + 23.0), Vec2::new(100.0, 42.0));
+        let gl = ep_panel_geom(sc, bar_top, anchor_l, 24);
+        assert_eq!(gl.panel.left(), sc.left() + 16.0);
+        // 第二行第二格的坐标按网格计算（与滚动偏移相加）
+        let chip = g.chip_rect(7, 0.0);
+        assert!((chip.left() - (g.grid.left() + g.chip_w + EP_GAP)).abs() < 0.01);
+        assert!((chip.top() - (g.grid.top() + EP_CHIP_H + EP_GAP)).abs() < 0.01);
+        let scrolled = g.chip_rect(7, 30.0);
+        assert!((chip.top() - scrolled.top() - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ep_panel_scrolls_only_when_rows_overflow() {
+        let sc = screen();
+        let bar_top = 628.0;
+        let anchor = Rect::from_min_size(Pos2::new(820.0, bar_top + 23.0), Vec2::new(110.0, 42.0));
+        let g = ep_panel_geom(sc, bar_top, anchor, 100);
+        assert_eq!(g.rows_total, 17);
+        // 100 集：最多显示 7 行（7*36 + 6*8 = 300），其余靠滚动
+        assert!((g.grid_h - 300.0).abs() < 0.01);
+        assert!(g.max_scroll > 0.0);
+        // 把第 60 集（第 10 行，从 0 数第 9 行）滚到视野中部，且不越界
+        let s = g.scroll_to_row(9);
+        assert!(s > 0.0 && s <= g.max_scroll);
+        let chip = g.chip_rect(59, s);
+        assert!(chip.top() >= g.grid.top() && chip.bottom() <= g.grid.bottom());
+        // 第一行与最后一行贴边不越界
+        assert_eq!(g.scroll_to_row(0), 0.0);
+        assert_eq!(g.scroll_to_row(g.rows_total - 1), g.max_scroll);
+        // 更矮的全屏（480 高、控制条 70）：按可用高度只显示 6 行，且浮窗不顶出屏幕
+        let short = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 480.0));
+        let gs = ep_panel_geom(short, 410.0, anchor, 100);
+        assert!((gs.grid_h - (6.0 * EP_CHIP_H + 5.0 * EP_GAP)).abs() < 0.01);
+        assert!(gs.panel.top() >= short.top() + 16.0 - 0.01);
+    }
+
+    #[test]
+    fn ep_cursor_moves_in_grid_and_clamps() {
+        // 24 集 6 列 4 行
+        assert_eq!(ep_move_cursor(0, 24, 1, 0, 6), 1);
+        assert_eq!(ep_move_cursor(0, 24, 0, 1, 6), 6);
+        assert_eq!(ep_move_cursor(0, 24, -1, 0, 6), 0);
+        assert_eq!(ep_move_cursor(0, 24, 0, -1, 6), 0);
+        assert_eq!(ep_move_cursor(5, 24, 1, 0, 6), 5);
+        assert_eq!(ep_move_cursor(23, 24, 1, 0, 6), 23);
+        // 末行不满（22 集：最后一行 4 格，索引 18..21）：从上一行第 6 列向下贴到末行末尾
+        assert_eq!(ep_move_cursor(17, 22, 0, 1, 6), 21);
+        assert_eq!(ep_move_cursor(21, 22, 1, 0, 6), 21);
+        assert_eq!(ep_move_cursor(21, 22, -1, 0, 6), 20);
+        // 空列表不 panic
+        assert_eq!(ep_move_cursor(0, 0, 1, 0, 6), 0);
+    }
+
+    #[test]
+    fn ep_button_label_shows_progress_and_caps_width() {
+        assert_eq!(ep_btn_label(0, 24), "选集 1/24");
+        assert_eq!(ep_btn_label(23, 24), "选集 24/24");
+        // 越界索引夹住
+        assert_eq!(ep_btn_label(99, 2), "选集 2/2");
+        // 超过 999 集只显示「选集」，不撑宽按钮
+        assert_eq!(ep_btn_label(3, 1200), "选集");
+    }
+
+    #[test]
+    fn vod_button_list_merges_prev_next_into_episodes() {
+        fn kinds(v: &[(PlayerBtn, String, bool)]) -> Vec<PlayerBtn> {
+            v.iter().map(|b| b.0).collect()
+        }
+        // 多集：出现「选集」，不再有独立的上一集 / 下一集按钮；选集排在 10 秒 » 之后
+        let v = btn_list(PlayerKind::Vod, 1, 0, 24);
+        let btns = kinds(&v);
+        assert!(btns.contains(&PlayerBtn::Episodes));
+        assert!(v.iter().all(|b| b.1 != "上一集" && b.1 != "下一集"));
+        assert_eq!(
+            &btns[..4],
+            &[
+                PlayerBtn::Rew,
+                PlayerBtn::PlayPause,
+                PlayerBtn::Fwd,
+                PlayerBtn::Episodes
+            ]
+        );
+        // 单集电影：不出现「选集」
+        let single = btn_list(PlayerKind::Vod, 1, 0, 1);
+        assert!(!kinds(&single).contains(&PlayerBtn::Episodes));
+        // 直播列表不变
+        let live = btn_list(PlayerKind::Live, 0, 0, 0);
+        assert!(kinds(&live).contains(&PlayerBtn::NextCh));
+    }
 }
