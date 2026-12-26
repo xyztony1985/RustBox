@@ -1582,10 +1582,13 @@ impl App {
         }
         let title = p.title.clone();
         let (ua, referer) = (p.ua.clone(), p.referer.clone());
-        let start_ms = if p.kind == player::PlayerKind::Vod {
-            Self::cast_start_ms(p.time, p.dur)
+        let (start_ms, intro_skipped) = if p.kind == player::PlayerKind::Vod && self.cast.compat {
+            // 老设备兼容投屏：从当前进度接着转；若还在片头内且本片设了片头偏移，直接从片头之后起转（v0.3.17）
+            player::cast_start_plan(self)
+        } else if p.kind == player::PlayerKind::Vod {
+            (Self::cast_start_ms(p.time, p.dur), None)
         } else {
-            0
+            (0, None)
         };
         // 记入「最近投屏」：下次打开投屏面板时这台设备排在最前（持久化到 native.json 的 cast_recent）
         note_cast_recent(&mut self.native.cast_recent, &cast_dev_key(&dev), CAST_RECENT_CAP);
@@ -1597,6 +1600,12 @@ impl App {
         self.cast.err.clear();
         if self.cast.compat {
             // 老设备兼容：后台探测片源并启动中继，从当前播放位置开始转（完成前界面保持响应，设备行显示「连接中…」）
+            if let Some(sec) = intro_skipped {
+                if let Some(p) = self.player.as_mut() {
+                    p.skip_intro_done = true;
+                }
+                self.toast(format!("已自动跳过片头 {}", player::fmt_mark_time(sec)));
+            }
             self.spawn_cast_relay(dev, title, url, ua, referer, start_ms);
             return;
         }
@@ -1665,12 +1674,24 @@ impl App {
     }
 
     /// 正在投屏时，把新片源（换集 / 换线路 / 换台 / 自动连播）同步到设备；返回是否已交给投屏。
+    /// v0.3.17：老设备兼容投屏时同样套用自动跳片头——新一集中继直接从片头之后起转。
     pub fn cast_play_remote(&mut self, url: &str, title: &str) -> bool {
         self.cast.resume_tries = 0;
         self.cast.resume_since = None;
         self.cast.resume_at = None;
         self.cast.resume_failed = false;
-        self.cast_play_at(url, title, 0)
+        let (start_ms, intro_skipped) = if self.cast.compat {
+            player::cast_start_plan(self)
+        } else {
+            (0, None)
+        };
+        if let Some(sec) = intro_skipped {
+            if let Some(p) = self.player.as_mut() {
+                p.skip_intro_done = true;
+            }
+            self.toast(format!("已自动跳过片头 {}", player::fmt_mark_time(sec)));
+        }
+        self.cast_play_at(url, title, start_ms)
     }
 
     /// 以片源起点 `start_ms` 投屏给当前设备（老设备兼容模式下据此重建中继）；返回是否已交给投屏。

@@ -1345,7 +1345,7 @@ fn skip_mark_key(p: &PlayerState) -> Option<String> {
     Some(format!("{}|{}", p.site_key, p.detail_id))
 }
 
-fn fmt_mark_time(sec: f64) -> String {
+pub(crate) fn fmt_mark_time(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
@@ -1572,9 +1572,47 @@ pub(crate) fn skip_action(
     SkipAct::None
 }
 
-/// 按本片的片头 / 片尾偏移与当前播放位置执行一次自动跳过（每帧轮询时间后调用；投屏中由电视播放，不干预）。
+/// 投屏起点的「跳片头」判定（纯函数，v0.3.17）：老设备兼容投屏起转 / 投屏中换集时用。
+/// 本片有片头偏移（`intro > 0`）、当前还在片头内（`pos < intro`）、本集尚未自动跳过一次（`!intro_done`），
+/// 且总时长足够（未知视为可跳——投屏换集时还没拿到新一集时长；已知时必须 `dur > intro + 5`，避免把短片段整段跳掉）→ 返回片头偏移秒数。
+pub(crate) fn cast_intro_start(pos: f64, dur: f64, intro: f64, intro_done: bool) -> Option<f64> {
+    if !pos.is_finite() || pos < 0.0 || !intro.is_finite() || intro <= 0.0 || intro_done {
+        return None;
+    }
+    if pos >= intro {
+        return None;
+    }
+    if dur.is_finite() && dur > 0.0 && dur <= intro + 5.0 {
+        return None;
+    }
+    Some(intro)
+}
+
+/// 老设备兼容投屏的起点规划（v0.3.17）：返回 (中继起转毫秒, 被自动跳过的片头秒数)。
+/// - 平时沿用「接着当前进度」的 `App::cast_start_ms` 规则（<2 秒从头、夹到 时长 - 1 秒）；
+/// - 本片设了片头偏移且当前还在片头内（例如投屏中自动连播到下一集、换线路后从头起播）→ 直接从中继起点跳到片头之后。
+pub(crate) fn cast_start_plan(app: &App) -> (i64, Option<f64>) {
+    let Some(p) = app.player.as_ref() else { return (0, None) };
+    if p.kind != PlayerKind::Vod {
+        return (0, None);
+    }
+    if let Some(mark) = skip_mark_key(p).and_then(|k| app.native.skip_marks.get(&k)) {
+        if let Some(intro) =
+            cast_intro_start(p.time, p.dur, mark.intro.unwrap_or(0.0), p.skip_intro_done)
+        {
+            return (((intro * 1000.0).round() as i64).max(0), Some(intro));
+        }
+    }
+    (App::cast_start_ms(p.time, p.dur), None)
+}
+
+/// 按本片的片头 / 片尾偏移与当前播放位置执行一次自动跳过（每帧轮询时间后调用）。
+/// 投屏中（v0.3.17）：老设备兼容投屏（本机中继在跑、电视已连上）同样生效——
+/// 按电视播放位置估算值（`cast_watch_pos`）判定，片头以「中继从片头之后重建」实现，片尾切下一集；
+/// 普通投屏由电视直接拉片源地址，本机既不知道电视进度也无法让它跳转，不参与自动跳过。
 fn apply_auto_skip(app: &mut App) {
-    if app.cast.active.is_some() {
+    let casting = app.cast.active.is_some();
+    if casting && !(app.cast.compat && app.cast.relay.is_some() && app.cast.pos_t0.is_some()) {
         return;
     }
     let Some((act, _intro, outro)) = ({
@@ -1594,8 +1632,11 @@ fn apply_auto_skip(app: &mut App) {
             .get(p.src_idx)
             .map(|s| p.ep_idx + 1 < s.episodes.len())
             .unwrap_or(false);
+        // 投屏中按「电视大致播到的位置」判定（中继起点 + 电视连上后经过的时间）：
+        // 兼容投屏时 p.time 是中继已转出的媒体时间，比电视超前，不能拿来判片尾
+        let pos = if casting { app.cast_watch_pos() } else { p.time };
         let act = skip_action(
-            p.time,
+            pos,
             p.dur,
             intro,
             p.skip_intro_done,
@@ -1613,7 +1654,12 @@ fn apply_auto_skip(app: &mut App) {
             if let Some(p) = app.player.as_mut() {
                 p.skip_intro_done = true;
             }
-            seek_abs(app, sec);
+            if casting {
+                // 老设备兼容投屏：中继以片头之后为起点重建，电视重新从该处接着播
+                cast_seek_to(app, sec);
+            } else {
+                seek_abs(app, sec);
+            }
             app.toast(format!("已自动跳过片头 {}", fmt_mark_time(sec)));
         }
         SkipAct::NextEp => {
@@ -3792,6 +3838,25 @@ mod tests {
         assert_eq!(skip_action(0.0, 20.0, intro, false, outro, false, true), SkipAct::SeekTo(3.2));
         assert_eq!(skip_action(3.2, 20.0, intro, true, outro, false, true), SkipAct::None);
         assert_eq!(skip_action(14.6, 20.0, intro, true, outro, false, true), SkipAct::NextEp);
+    }
+
+    #[test]
+    fn cast_intro_start_only_skips_when_inside_intro_and_not_done() {
+        // 片头内、时长足够 → 跳过片头（从片头之后起转）
+        assert_eq!(cast_intro_start(0.0, 20.0, 3.0, false), Some(3.0));
+        assert_eq!(cast_intro_start(1.5, 20.0, 3.0, false), Some(3.0));
+        // 已在片头之后 → 不跳
+        assert_eq!(cast_intro_start(3.0, 20.0, 3.0, false), None);
+        assert_eq!(cast_intro_start(8.0, 20.0, 3.0, false), None);
+        // 本集已自动跳过一次 → 不再跳
+        assert_eq!(cast_intro_start(0.0, 20.0, 3.0, true), None);
+        // 未设片头 / 非法位置 → 不跳
+        assert_eq!(cast_intro_start(0.0, 20.0, 0.0, false), None);
+        assert_eq!(cast_intro_start(-1.0, 20.0, 3.0, false), None);
+        assert_eq!(cast_intro_start(f64::NAN, 20.0, 3.0, false), None);
+        // 太短的片子（总时长 ≤ 片头 + 5 秒）不跳；时长未知（投屏换集还没拿到新一集时长）则允许跳
+        assert_eq!(cast_intro_start(0.0, 8.0, 3.0, false), None);
+        assert_eq!(cast_intro_start(0.0, 0.0, 3.0, false), Some(3.0));
     }
 
     #[test]
