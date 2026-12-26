@@ -1869,6 +1869,39 @@ fn fmt_hz(hz: i64) -> String {
     }
 }
 
+/// 信息卡片里的地址行（标签 + 地址 + 最多折行数，v0.3.16）：
+/// - `播放地址`：片源地址（优先解析后的最终地址，没有则原始地址，都没有给占位说明）；
+/// - `转码地址`：仅老设备兼容投屏中且中继已启动时出现——本机转码 / 封装的 MPEG-TS 中继地址
+///   （`http://<本机 IP>:<端口>/cast/<token>.ts`，即真正下发给电视的地址；普通投屏电视直接拉片源地址，不另列）；
+/// - `原始地址`：与解析后地址不同时另列。
+pub(crate) fn info_url_rows(
+    resolved: &str,
+    raw_url: &str,
+    cast_url: Option<&str>,
+) -> Vec<(&'static str, String, usize)> {
+    let resolved_t = resolved.trim();
+    let raw_t = raw_url.trim();
+    let play_url = if !resolved_t.is_empty() {
+        resolved_t.to_string()
+    } else if !raw_t.is_empty() {
+        raw_t.to_string()
+    } else {
+        "（尚未解析出播放地址）".to_string()
+    };
+    let mut rows: Vec<(&'static str, String, usize)> = vec![("播放地址", play_url, 3)];
+    if let Some(u) = cast_url {
+        let u = u.trim();
+        if !u.is_empty() {
+            rows.push(("转码地址", u.to_string(), 2));
+        }
+    }
+    // 原始地址：只在解析出最终地址、且与原始地址不同时另列（没有最终地址时播放地址本身就是原始地址）
+    if !resolved_t.is_empty() && !raw_t.is_empty() && raw_t != resolved_t {
+        rows.push(("原始地址", raw_t.to_string(), 2));
+    }
+    rows
+}
+
 /// 信息卡片里的技术信息行（标签 + 值）：视频编码、画面、音频编码、解码方式、码率。
 /// 投屏中本机不解码：只给一行说明（标题 / 地址仍由卡片头部与地址块展示）。
 pub(crate) fn info_tech_rows(info: &MediaInfo, casting: bool) -> Vec<(&'static str, String)> {
@@ -2638,17 +2671,13 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     let info_center = info_btn_center(screen, fullscreen, base_bar_top);
     let info_rect = Rect::from_center_size(info_center, Vec2::splat(INFO_BTN_R * 2.0));
     let info_tech = info_tech_rows(&snap.info, snap.casting);
-    let play_url = if !snap.resolved.trim().is_empty() {
-        snap.resolved.clone()
-    } else if !snap.raw_url.trim().is_empty() {
-        snap.raw_url.clone()
-    } else {
-        "（尚未解析出播放地址）".to_string()
-    };
-    let mut info_url_src: Vec<(&'static str, String, usize)> = vec![("播放地址", play_url, 3)];
-    if !snap.raw_url.trim().is_empty() && snap.raw_url != snap.resolved {
-        info_url_src.push(("原始地址", snap.raw_url.clone(), 2));
-    }
+    // 地址行（v0.3.16）：投屏中若启用老设备兼容中继，额外列出「转码地址」（下发给电视的中继地址）
+    let cast_url = snap
+        .cast_relay
+        .as_ref()
+        .map(|r| r.url.clone())
+        .filter(|u| !u.trim().is_empty());
+    let info_url_src = info_url_rows(&snap.resolved, &snap.raw_url, cast_url.as_deref());
     let info_card_w = INFO_CARD_W.min((screen.width() - 32.0).max(240.0));
     let url_chars = (((info_card_w - INFO_PAD * 2.0 - INFO_LABEL_W) / 6.9).floor() as usize).max(16);
     let info_urls: Vec<(&'static str, Vec<String>)> = info_url_src
@@ -3877,6 +3906,41 @@ mod tests {
         let nr = info_card_rect(narrow, Pos2::new(380.0, 260.0), 250.0, 140.0);
         assert!(nr.width() <= 400.0 - 32.0 + 0.01);
         assert!(nr.left() >= 12.0 - 0.01 && nr.right() <= narrow.right() - 12.0 + 0.01);
+    }
+
+    #[test]
+    fn info_url_rows_lists_source_and_cast_relay_addresses() {
+        // 本机播放（或普通投屏，无中继）：只有播放地址
+        let rows = info_url_rows("http://cdn.example.com/a.mp4", "http://cdn.example.com/a.mp4", None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "播放地址");
+        assert_eq!(rows[0].1, "http://cdn.example.com/a.mp4");
+        assert_eq!(rows[0].2, 3);
+        // 解析后与原始地址不同：追加「原始地址」（最多 2 行）
+        let rows = info_url_rows("http://cdn.example.com/a.mp4", "http://site.example.com/play?id=1", None);
+        let labels: Vec<&str> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(labels, vec!["播放地址", "原始地址"]);
+        assert_eq!(rows[1].1, "http://site.example.com/play?id=1");
+        assert_eq!(rows[1].2, 2);
+        // 老设备兼容投屏中继运行：在播放地址与原始地址之间加「转码地址」（下发给电视的中继地址）
+        let relay = "http://192.168.1.20:54321/cast/7e06ec17e6661fa9.ts";
+        let rows = info_url_rows("http://cdn.example.com/a.mp4", "http://site.example.com/play?id=1", Some(relay));
+        let labels: Vec<&str> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(labels, vec!["播放地址", "转码地址", "原始地址"]);
+        assert_eq!(rows[1].1, relay);
+        assert_eq!(rows[1].2, 2);
+        // 中继地址为空 / 全空白：不出现「转码地址」行；首尾空白会被去掉
+        let rows = info_url_rows("http://cdn/a.mp4", "http://cdn/a.mp4", Some("   "));
+        assert_eq!(rows.len(), 1);
+        let rows = info_url_rows("http://cdn/a.mp4", "http://cdn/a.mp4", Some("  http://10.0.0.2:8080/cast/t.ts  "));
+        assert_eq!(rows[1].0, "转码地址");
+        assert_eq!(rows[1].1, "http://10.0.0.2:8080/cast/t.ts");
+        // 还没解析出地址：播放地址给占位说明；只有原始地址时用原始地址
+        let rows = info_url_rows("", "", None);
+        assert_eq!(rows[0].1, "（尚未解析出播放地址）");
+        let rows = info_url_rows("  ", "http://raw/x.m3u8", None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "http://raw/x.m3u8");
     }
 
     #[test]
