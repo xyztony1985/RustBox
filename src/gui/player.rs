@@ -1307,6 +1307,14 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                     }
                 }
                 let hovered = sresp.as_ref().map(|r| r.hovered()).unwrap_or(false);
+                // 悬停进度条：按光标 x 换算预览比例（鼠标移到哪就显示该位置的时间点）
+                let hover_frac: Option<f32> = if hovered && can_seek {
+                    ui.input(|i| i.pointer.hover_pos()).map(|pos| {
+                        ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0)
+                    })
+                } else {
+                    None
+                };
                 let frac = drag_frac.unwrap_or(if dur > 0.0 {
                     (snap.time / dur).clamp(0.0, 1.0) as f32
                 } else {
@@ -1330,25 +1338,30 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                         if dragging || hovered { 7.5 } else { 5.5 },
                         pal.accent,
                     );
-                    if dragging && !fullscreen {
-                        // 拖动中在拖柄上方显示目标时间（必须画在控制条区域内：视频子窗口是独立 HWND，会遮住控制条上方的画面区；
-                        // 全屏时控制条更矮，目标时间由右侧时间标签实时显示）
-                        let pv = fmt_time(frac as f64 * dur);
-                        let bx = knob_x.clamp(track.left() + 32.0, track.right() - 32.0);
-                        let bubble = Rect::from_center_size(Pos2::new(bx, cy - 25.0), Vec2::new(64.0, 24.0));
-                        p.rect_filled(bubble, Rounding::same(6.0), pal.toast_bg);
-                        p.rect_stroke(bubble, Rounding::same(6.0), Stroke::new(1.0, pal.accent));
-                        p.text(
-                            bubble.center(),
-                            egui::Align2::CENTER_CENTER,
-                            pv,
-                            egui::FontId::proportional(12.5),
-                            pal.text,
-                        );
+                    // 目标时间气泡：拖动中在拖柄上方；仅悬停时跟随光标所指位置（预览该位置的时间点）。
+                    // 必须画在控制条区域内：视频子窗口是独立 HWND，会遮住控制条上方的画面区；
+                    // 全屏控制条更矮，气泡改由右侧时间标签实时预览。
+                    if let Some(pf) = if dragging { Some(frac) } else { hover_frac } {
+                        if !fullscreen {
+                            let pv = fmt_time(pf as f64 * dur);
+                            let px = if dragging { knob_x } else { track.left() + track.width() * pf };
+                            let bx = px.clamp(track.left() + 32.0, track.right() - 32.0);
+                            let bubble = Rect::from_center_size(Pos2::new(bx, cy - 25.0), Vec2::new(64.0, 24.0));
+                            p.rect_filled(bubble, Rounding::same(6.0), pal.toast_bg);
+                            p.rect_stroke(bubble, Rounding::same(6.0), Stroke::new(1.0, pal.accent));
+                            p.text(
+                                bubble.center(),
+                                egui::Align2::CENTER_CENTER,
+                                pv,
+                                egui::FontId::proportional(12.5),
+                                pal.text,
+                            );
+                        }
                     }
                 }
+                let preview_frac = drag_frac.or(hover_frac);
                 let tlabel = if snap.kind == PlayerKind::Vod && dur > 0.0 {
-                    let t = drag_frac.map(|f| f as f64 * dur).unwrap_or(snap.time);
+                    let t = preview_frac.map(|f| f as f64 * dur).unwrap_or(snap.time);
                     format!("{} / {}", fmt_time(t), fmt_time(dur))
                 } else if snap.kind == PlayerKind::Live {
                     "直播".to_string()
@@ -1493,6 +1506,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 CastIntent::Scan => app.cast_scan(),
                 CastIntent::Connect(i) => {
                     if let Some(dev) = app.cast.devices.get(i).cloned() {
+                        // 点哪台就选中哪台：先更新选中项再连接（列表高亮与「连接中…」才会跟到被点的那一行）
+                        app.cast.sel = i;
                         app.cast_connect(dev);
                     }
                 }
@@ -1640,7 +1655,7 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                     let fill = if connected {
                         Color32::from_rgb(24, 50, 40)
                     } else if selected {
-                        Color32::from_rgb(30, 38, 57)
+                        Color32::from_rgb(32, 43, 68)
                     } else if hov {
                         Color32::from_rgb(25, 31, 47)
                     } else {
@@ -1651,13 +1666,15 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                         pal.accent
                     } else if connected {
                         Color32::from_rgb(48, 120, 92)
+                    } else if hov {
+                        Color32::from_rgb(62, 76, 108)
                     } else {
                         Color32::from_rgb(42, 50, 68)
                     };
                     p.rect_stroke(
                         r,
                         Rounding::same(10.0),
-                        Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+                        Stroke::new(if selected { 2.0 } else { 1.0 }, border),
                     );
                     // 左侧投屏图标
                     theme::icon_cast(&p, Pos2::new(r.left() + 24.0, r.center().y), 20.0, pal.accent);

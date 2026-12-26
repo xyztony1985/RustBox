@@ -3,6 +3,10 @@
 //! v0.3 起更名 RustBox：默认以原生窗口运行（egui 自绘界面 + libmpv 嵌入播放）；
 //! 加 `--web` 可回到 v0.1 的「本地 HTTP 服务 + 浏览器」模式，供局域网里的电视/手机访问。
 
+// release 构建为 Windows GUI 子系统：双击 exe 直接打开主界面，不再附带弹出的命令行窗口。
+//（调试构建与测试保持控制台子系统，便于看输出；从终端启动 release 版时由 attach_parent_console 接回父控制台）
+#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod cache;
 mod castrelay;
 mod cms;
@@ -138,7 +142,63 @@ async fn run_web(state: AppState, host: &str, port: u16) {
         .await;
 }
 
+/// release 版是 GUI 子系统（双击不弹命令行窗口）；从终端启动（`--web` / `--version` / `probe` 等）时
+/// 标准输出可能无效：附着父进程控制台并把 stdout / stderr 接到 CONOUT$，保证命令行输出可见。
+/// 双击启动没有父控制台 → AttachConsole 失败，静默返回。
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let valid = |h: HANDLE| !h.is_null() && h != INVALID_HANDLE_VALUE;
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        if valid(out) && valid(err) {
+            return; // 来自终端管道 / 重定向，或已带控制台
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let h = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if valid(h) {
+            if !valid(out) {
+                SetStdHandle(STD_OUTPUT_HANDLE, h);
+            }
+            if !valid(err) {
+                SetStdHandle(STD_ERROR_HANDLE, h);
+            }
+        }
+    }
+}
+
+/// 双击启动（没有命令行窗口）时，用弹窗告知致命错误，避免静默退出后用户不知所措。
+#[cfg(windows)]
+fn fatal_box(msg: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    let cap: Vec<u16> = "RustBox".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,tvbox=info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -194,6 +254,10 @@ fn main() {
         if let Err(e) = gui::run(rt, state, cli.data_dir.clone()) {
             eprintln!("原生界面启动失败: {e}");
             eprintln!("提示：可以改用 `rustbox --web` 以浏览器模式运行。");
+            #[cfg(windows)]
+            fatal_box(&format!(
+                "原生界面启动失败：{e}\n\n提示：可以改用 rustbox --web 以浏览器模式运行。"
+            ));
             std::process::exit(1);
         }
     }
