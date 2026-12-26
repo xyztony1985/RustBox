@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "axum",
  "clap",

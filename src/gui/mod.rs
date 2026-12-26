@@ -3228,34 +3228,13 @@ impl eframe::App for App {
             player::hide_video(self);
         }
 
-        // 标题栏图标按钮（v0.3.18）：播放界面以图标形式显示「投屏」「全屏」。
-        // 窗口模式下贴在系统标题栏上（图标覆盖窗）；全屏模式下没有系统标题栏（v0.3.19）：
-        // 鼠标移到屏幕顶部时显示自绘顶栏，图标覆盖窗同时出现在右上角（第二个图标变成「退出全屏」）
+        // 播放器关闭时收起所有独立浮窗（v0.3.26：投屏 / 全屏改为控制条文字按钮，标题栏图标不再使用）
         #[cfg(windows)]
-        {
-            let icon_visible = self.player.is_some() && (!self.fullscreen || self.fs_top_bar);
-            if let Some(h) = self.main_hwnd {
-                crate::win::sync_title_icons(
-                    h as windows_sys::Win32::Foundation::HWND,
-                    ctx,
-                    icon_visible,
-                    self.cast.active.is_some(),
-                    self.fullscreen,
-                );
-            }
-            if self.player.is_none() {
-                crate::win::hide_pause_badge();
-                crate::win::hide_info_card();
-                crate::win::hide_ep_panel();
-                crate::win::hide_mark_tip();
-            }
-            match crate::win::take_title_action() {
-                crate::win::TITLE_ACT_CAST => self.cast_open(),
-                crate::win::TITLE_ACT_FULLSCREEN => {
-                    player::set_fullscreen(self, ctx, !self.fullscreen)
-                }
-                _ => {}
-            }
+        if self.player.is_none() {
+            crate::win::hide_pause_badge();
+            crate::win::hide_info_card();
+            crate::win::hide_ep_panel();
+            crate::win::hide_menu_panel();
         }
 
         if let Some(a) = self.pending.take() {

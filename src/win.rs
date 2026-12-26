@@ -1,37 +1,35 @@
 //! Win32 小工具：在 egui 主窗口里创建一个用于承载 mpv 画面的子窗口，以及查找主窗口句柄。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
     COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
-use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, FrameRgn, GetDC, GetStockObject, GetTextExtentPoint32W, InvalidateRect,
+    EndPaint, FillRect, FrameRgn, GetDC, GetStockObject, InvalidateRect,
     IntersectClipRect, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, StretchDIBits, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
+    SetTextColor, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, FF_DONTCARE, NULL_BRUSH, NULL_PEN,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT, HDC,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT, HDC,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, RegisterClassW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, UpdateLayeredWindow, GWLP_WNDPROC, GWL_STYLE, IDC_ARROW, IDC_HAND,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEACTIVATE, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_SHOWWINDOW,
-    WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
+    RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    GWL_STYLE, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WNDPROC, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// `WM_MOUSELEAVE`（0x02A3）在 windows-sys 的 Win32_UI_Controls 模块里，未启用该特性，这里自定。
@@ -346,785 +344,12 @@ pub fn left_button_state() -> (bool, bool) {
     }
 }
 
-// ───────────────────────────── 标题栏图标按钮（v0.3.18） ─────────────────────────────
-// 播放界面的「投屏」「全屏」按钮以图标形式放进 Windows 原生标题栏：
-// 在标题栏位置覆盖一个不激活的弹出窗口（owner = 主窗口），只画这两个图标按钮；
-// 点击后通过原子变量 + egui 重绘请求通知主界面处理。
-// 为什么不用子窗口：Win32 子窗口会被裁剪在父窗口客户区内，画不到非客户区（标题栏）上。
-
-pub const TITLE_ACT_NONE: u8 = 0;
-pub const TITLE_ACT_CAST: u8 = 1;
-pub const TITLE_ACT_FULLSCREEN: u8 = 2;
-
 /// 全屏播放时「鼠标移到顶部才显示」的自绘标题栏高度（逻辑像素，与 player.rs 共用）。
 pub const FS_TOP_H: f32 = 48.0;
-/// 全屏标题栏里每个图标按钮的宽度（逻辑像素；v0.3.20 从 48 放大到 56，图标更醒目）。
-pub const FS_ICON_BTN: f32 = 56.0;
-/// 图标字形占按钮格高度的比例（v0.3.20 从 0.46 放大到 0.68，窗口标题栏与全屏顶栏共用）。
-const TITLE_ICON_SCALE: f32 = 0.68;
 
-/// 图标字形的像素边长：按所在条高换算，至少 8px（纯函数便于测试）。
-fn title_icon_px(bar_h: i32) -> i32 {
-    ((bar_h.max(1) as f32) * TITLE_ICON_SCALE).round().max(8.0) as i32
-}
-/// 全屏标题栏图标距窗口右边缘的间距（逻辑像素）。
-pub const FS_ICON_MARGIN: f32 = 12.0;
-
-static TITLE_ACTION: AtomicU8 = AtomicU8::new(TITLE_ACT_NONE);
-static TITLE_HWND: AtomicIsize = AtomicIsize::new(0);
-static TITLE_CAST_ON: AtomicBool = AtomicBool::new(false);
-static TITLE_FS: AtomicBool = AtomicBool::new(false);
-static TITLE_PPP: AtomicU32 = AtomicU32::new(0);
-static TITLE_HOVER: AtomicI32 = AtomicI32::new(-1);
-static TITLE_BTN_W: AtomicI32 = AtomicI32::new(0);
-static TITLE_PREV_PROC: AtomicIsize = AtomicIsize::new(0);
-static TITLE_MAIN: AtomicIsize = AtomicIsize::new(0);
-static TITLE_LAST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
-static TITLE_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
-
-/// 主界面处理标题栏图标点击：取出并清空待处理动作（`TITLE_ACT_*`）。
-pub fn take_title_action() -> u8 {
-    TITLE_ACTION.swap(TITLE_ACT_NONE, Ordering::SeqCst)
-}
-
-/// 每帧同步标题栏图标：`visible`（播放界面；窗口模式恒显示，全屏模式仅顶部标题栏显示时显示）、
-/// `cast_active`（投屏中图标高亮）、`fullscreen`（全屏模式：图标贴右上角、全屏图标画成「退出全屏」）。
-pub fn sync_title_icons(
-    main: HWND,
-    ctx: &eframe::egui::Context,
-    visible: bool,
-    cast_active: bool,
-    fullscreen: bool,
-) {
-    let _ = TITLE_CTX.set(ctx.clone());
-    unsafe {
-        let mut h = TITLE_HWND.load(Ordering::Relaxed) as HWND;
-        if h.is_null() {
-            if !visible {
-                return;
-            }
-            h = create_title_icons_window(main);
-            if h.is_null() {
-                return;
-            }
-            TITLE_HWND.store(h as isize, Ordering::Relaxed);
-        }
-        let fs_changed = TITLE_FS.swap(fullscreen, Ordering::Relaxed) != fullscreen;
-        TITLE_PPP.store(ctx.pixels_per_point().to_bits(), Ordering::Relaxed);
-        let cast_changed = TITLE_CAST_ON.swap(cast_active, Ordering::Relaxed) != cast_active;
-        if fs_changed || cast_changed {
-            // 状态变了：图标造型 / 高亮要重画，悬停提示的文案也可能变，先收起提示等鼠标重新悬停
-            TITLE_HOVER.store(-1, Ordering::Relaxed);
-            InvalidateRect(h, std::ptr::null(), 0);
-            title_tooltip_hide();
-        }
-        if visible {
-            if fs_changed || IsWindowVisible(h) == 0 {
-                // 重新显示 / 切换模式：按当前窗口位置重新摆一次
-                *TITLE_LAST_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
-            reposition_title_icons(main);
-            if IsWindowVisible(h) == 0 {
-                ShowWindow(h, SW_SHOWNOACTIVATE);
-                InvalidateRect(h, std::ptr::null(), 0);
-            }
-        } else if IsWindowVisible(h) != 0 || TITLE_TIP_HWND.load(Ordering::Relaxed) != 0 {
-            if IsWindowVisible(h) != 0 {
-                ShowWindow(h, SW_HIDE);
-            }
-            TITLE_HOVER.store(-1, Ordering::Relaxed);
-            title_tooltip_hide();
-        }
-    }
-}
-
-const TITLE_CLASS: &str = "RustBoxTitleIcons";
-
-unsafe fn create_title_icons_window(main: HWND) -> HWND {
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let cls: Vec<u16> = TITLE_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
-    // 注册窗口类（已注册时返回 0，忽略即可）
-    let wc = WNDCLASSW {
-        style: 0,
-        lpfnWndProc: Some(title_icons_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hinst,
-        hIcon: std::ptr::null_mut(),
-        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_HAND),
-        hbrBackground: std::ptr::null_mut(),
-        lpszMenuName: std::ptr::null(),
-        lpszClassName: cls.as_ptr(),
-    };
-    RegisterClassW(&wc);
-    let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        cls.as_ptr(),
-        std::ptr::null(),
-        WS_POPUP | WS_CLIPSIBLINGS,
-        0,
-        0,
-        10,
-        10,
-        main, // owner：永远压在 owner 之上、随 owner 最小化隐藏、不进 Alt-Tab
-        std::ptr::null_mut(),
-        hinst,
-        std::ptr::null(),
-    );
-    if hwnd.is_null() {
-        return std::ptr::null_mut();
-    }
-    TITLE_MAIN.store(main as isize, Ordering::Relaxed);
-    // 挂主窗口子类化：主窗口移动 / 缩放时同步挪动图标窗口（拖动过程中跟手）
-    if TITLE_PREV_PROC.load(Ordering::Relaxed) == 0 {
-        let prev = SetWindowLongPtrW(main, GWLP_WNDPROC, main_title_hook as usize as isize);
-        if prev != 0 {
-            TITLE_PREV_PROC.store(prev, Ordering::Relaxed);
-        }
-    }
-    hwnd
-}
-
-/// 主窗口子类化回调：只旁路监听位置 / 尺寸变化来挪图标窗口，其余一律转发原窗口过程。
-unsafe extern "system" fn main_title_hook(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let prev = TITLE_PREV_PROC.load(Ordering::Relaxed);
-    let prev_proc: WNDPROC = std::mem::transmute(prev);
-    let r = CallWindowProcW(prev_proc, hwnd, msg, wp, lp);
-    match msg {
-        WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_SHOWWINDOW => {
-            if TITLE_HWND.load(Ordering::Relaxed) != 0
-                && TITLE_PREV_PROC.load(Ordering::Relaxed) != 0
-            {
-                reposition_title_icons(hwnd);
-            }
-        }
-        _ => {}
-    }
-    r
-}
-
-/// 全屏模式下图标窗口的位置与大小（纯计算，便于测试）：贴屏幕右上角、占满自绘顶栏的高度。
-/// 宽 = 2 个图标格，高 = 顶栏高（`FS_TOP_H` 逻辑像素换算成物理像素）。
-fn fs_icon_rect(left: i32, top: i32, right: i32, ppp: f32) -> Option<(i32, i32, i32, i32)> {
-    let ppp = ppp.max(1.0);
-    let btn_h = (FS_TOP_H * ppp).round().max(24.0) as i32;
-    let btn_w = (FS_ICON_BTN * ppp).round().max(24.0) as i32;
-    let margin = (FS_ICON_MARGIN * ppp).round() as i32;
-    let total = btn_w * 2;
-    if right - left < total + margin * 2 {
-        return None;
-    }
-    Some((right - margin - total, top, total, btn_h))
-}
-
-/// 计算窗口模式标题栏图标窗口位置（纯函数，便于测试）：贴系统「最小化」按钮左侧。
-/// 系统标题栏三个按钮每个宽约为标题栏高的 1.4375 倍（Win10/11：32 高 ↔ 46 宽，随 DPI 等比缩放）。
-/// v0.3.23：最大化时窗口外框会比显示器工作区多出一圈不可见缩放边框，`DwmGetWindowAttribute`
-/// 的可见边界也因此凸出屏幕；直接用会把图标右推、压住系统三键，所以最大化时以显示器工作区为边界。
-pub(crate) fn title_icons_rect_for(
-    vis_left: i32,
-    vis_top: i32,
-    vis_right: i32,
-    client_top: i32,
-    maximized: bool,
-    work: Option<(i32, i32, i32, i32)>,
-) -> Option<(i32, i32, i32, i32)> {
-    let (left, top, right) = if maximized {
-        let w = work?;
-        (w.0, w.1, w.2)
-    } else {
-        (vis_left, vis_top, vis_right)
-    };
-    let cap_h = (client_top - top).max(20);
-    let sys_btn_w = ((cap_h as f32) * 1.4375).round() as i32;
-    let btn_w = ((cap_h as f32) * 1.5).round().max(24.0) as i32; // v0.3.20：格子从 1.25 倍加宽到 1.5 倍
-    let total = btn_w * 2;
-    let margin = ((cap_h as f32) * 0.156).round() as i32; // 与最小化按钮间留一点空隙
-    let x = right - sys_btn_w * 3 - total - margin;
-    if x < left + 8 {
-        return None; // 窗口太窄，放不下就不显示，避免盖住标题文字
-    }
-    Some((x, top, total, cap_h))
-}
-
-/// 计算标题栏图标窗口的位置与大小（物理像素）：
-/// 窗口模式贴在系统「最小化」按钮左侧；全屏模式贴屏幕右上角（配合自绘顶栏，v0.3.19）。
-unsafe fn title_overlay_rect(main: HWND) -> Option<(i32, i32, i32, i32)> {
-    let mut wr: RECT = std::mem::zeroed();
-    if GetWindowRect(main, &mut wr) == 0 {
-        return None;
-    }
-    if TITLE_FS.load(Ordering::Relaxed) {
-        let ppp = f32::from_bits(TITLE_PPP.load(Ordering::Relaxed));
-        let ppp = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
-        return fs_icon_rect(wr.left, wr.top, wr.right, ppp);
-    }
-    // 可见边界（去掉 Win10/11 不可见的缩放边框），拿不到则退回 GetWindowRect
-    let mut vis = wr;
-    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
-    let hr = DwmGetWindowAttribute(
-        main,
-        DWMWA_EXTENDED_FRAME_BOUNDS,
-        &mut vis as *mut RECT as *mut std::ffi::c_void,
-        std::mem::size_of::<RECT>() as u32,
-    );
-    if hr != 0 {
-        vis = wr;
-    }
-    let mut pt = POINT { x: 0, y: 0 };
-    if ClientToScreen(main, &mut pt) == 0 {
-        return None;
-    }
-    let maximized = IsZoomed(main) != 0;
-    let work = if maximized {
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        };
-        let mon = MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(mon, &mut mi) == 0 {
-            None
-        } else {
-            Some((mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom))
-        }
-    } else {
-        None
-    };
-    title_icons_rect_for(vis.left, vis.top, vis.right, pt.y, maximized, work)
-}
-
-unsafe fn reposition_title_icons(main: HWND) {
-    let h = TITLE_HWND.load(Ordering::Relaxed) as HWND;
-    if h.is_null() {
-        return;
-    }
-    if IsWindowVisible(h) == 0 {
-        return;
-    }
-    if IsIconic(main) != 0 {
-        ShowWindow(h, SW_HIDE);
-        title_tooltip_hide();
-        return;
-    }
-    let rect = title_overlay_rect(main);
-    {
-        let mut last = TITLE_LAST_RECT.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == rect {
-            return; // 位置没变：不必每帧 SetWindowPos
-        }
-        *last = rect;
-    }
-    if let Some((x, y, w, hh)) = rect {
-        TITLE_BTN_W.store((w / 2).max(1), Ordering::Relaxed);
-        SetWindowPos(
-            h,
-            std::ptr::null_mut(),
-            x,
-            y,
-            w,
-            hh,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-        );
-        // 悬停提示跟着图标走（拖动窗口时提示跟着挪）
-        let hover = TITLE_HOVER.load(Ordering::Relaxed);
-        if hover >= 0 {
-            let m = TITLE_MAIN.load(Ordering::Relaxed) as HWND;
-            if !m.is_null() {
-                title_tooltip_show(m, hover);
-            }
-        }
-    } else {
-        title_tooltip_hide();
-    }
-}
-
-unsafe extern "system" fn title_icons_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            paint_title_icons(hwnd);
-            0
-        }
-        WM_MOUSEMOVE => {
-            let x = (lp & 0xFFFF) as i16 as i32;
-            let bw = TITLE_BTN_W.load(Ordering::Relaxed).max(1);
-            let idx = (x / bw).clamp(0, 1);
-            if TITLE_HOVER.swap(idx, Ordering::Relaxed) != idx {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-                // 悬停提示：鼠标移到哪个图标就显示对应文字（投屏 / 全屏 / 退出全屏）
-                let main = TITLE_MAIN.load(Ordering::Relaxed) as HWND;
-                if !main.is_null() {
-                    if idx >= 0 {
-                        title_tooltip_show(main, idx);
-                    } else {
-                        title_tooltip_hide();
-                    }
-                }
-            }
-            let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
-            tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
-            tme.dwFlags = TME_LEAVE;
-            tme.hwndTrack = hwnd;
-            TrackMouseEvent(&mut tme);
-            0
-        }
-        WM_MOUSELEAVE => {
-            if TITLE_HOVER.swap(-1, Ordering::Relaxed) != -1 {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-            title_tooltip_hide();
-            0
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => 0,
-        WM_LBUTTONUP => {
-            let x = (lp & 0xFFFF) as i16 as i32;
-            let bw = TITLE_BTN_W.load(Ordering::Relaxed).max(1);
-            if x >= 0 && x < bw * 2 {
-                let act = if x / bw == 0 { TITLE_ACT_CAST } else { TITLE_ACT_FULLSCREEN };
-                TITLE_ACTION.store(act, Ordering::SeqCst);
-                if let Some(ctx) = TITLE_CTX.get() {
-                    ctx.request_repaint();
-                }
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
-fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
-    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-fn blend_px(dst: u32, sr: u8, sg: u8, sb: u8, a: f32) -> u32 {
-    let a = a.clamp(0.0, 1.0);
-    let dr = ((dst >> 16) & 0xFF) as f32;
-    let dg = ((dst >> 8) & 0xFF) as f32;
-    let db = (dst & 0xFF) as f32;
-    let r = (dr + (sr as f32 - dr) * a).round().clamp(0.0, 255.0) as u32;
-    let g = (dg + (sg as f32 - dg) * a).round().clamp(0.0, 255.0) as u32;
-    let b = (db + (sb as f32 - db) * a).round().clamp(0.0, 255.0) as u32;
-    0xFF00_0000 | (r << 16) | (g << 8) | b
-}
-
-unsafe fn paint_title_icons(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    if hdc.is_null() {
-        return;
-    }
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut rc);
-    let w = rc.right.max(1) as usize;
-    let h = rc.bottom.max(1) as usize;
-    let bw = TITLE_BTN_W.load(Ordering::Relaxed).max(1) as usize;
-    let cast_on = TITLE_CAST_ON.load(Ordering::Relaxed);
-    let fs = TITLE_FS.load(Ordering::Relaxed);
-    let hover = TITLE_HOVER.load(Ordering::Relaxed);
-    // 标题栏底色纯黑（播放界面标题栏固定黑色），非悬停时与标题栏融为一体
-    let mut buf: Vec<u32> = vec![0xFF00_0000; w * h];
-    for i in 0..2 {
-        let hovered = hover == i as i32;
-        if hovered {
-            let x0 = (i * bw).min(w);
-            let x1 = ((i + 1) * bw).min(w);
-            for y in 0..h {
-                for x in x0..x1 {
-                    buf[y * w + x] = 0xFF00_0000 | pack_rgb(40, 46, 62);
-                }
-            }
-        }
-        let (ir, ig, ib) = if i == 0 && cast_on {
-            if hovered {
-                (255, 226, 148)
-            } else {
-                (255, 198, 64) // 投屏中：强调色（与底栏「投屏中」一致）
-            }
-        } else if hovered {
-            (255, 255, 255)
-        } else {
-            // v0.3.20：普通态提亮（原 204,211,224），在黑底标题栏上更明显
-            (228, 233, 242)
-        };
-        // 全屏模式下第二个图标画成「退出全屏」（四角向内箭头）
-        let kind = if i == 1 && fs { 2 } else { i };
-        draw_title_icon(&mut buf, w, h, kind, i * bw, bw, (ir, ig, ib));
-    }
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = w as i32;
-    bmi.bmiHeader.biHeight = -(h as i32); // 自顶向下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    StretchDIBits(
-        hdc,
-        0,
-        0,
-        w as i32,
-        h as i32,
-        0,
-        0,
-        w as i32,
-        h as i32,
-        buf.as_ptr() as *const std::ffi::c_void,
-        &bmi,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
-    EndPaint(hwnd, &ps);
-}
-
-/// 在按钮区域 `[bx, bx+bw) × [0, h)` 中央按覆盖率画图标（0 = 投屏，1 = 全屏，2 = 退出全屏），带抗锯齿。
-fn draw_title_icon(buf: &mut [u32], w: usize, h: usize, kind: usize, bx: usize, bw: usize, col: (u8, u8, u8)) {
-    let ip = title_icon_px(h as i32);
-    let cx = bx as i32 + (bw as i32 - ip) / 2;
-    let cy = (h as i32 - ip) / 2;
-    let step = 24.0 / ip as f32;
-    for j in 0..ip {
-        for i in 0..ip {
-            let lx = (i as f32 + 0.5) * step;
-            let ly = (j as f32 + 0.5) * step;
-            let c = match kind {
-                0 => cast_cov(lx, ly),
-                1 => fullscreen_cov(lx, ly),
-                _ => exit_fullscreen_cov(lx, ly),
-            };
-            if c <= 0.004 {
-                continue;
-            }
-            let x = cx + i;
-            let y = cy + j;
-            if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
-                continue;
-            }
-            let idx = y as usize * w + x as usize;
-            buf[idx] = blend_px(buf[idx], col.0, col.1, col.2, c);
-        }
-    }
-}
-
-/// 有向距离 → 覆盖率（边缘 2×aa 宽度内平滑过渡）。
-fn cov_sd(d: f32, half_t: f32, aa: f32) -> f32 {
-    ((half_t + aa - d) / (2.0 * aa)).clamp(0.0, 1.0)
-}
-
-fn sd_rrect(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (x - cx).abs() - (hx - r);
-    let qy = (y - cy).abs() - (hy - r);
-    (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-fn sd_seg(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (pax, pay) = (x - ax, y - ay);
-    let (bax, bay) = (bx - ax, by - ay);
-    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
-    let dx = pax - bax * h;
-    let dy = pay - bay * h;
-    (dx * dx + dy * dy).sqrt()
-}
-
-/// 圆心 (cx,cy)、半径 r、从正上方到正右方的四分之一圆弧的距离（屏幕坐标 y 向下）。
-fn sd_arc_q(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
-    let dx = x - cx;
-    let dy = y - cy;
-    if dx >= 0.0 && dy <= 0.0 {
-        ((dx * dx + dy * dy).sqrt() - r).abs()
-    } else {
-        let d1 = ((x - cx).powi(2) + (y - (cy - r)).powi(2)).sqrt();
-        let d2 = ((x - (cx + r)).powi(2) + (y - cy).powi(2)).sqrt();
-        d1.min(d2)
-    }
-}
-
-/// 投屏图标（24×24 网格）：屏幕框 + 左下角圆点 + 两条信号弧（与界面里 theme::icon_cast 同造型）。
-fn cast_cov(x: f32, y: f32) -> f32 {
-    let aa = 0.40;
-    let d_rect = sd_rrect(x, y, 12.0, 10.4, 9.6, 6.9, 2.0).abs() - 0.85;
-    let c_rect = cov_sd(d_rect, 0.0, aa);
-    let (dx, dy) = (6.8_f32, 19.2_f32);
-    let d_dot = ((x - dx).powi(2) + (y - dy).powi(2)).sqrt() - 1.7;
-    let c_dot = cov_sd(d_dot, 0.0, aa);
-    let c_arc1 = cov_sd(sd_arc_q(x, y, dx, dy, 6.2), 0.75, aa);
-    let c_arc2 = cov_sd(sd_arc_q(x, y, dx, dy, 11.0), 0.75, aa);
-    c_rect.max(c_dot).max(c_arc1).max(c_arc2)
-}
-
-/// 全屏图标（24×24 网格）：四个角的内向折线。
-fn fullscreen_cov(x: f32, y: f32) -> f32 {
-    let aa = 0.40;
-    let t = 0.95;
-    let mut c = 0.0_f32;
-    for &(cx, cy, sx, sy) in &[
-        (4.5_f32, 4.5_f32, 1.0_f32, 1.0_f32),
-        (19.5_f32, 4.5_f32, -1.0_f32, 1.0_f32),
-        (4.5_f32, 19.5_f32, 1.0_f32, -1.0_f32),
-        (19.5_f32, 19.5_f32, -1.0_f32, -1.0_f32),
-    ] {
-        let d_h = sd_seg(x, y, cx, cy, cx + sx * 6.0, cy);
-        let d_v = sd_seg(x, y, cx, cy, cx, cy + sy * 6.0);
-        c = c.max(cov_sd(d_h, t, aa)).max(cov_sd(d_v, t, aa));
-    }
-    c
-}
-
-/// 退出全屏图标（24×24 网格，v0.3.19）：四角指向画面中心的箭头（与全屏的向外四角相反）。
-fn exit_fullscreen_cov(x: f32, y: f32) -> f32 {
-    let aa = 0.40;
-    let t = 0.95;
-    let mut c = 0.0_f32;
-    for &(sx, sy) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        // 箭杆：从外角指向中心方向
-        let ax = 12.0 + sx * 7.3;
-        let ay = 12.0 + sy * 7.3;
-        let bx = 12.0 + sx * 2.6;
-        let by = 12.0 + sy * 2.6;
-        c = c.max(cov_sd(sd_seg(x, y, ax, ay, bx, by), t, aa));
-        // 箭头两翼（在 b 点向两侧张开）
-        c = c.max(cov_sd(sd_seg(x, y, bx, by, bx + sx * 3.4, by), t, aa));
-        c = c.max(cov_sd(sd_seg(x, y, bx, by, bx, by + sy * 3.4), t, aa));
-    }
-    c
-}
-
-// ───────────────────────────── 标题栏图标悬停提示（v0.3.19） ─────────────────────────────
-// 鼠标移到投屏 / 全屏图标上时，在图标正下方弹出一个小提示窗（「投屏 (C)」「全屏 (F)」/「退出全屏 (Esc)」）。
-// 不能把提示画进 egui 主窗口：图标下面就是 mpv 视频子窗口，egui 画上去会被子窗口盖住。
-
-const TIP_CLASS: &str = "RustBoxTitleTip";
-const TIP_BG: (u8, u8, u8) = (34, 39, 52);
-const TIP_BORDER: (u8, u8, u8) = (74, 86, 116);
-const TIP_TEXT: (u8, u8, u8) = (240, 244, 252);
-const TIP_FONT_PX: f32 = 13.0;
-static TITLE_TIP_HWND: AtomicIsize = AtomicIsize::new(0);
-static TITLE_TIP_IDX: AtomicI32 = AtomicI32::new(-1);
-
-/// 悬停提示文案（纯函数便于测试）：0 = 投屏图标，1 = 全屏图标。`cast_on` 投屏中、`fullscreen` 当前全屏。
-pub(crate) fn title_tip_text(idx: i32, cast_on: bool, fullscreen: bool) -> &'static str {
-    match idx {
-        0 => {
-            if cast_on {
-                "投屏中 · 点击查看"
-            } else {
-                "投屏 (C)"
-            }
-        }
-        _ => {
-            if fullscreen {
-                "退出全屏 (Esc)"
-            } else {
-                "全屏 (F)"
-            }
-        }
-    }
-}
-
-fn title_tooltip_label(idx: i32) -> &'static str {
-    title_tip_text(
-        idx,
-        TITLE_CAST_ON.load(Ordering::Relaxed),
-        TITLE_FS.load(Ordering::Relaxed),
-    )
-}
-
+/// 把 (r, g, b) 转成 Win32 COLORREF（0x00BBGGRR）
 fn rgb_ref(c: (u8, u8, u8)) -> COLORREF {
     (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16)
-}
-
-unsafe fn make_tip_font(ppp: f32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
-    let fpx = ((TIP_FONT_PX * ppp).round() as i32).max(10);
-    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
-    CreateFontW(
-        -fpx,
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
-        face.as_ptr(),
-    )
-}
-
-unsafe fn title_tip_window(main: HWND) -> HWND {
-    let h = TITLE_TIP_HWND.load(Ordering::Relaxed) as HWND;
-    if !h.is_null() {
-        return h;
-    }
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let cls: Vec<u16> = TIP_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
-    let wc = WNDCLASSW {
-        style: 0,
-        lpfnWndProc: Some(title_tip_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hinst,
-        hIcon: std::ptr::null_mut(),
-        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-        hbrBackground: std::ptr::null_mut(),
-        lpszMenuName: std::ptr::null(),
-        lpszClassName: cls.as_ptr(),
-    };
-    RegisterClassW(&wc);
-    let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-        cls.as_ptr(),
-        std::ptr::null(),
-        WS_POPUP,
-        0,
-        0,
-        10,
-        10,
-        main,
-        std::ptr::null_mut(),
-        hinst,
-        std::ptr::null(),
-    );
-    if hwnd.is_null() {
-        return hwnd;
-    }
-    TITLE_TIP_HWND.store(hwnd as isize, Ordering::Relaxed);
-    hwnd
-}
-
-unsafe fn title_tooltip_hide() {
-    TITLE_TIP_IDX.store(-1, Ordering::Relaxed);
-    let h = TITLE_TIP_HWND.load(Ordering::Relaxed) as HWND;
-    if !h.is_null() && IsWindowVisible(h) != 0 {
-        ShowWindow(h, SW_HIDE);
-    }
-}
-
-/// 在第 `idx` 个图标正下方弹出（或更新）提示窗：按文字实测宽度定尺寸、按主窗口范围夹住左右。
-unsafe fn title_tooltip_show(main: HWND, idx: i32) {
-    let ov = TITLE_HWND.load(Ordering::Relaxed) as HWND;
-    if ov.is_null() || IsWindowVisible(ov) == 0 {
-        return;
-    }
-    let label = title_tooltip_label(idx);
-    TITLE_TIP_IDX.store(idx, Ordering::Relaxed);
-    let text: Vec<u16> = label.encode_utf16().collect();
-    let ppp = f32::from_bits(TITLE_PPP.load(Ordering::Relaxed));
-    let ppp = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
-    let font = make_tip_font(ppp);
-    let (tw, th) = if !font.is_null() {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        let old = SelectObject(dc, font);
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut sz);
-        SelectObject(dc, old);
-        DeleteDC(dc);
-        (sz.cx, sz.cy)
-    } else {
-        // 字体创建失败时的兜底估算（中文按 1 个字宽 ≈ 字号，ASCII 按 0.55 字号）
-        let w: i32 = label.chars().map(|c| if c.is_ascii() { 7 } else { 13 }).sum();
-        (w * ppp.round() as i32, 16)
-    };
-    if !font.is_null() {
-        DeleteObject(font);
-    }
-    let pad_x = (11.0 * ppp).round() as i32;
-    let w = (tw + pad_x * 2).max((54.0 * ppp).round() as i32);
-    let h = ((28.0 * ppp).round() as i32).max(th + (8.0 * ppp).round() as i32);
-    let mut orc: RECT = std::mem::zeroed();
-    if GetWindowRect(ov, &mut orc) == 0 {
-        return;
-    }
-    let bw = TITLE_BTN_W.load(Ordering::Relaxed).max(1);
-    let cx = orc.left + idx * bw + bw / 2;
-    let gap = (6.0 * ppp).round() as i32;
-    let mut mr: RECT = std::mem::zeroed();
-    if GetWindowRect(main, &mut mr) == 0 {
-        return;
-    }
-    let min_x = mr.left + (4.0 * ppp).round() as i32;
-    let max_x = (mr.right - w - (4.0 * ppp).round() as i32).max(min_x);
-    let x = (cx - w / 2).clamp(min_x, max_x);
-    let y = orc.bottom + gap;
-    let tip = title_tip_window(main);
-    if tip.is_null() {
-        return;
-    }
-    let r = ((7.0 * ppp).round() as i32).max(2);
-    let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
-    if !rgn.is_null() {
-        SetWindowRgn(tip, rgn, 1);
-    }
-    SetWindowPos(
-        tip,
-        std::ptr::null_mut(),
-        x,
-        y,
-        w,
-        h,
-        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
-    );
-    InvalidateRect(tip, std::ptr::null(), 0);
-}
-
-unsafe extern "system" fn title_tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            paint_title_tip(hwnd);
-            0
-        }
-        WM_NCHITTEST => -1, // HTTRANSPARENT：提示窗不挡鼠标
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
-unsafe fn paint_title_tip(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    if hdc.is_null() {
-        return;
-    }
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut rc);
-    let bg = CreateSolidBrush(rgb_ref(TIP_BG));
-    FillRect(hdc, &rc, bg);
-    DeleteObject(bg);
-    // 1px 描边（沿窗口圆角区域走一圈）
-    let border = CreateSolidBrush(rgb_ref(TIP_BORDER));
-    let rgn = CreateRectRgn(0, 0, rc.right, rc.bottom);
-    FrameRgn(hdc, rgn, border, 1, 1);
-    DeleteObject(rgn);
-    DeleteObject(border);
-    let idx = TITLE_TIP_IDX.load(Ordering::Relaxed);
-    if idx >= 0 {
-        let text: Vec<u16> = title_tooltip_label(idx).encode_utf16().collect();
-        let ppp = f32::from_bits(TITLE_PPP.load(Ordering::Relaxed));
-        let ppp = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
-        let font = make_tip_font(ppp);
-        let old = if !font.is_null() {
-            SelectObject(hdc, font)
-        } else {
-            std::ptr::null_mut()
-        };
-        SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, rgb_ref(TIP_TEXT));
-        let mut trc = rc;
-        DrawTextW(
-            hdc,
-            text.as_ptr(),
-            text.len() as i32,
-            &mut trc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        if !font.is_null() {
-            SelectObject(hdc, old);
-            DeleteObject(font);
-        }
-    }
-    EndPaint(hwnd, &ps);
 }
 
 // ───────────────────────────── 暂停大图标（v0.3.19） ─────────────────────────────
@@ -1729,10 +954,15 @@ struct OverlayState {
     ops: Vec<OverlayOp>,
 }
 
-const EP_CLASS: &str = "RustBoxEpPanel";
-const TIP2_CLASS: &str = "RustBoxPlayerTip";
-const EP_RADIUS: f32 = 14.0;
-const TIP2_RADIUS: f32 = 10.0;
+struct OverlaySlot {
+    class: &'static str,
+    radius: f32,
+    hwnd: &'static AtomicIsize,
+    rect: &'static Mutex<Option<(i32, i32, i32, i32)>>,
+    state: &'static Mutex<Option<OverlayState>>,
+    events: &'static Mutex<Vec<EpEvent>>,
+    ctx: &'static Mutex<Option<eframe::egui::Context>>,
+}
 
 static EP_HWND: AtomicIsize = AtomicIsize::new(0);
 static EP_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
@@ -1740,9 +970,33 @@ static EP_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
 static EP_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
 static EP_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
-static TIP2_HWND: AtomicIsize = AtomicIsize::new(0);
-static TIP2_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
-static TIP2_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
+static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+static MENU_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static MENU_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
+static MENU_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
+static MENU_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+
+/// 选集浮窗（可交互、圆角 14）
+static EP_SLOT: OverlaySlot = OverlaySlot {
+    class: "RustBoxEpPanel",
+    radius: 14.0,
+    hwnd: &EP_HWND,
+    rect: &EP_RECT,
+    state: &EP_STATE,
+    events: &EP_EVENTS,
+    ctx: &EP_CTX,
+};
+
+/// 控制栏「更多」菜单（可交互、圆角 12）
+static MENU_SLOT: OverlaySlot = OverlaySlot {
+    class: "RustBoxMenuPanel",
+    radius: 12.0,
+    hwnd: &MENU_HWND,
+    rect: &MENU_RECT,
+    state: &MENU_STATE,
+    events: &MENU_EVENTS,
+    ctx: &MENU_CTX,
+};
 
 /// 按指令列表绘制浮窗内容（GDI）。
 unsafe fn paint_overlay_ops(hdc: HDC, ppp: f32, ops: &[OverlayOp]) {
@@ -1910,43 +1164,48 @@ unsafe fn overlay_window(main: HWND, class: &str, proc: WNDPROC, ex: u32) -> HWN
     )
 }
 
-fn ep_request_repaint() {
-    if let Some(ctx) = EP_CTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+fn slot_request_repaint(slot: &OverlaySlot) {
+    if let Some(ctx) = slot.ctx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         ctx.request_repaint();
     }
 }
 
-unsafe fn lp_xy(hwnd: HWND, lp: LPARAM) -> (f32, f32) {
+unsafe fn lp_xy(slot: &OverlaySlot, lp: LPARAM) -> (f32, f32) {
     let x = (lp & 0xFFFF) as i16 as f32;
     let y = ((lp >> 16) & 0xFFFF) as i16 as f32;
     let ppp = {
-        let st = EP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         st.as_ref().map(|s| s.ppp).unwrap_or(1.0)
     };
     let ppp = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
-    let _ = hwnd;
     (x / ppp, y / ppp)
 }
 
-unsafe extern "system" fn ep_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe fn slot_proc(slot: &OverlaySlot, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_PAINT => {
-            paint_overlay_window(hwnd, &EP_STATE);
+            paint_overlay_window(hwnd, slot.state);
             0
         }
         WM_LBUTTONDOWN => {
-            let (x, y) = lp_xy(hwnd, lp);
-            EP_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(EpEvent::Click(x, y));
-            ep_request_repaint();
+            let (x, y) = lp_xy(slot, lp);
+            slot.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(EpEvent::Click(x, y));
+            slot_request_repaint(slot);
             0
         }
         WM_MOUSEWHEEL => {
             let d = ((wp >> 16) as i16) as f32 / 120.0;
             if d != 0.0 {
-                EP_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(EpEvent::Wheel(d));
-                ep_request_repaint();
+                slot.events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(EpEvent::Wheel(d));
+                slot_request_repaint(slot);
             }
             0
         }
@@ -1956,28 +1215,129 @@ unsafe extern "system" fn ep_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             tme.dwFlags = TME_LEAVE;
             tme.hwndTrack = hwnd;
             TrackMouseEvent(&mut tme);
-            ep_request_repaint();
+            slot_request_repaint(slot);
             0
         }
         WM_MOUSELEAVE => {
-            EP_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(EpEvent::Leave);
-            ep_request_repaint();
+            slot.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(EpEvent::Leave);
+            slot_request_repaint(slot);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
-unsafe extern "system" fn player_tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => -1, // HTTRANSPARENT：提示窗不挡鼠标
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            paint_overlay_window(hwnd, &TIP2_STATE);
-            0
+unsafe extern "system" fn ep_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    slot_proc(&EP_SLOT, hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn menu_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    slot_proc(&MENU_SLOT, hwnd, msg, wp, lp)
+}
+
+fn slot_sync(
+    slot: &OverlaySlot,
+    proc: WNDPROC,
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    ops: Vec<OverlayOp>,
+) {
+    unsafe {
+        let mut h = slot.hwnd.load(Ordering::Relaxed) as HWND;
+        if h.is_null() {
+            if !show {
+                return;
+            }
+            h = overlay_window(main, slot.class, proc, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+            if h.is_null() {
+                return;
+            }
+            slot.hwnd.store(h as isize, Ordering::Relaxed);
+            *slot.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        if !show {
+            if IsWindowVisible(h) != 0 {
+                ShowWindow(h, SW_HIDE);
+            }
+            *slot.rect.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            slot.events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if ClientToScreen(main, &mut origin) == 0 {
+            return;
+        }
+        let prect = info_card_screen_rect((origin.x, origin.y), rect, ppp);
+        let rect_changed = {
+            let mut last = slot.rect.lock().unwrap_or_else(|e| e.into_inner());
+            let c = *last != Some(prect);
+            *last = Some(prect);
+            c
+        };
+        let ppp_n = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
+        let content_changed = {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let c = match st.as_ref() {
+                Some(s) => s.ppp != ppp_n || s.w_px != prect.2 || s.h_px != prect.3 || s.ops != ops,
+                None => true,
+            };
+            if c {
+                *st = Some(OverlayState {
+                    ppp: ppp_n,
+                    w_px: prect.2,
+                    h_px: prect.3,
+                    ops,
+                });
+            }
+            c
+        };
+        if rect_changed {
+            let r = ((slot.radius * ppp_n).round() as i32).max(2);
+            let rgn = CreateRoundRectRgn(0, 0, prect.2 + 1, prect.3 + 1, r * 2, r * 2);
+            if !rgn.is_null() {
+                SetWindowRgn(h, rgn, 1);
+            }
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                prect.0,
+                prect.1,
+                prect.2,
+                prect.3,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+        if content_changed || rect_changed {
+            InvalidateRect(h, std::ptr::null(), 0);
+        }
+        if IsWindowVisible(h) == 0 {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            InvalidateRect(h, std::ptr::null(), 0);
+        }
     }
+}
+
+fn slot_hide(slot: &OverlaySlot) {
+    unsafe {
+        let h = slot.hwnd.load(Ordering::Relaxed) as HWND;
+        *slot.rect.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        slot.events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if !h.is_null() && IsWindowVisible(h) != 0 {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+fn slot_take_events(slot: &OverlaySlot) -> Vec<EpEvent> {
+    std::mem::take(&mut *slot.events.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// 每帧同步选集浮窗（独立弹窗，浮在视频之上；视频保持可见，不再为露出浮窗而黑屏）。
@@ -1990,191 +1350,39 @@ pub fn sync_ep_panel(
     ctx: &eframe::egui::Context,
     ops: Vec<OverlayOp>,
 ) {
-    unsafe {
-        let mut h = EP_HWND.load(Ordering::Relaxed) as HWND;
-        if h.is_null() {
-            if !show {
-                return;
-            }
-            h = overlay_window(main, EP_CLASS, Some(ep_panel_proc), WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-            if h.is_null() {
-                return;
-            }
-            EP_HWND.store(h as isize, Ordering::Relaxed);
-            *EP_CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
-        }
-        if !show {
-            if IsWindowVisible(h) != 0 {
-                ShowWindow(h, SW_HIDE);
-            }
-            *EP_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *EP_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            EP_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            return;
-        }
-        let mut origin = POINT { x: 0, y: 0 };
-        if ClientToScreen(main, &mut origin) == 0 {
-            return;
-        }
-        let prect = info_card_screen_rect((origin.x, origin.y), rect, ppp);
-        let rect_changed = {
-            let mut last = EP_RECT.lock().unwrap_or_else(|e| e.into_inner());
-            let c = *last != Some(prect);
-            *last = Some(prect);
-            c
-        };
-        let ppp_n = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
-        let content_changed = {
-            let mut st = EP_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let c = match st.as_ref() {
-                Some(s) => s.ppp != ppp_n || s.w_px != prect.2 || s.h_px != prect.3 || s.ops != ops,
-                None => true,
-            };
-            if c {
-                *st = Some(OverlayState {
-                    ppp: ppp_n,
-                    w_px: prect.2,
-                    h_px: prect.3,
-                    ops,
-                });
-            }
-            c
-        };
-        if rect_changed {
-            let r = ((EP_RADIUS * ppp_n).round() as i32).max(2);
-            let rgn = CreateRoundRectRgn(0, 0, prect.2 + 1, prect.3 + 1, r * 2, r * 2);
-            if !rgn.is_null() {
-                SetWindowRgn(h, rgn, 1);
-            }
-            SetWindowPos(
-                h,
-                std::ptr::null_mut(),
-                prect.0,
-                prect.1,
-                prect.2,
-                prect.3,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            );
-        }
-        if content_changed || rect_changed {
-            InvalidateRect(h, std::ptr::null(), 0);
-        }
-        if IsWindowVisible(h) == 0 {
-            ShowWindow(h, SW_SHOWNOACTIVATE);
-            InvalidateRect(h, std::ptr::null(), 0);
-        }
-    }
+    slot_sync(&EP_SLOT, Some(ep_panel_proc), main, show, rect, ppp, ctx, ops);
+}
+
+/// 每帧同步控制栏「更多」菜单（独立弹窗、接收鼠标点击）。
+pub fn sync_menu_panel(
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    ops: Vec<OverlayOp>,
+) {
+    slot_sync(&MENU_SLOT, Some(menu_panel_proc), main, show, rect, ppp, ctx, ops);
 }
 
 /// 收起选集浮窗（播放器关闭 / 切走时调用）。
 pub fn hide_ep_panel() {
-    unsafe {
-        let h = EP_HWND.load(Ordering::Relaxed) as HWND;
-        *EP_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *EP_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        EP_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if !h.is_null() && IsWindowVisible(h) != 0 {
-            ShowWindow(h, SW_HIDE);
-        }
-    }
+    slot_hide(&EP_SLOT);
+}
+
+/// 收起「更多」菜单。
+pub fn hide_menu_panel() {
+    slot_hide(&MENU_SLOT);
 }
 
 /// 取走选集浮窗这段时间攒下的鼠标事件（每帧调用一次）。
 pub fn take_ep_events() -> Vec<EpEvent> {
-    std::mem::take(&mut *EP_EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+    slot_take_events(&EP_SLOT)
 }
 
-/// 每帧同步片头片尾悬停提示（独立弹窗、鼠标穿透）：`rect` 为客户区内逻辑矩形，`ops` 为绘制指令。
-pub fn sync_mark_tip(main: HWND, show: bool, rect: (f32, f32, f32, f32), ppp: f32, ops: Vec<OverlayOp>) {
-    unsafe {
-        let mut h = TIP2_HWND.load(Ordering::Relaxed) as HWND;
-        if h.is_null() {
-            if !show {
-                return;
-            }
-            h = overlay_window(
-                main,
-                TIP2_CLASS,
-                Some(player_tip_proc),
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            );
-            if h.is_null() {
-                return;
-            }
-            TIP2_HWND.store(h as isize, Ordering::Relaxed);
-        }
-        if !show {
-            if IsWindowVisible(h) != 0 {
-                ShowWindow(h, SW_HIDE);
-            }
-            *TIP2_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *TIP2_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return;
-        }
-        let mut origin = POINT { x: 0, y: 0 };
-        if ClientToScreen(main, &mut origin) == 0 {
-            return;
-        }
-        let prect = info_card_screen_rect((origin.x, origin.y), rect, ppp);
-        let rect_changed = {
-            let mut last = TIP2_RECT.lock().unwrap_or_else(|e| e.into_inner());
-            let c = *last != Some(prect);
-            *last = Some(prect);
-            c
-        };
-        let ppp_n = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
-        let content_changed = {
-            let mut st = TIP2_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let c = match st.as_ref() {
-                Some(s) => s.ppp != ppp_n || s.w_px != prect.2 || s.h_px != prect.3 || s.ops != ops,
-                None => true,
-            };
-            if c {
-                *st = Some(OverlayState {
-                    ppp: ppp_n,
-                    w_px: prect.2,
-                    h_px: prect.3,
-                    ops,
-                });
-            }
-            c
-        };
-        if rect_changed {
-            let r = ((TIP2_RADIUS * ppp_n).round() as i32).max(2);
-            let rgn = CreateRoundRectRgn(0, 0, prect.2 + 1, prect.3 + 1, r * 2, r * 2);
-            if !rgn.is_null() {
-                SetWindowRgn(h, rgn, 1);
-            }
-            SetWindowPos(
-                h,
-                std::ptr::null_mut(),
-                prect.0,
-                prect.1,
-                prect.2,
-                prect.3,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            );
-        }
-        if content_changed || rect_changed {
-            InvalidateRect(h, std::ptr::null(), 0);
-        }
-        if IsWindowVisible(h) == 0 {
-            ShowWindow(h, SW_SHOWNOACTIVATE);
-            InvalidateRect(h, std::ptr::null(), 0);
-        }
-    }
-}
-
-/// 收起片头片尾悬停提示。
-pub fn hide_mark_tip() {
-    unsafe {
-        let h = TIP2_HWND.load(Ordering::Relaxed) as HWND;
-        *TIP2_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *TIP2_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if !h.is_null() && IsWindowVisible(h) != 0 {
-            ShowWindow(h, SW_HIDE);
-        }
-    }
+/// 取走「更多」菜单这段时间攒下的鼠标事件（每帧调用一次）。
+pub fn take_menu_events() -> Vec<EpEvent> {
+    slot_take_events(&MENU_SLOT)
 }
 
 #[cfg(test)]
@@ -2195,57 +1403,6 @@ mod tests {
         );
         // 非法 ppp 退回 1.0；宽高至少 1px
         assert_eq!(info_card_screen_rect((0, 0), (0.0, 0.0, 0.0, 0.0), 0.0), (0, 0, 1, 1));
-    }
-
-    #[test]
-    fn title_tip_texts_cover_cast_and_fullscreen_states() {
-        assert_eq!(title_tip_text(0, false, false), "投屏 (C)");
-        assert_eq!(title_tip_text(0, true, false), "投屏中 · 点击查看");
-        assert_eq!(title_tip_text(0, false, true), "投屏 (C)");
-        assert_eq!(title_tip_text(1, false, false), "全屏 (F)");
-        assert_eq!(title_tip_text(1, false, true), "退出全屏 (Esc)");
-        assert_eq!(title_tip_text(1, true, true), "退出全屏 (Esc)");
-    }
-
-    #[test]
-    fn fs_icon_rect_sits_at_top_right_and_hides_when_too_narrow() {
-        // 100% 缩放、1920 宽：每格 56（v0.3.20 放大）、间距 12 → 贴右上角
-        let r = fs_icon_rect(0, 0, 1920, 1.0).unwrap();
-        assert_eq!(r, (1920 - 12 - 112, 0, 112, 48));
-        // 200% 缩放（ppp=2）：尺寸按比例放大，高 = 顶栏高 48 逻辑像素
-        let r2 = fs_icon_rect(0, 0, 2560, 2.0).unwrap();
-        assert_eq!(r2, (2560 - 24 - 224, 0, 224, 96));
-        assert_eq!(r2.3, (FS_TOP_H * 2.0) as i32);
-        // 窗口比图标区还窄：不显示
-        assert!(fs_icon_rect(0, 0, 100, 1.0).is_none());
-    }
-
-    #[test]
-    fn title_icon_glyph_is_large_enough_in_title_bar() {
-        // v0.3.20：字形占条高 68%，在 58px 物理标题栏（200% 缩放）里约 39px，比原来的 0.46（约 27px）明显更大
-        assert_eq!(title_icon_px(58), 39);
-        assert_eq!(title_icon_px(48), 33);
-        assert!(title_icon_px(58) >= 36);
-        assert_eq!(FS_ICON_BTN, 56.0);
-    }
-
-    #[test]
-    fn title_icons_rect_stays_left_of_system_buttons_when_maximized() {
-        // 200% 缩放：标题栏高 58 物理像素，系统按钮宽 ~83 物理像素
-        // 非最大化：直接按可见边界算，图标贴最小化按钮左侧
-        let r = title_icons_rect_for(100, 40, 2660, 98, false, Some((0, 0, 2560, 1400))).unwrap();
-        // cap_h = 98 - 40 = 58；btn_w = 87；total = 174；sys_btn_w = 83；margin = 9
-        assert_eq!(r, (2660 - 83 * 3 - 174 - 9, 40, 174, 58));
-        // 最大化：窗口外框（可见边界）比显示器工作区多出一圈不可见缩放边框（右 2640 > 2560、顶 32 < 0 的情况）
-        // 旧算法按 vis.right=2640 会把图标右推 ~100px 压住系统三键；现在按工作区右缘 2560 定位
-        let m = title_icons_rect_for(72, -8, 2640, 58, true, Some((0, 0, 2560, 1400))).unwrap();
-        assert_eq!(m, (2560 - 83 * 3 - 174 - 9, 0, 174, 58));
-        assert_eq!(m.2, r.2);
-        assert!(m.0 < title_icons_rect_for(72, -8, 2640, 58, false, None).unwrap().0);
-        // 最大化拿不到工作区矩形 → 不显示（避免压住系统按钮）
-        assert!(title_icons_rect_for(0, 0, 1920, 32, true, None).is_none());
-        // 窗口太窄放不下 → 不显示
-        assert!(title_icons_rect_for(0, 0, 200, 32, false, None).is_none());
     }
 
     #[test]
