@@ -105,6 +105,39 @@ pub enum Msg {
     CastStopped { seq: u64, res: Result<(), String> },
 }
 
+/// 最近投屏设备最多记住多少台（超出只保留最近的前若干个）
+pub const CAST_RECENT_CAP: usize = 8;
+
+/// 投屏设备在「最近投屏」记录里的稳定键：优先用 UDN（设备唯一标识），其次控制地址，最后名称 + 地址。
+pub fn cast_dev_key(d: &CastDevice) -> String {
+    let udn = d.udn.trim();
+    if !udn.is_empty() {
+        return format!("udn:{}", udn.to_ascii_lowercase());
+    }
+    let ctl = d.control_url.trim();
+    if !ctl.is_empty() {
+        return format!("url:{}", ctl);
+    }
+    format!("name:{}@{}", d.name.trim(), d.addr.trim())
+}
+
+/// 把 `key` 记为最近一次投屏的设备（去重后插到最前，最多保留 `cap` 条）。
+pub fn note_cast_recent(list: &mut Vec<String>, key: &str, cap: usize) {
+    if key.is_empty() || cap == 0 {
+        return;
+    }
+    list.retain(|k| k != key);
+    list.insert(0, key.to_string());
+    list.truncate(cap);
+}
+
+/// 按「最近投屏」记录把设备重排：记录里有的按最近顺序排在最前，其余保持原扫描顺序（`sort_by_key` 稳定）。
+/// 用下标而不是复制设备，频道 / 设备对象本身不变。
+pub fn order_cast_devices(devs: &mut [CastDevice], recent: &[String]) {
+    let rank = |d: &CastDevice| recent.iter().position(|k| *k == cast_dev_key(d)).unwrap_or(usize::MAX);
+    devs.sort_by_key(rank);
+}
+
 /// 投屏面板状态（v0.3.2）。
 #[derive(Default)]
 pub struct CastState {
@@ -265,9 +298,12 @@ pub struct NativeData {
     /// 最近搜索词（最新在前，最多 8 条）
     #[serde(default)]
     pub search_hist: Vec<String>,
-    /// 投屏「老设备兼容」开关（缺省关）
+    /// 投屏「老设备兼容」开关：默认不勾选（缺省关）；用户切换后立即写入，下次启动沿用上一次的勾选状态
     #[serde(default)]
     pub cast_compat: bool,
+    /// 最近投屏过的设备键（最新在前，最多 CAST_RECENT_CAP 条）：投屏面板里据此把最近投屏的设备排在最前
+    #[serde(default)]
+    pub cast_recent: Vec<String>,
 }
 
 impl Default for NativeData {
@@ -281,6 +317,7 @@ impl Default for NativeData {
             sort_latency: true,
             search_hist: Vec::new(),
             cast_compat: false,
+            cast_recent: Vec::new(),
         }
     }
 }
@@ -1013,6 +1050,14 @@ impl App {
         self.cast.err.clear();
         if self.cast.devices.is_empty() && !self.cast.scanning {
             self.cast_scan();
+        } else {
+            // 已有设备列表（例如上次投屏成功后再次打开面板）：按最新的「最近投屏」记录重排，
+            // 并让选中项跟随原来那台设备（找不到则选第一个，即最近投屏的设备）
+            let sel_key = self.cast.devices.get(self.cast.sel).map(cast_dev_key);
+            order_cast_devices(&mut self.cast.devices, &self.native.cast_recent);
+            self.cast.sel = sel_key
+                .and_then(|k| self.cast.devices.iter().position(|d| cast_dev_key(d) == k))
+                .unwrap_or(0);
         }
     }
 
@@ -1302,6 +1347,9 @@ impl App {
         }
         let title = p.title.clone();
         let (ua, referer) = (p.ua.clone(), p.referer.clone());
+        // 记入「最近投屏」：下次打开投屏面板时这台设备排在最前（持久化到 native.json 的 cast_recent）
+        note_cast_recent(&mut self.native.cast_recent, &cast_dev_key(&dev), CAST_RECENT_CAP);
+        self.save_native();
         self.cast.resume_tries = 0;
         self.cast.resume_since = None;
         self.cast.resume_at = None;
@@ -1585,10 +1633,13 @@ impl App {
                 self.cast.scanning = false;
                 match res {
                     Ok(devs) => {
+                        // 保留扫描前选中的那台设备（若还在），否则选第一个
+                        let sel_key = self.cast.devices.get(self.cast.sel).map(cast_dev_key);
                         self.cast.devices = devs;
-                        if self.cast.sel >= self.cast.devices.len() {
-                            self.cast.sel = 0;
-                        }
+                        order_cast_devices(&mut self.cast.devices, &self.native.cast_recent);
+                        self.cast.sel = sel_key
+                            .and_then(|k| self.cast.devices.iter().position(|d| cast_dev_key(d) == k))
+                            .unwrap_or(0);
                     }
                     Err(e) => self.cast.err = e,
                 }
@@ -2523,6 +2574,63 @@ mod tests {
             name: format!("{}-{}", site, id),
             ..Default::default()
         }
+    }
+
+    fn dev(name: &str, udn: &str, ctl: &str) -> CastDevice {
+        CastDevice {
+            name: name.into(),
+            model: String::new(),
+            addr: "192.168.3.10:9197".into(),
+            location: "http://192.168.3.10:9197/dmr".into(),
+            control_url: ctl.into(),
+            service: String::new(),
+            udn: udn.into(),
+        }
+    }
+
+    #[test]
+    fn cast_recent_moves_to_front_dedupes_and_caps() {
+        let mut list: Vec<String> = Vec::new();
+        note_cast_recent(&mut list, "udn:a", CAST_RECENT_CAP);
+        note_cast_recent(&mut list, "udn:b", CAST_RECENT_CAP);
+        note_cast_recent(&mut list, "udn:c", CAST_RECENT_CAP);
+        assert_eq!(list, vec!["udn:c", "udn:b", "udn:a"]);
+        // 再次投屏已存在的设备：移到最前，不重复
+        note_cast_recent(&mut list, "udn:a", CAST_RECENT_CAP);
+        assert_eq!(list, vec!["udn:a", "udn:c", "udn:b"]);
+        // 空键忽略
+        note_cast_recent(&mut list, "", CAST_RECENT_CAP);
+        assert_eq!(list.len(), 3);
+        // 超过上限只保留最近的 cap 条
+        for i in 0..12 {
+            note_cast_recent(&mut list, &format!("udn:{i}"), 8);
+        }
+        assert_eq!(list.len(), 8);
+        assert_eq!(list[0], "udn:11");
+        assert_eq!(list[7], "udn:4");
+    }
+
+    #[test]
+    fn cast_devices_sorted_recent_first_then_scan_order() {
+        let mut devs = vec![
+            dev("卧室盒子", "uuid:yd", "http://192.168.3.11/avt"),
+            dev("客厅电视", "uuid:kt", "http://192.168.3.10/avt"),
+            dev("书房盒子", "", "http://192.168.3.12/avt"),
+            dev("厨房电视", "uuid:cf", "http://192.168.3.13/avt"),
+        ];
+        // 最近投屏：厨房 -> 客厅（最新的在前）；设备键里的 UDN 统一转小写后再比较
+        let recent = vec!["udn:uuid:cf".to_string(), "udn:uuid:kt".to_string()];
+        order_cast_devices(&mut devs, &recent);
+        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
+        // 最近投屏的按记录顺序排前，其余保持扫描顺序
+        assert_eq!(names, vec!["厨房电视", "客厅电视", "卧室盒子", "书房盒子"]);
+        // 没有 UDN 时回退到控制地址作为设备键
+        assert_eq!(cast_dev_key(&dev("x", "", " http://192.168.3.12/avt ")), "url:http://192.168.3.12/avt");
+        // 空记录保持原顺序
+        let before: Vec<String> = devs.iter().map(|d| d.name.clone()).collect();
+        order_cast_devices(&mut devs, &[]);
+        let after: Vec<String> = devs.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(before, after);
     }
 
     #[test]
