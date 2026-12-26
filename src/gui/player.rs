@@ -2038,6 +2038,10 @@ fn apply_auto_skip(app: &mut App) {
     if casting && !(app.cast.compat && app.cast.relay.is_some() && app.cast.pos_t0.is_some()) {
         return;
     }
+    // v0.3.29：平滑切换新位置期间电视仍在播旧内容，不按旧位置触发自动跳过（避免重复跳 / 重复切集）
+    if app.cast.switch.is_some() {
+        return;
+    }
     let Some((act, _intro, outro)) = ({
         let Some(p) = app.player.as_ref() else { return };
         if p.kind != PlayerKind::Vod || !matches!(p.status, PlayStatus::Playing) {
@@ -3239,6 +3243,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         }
     }
     let relay_status: Option<crate::castrelay::Status> = app.cast.relay.as_ref().map(|r| r.status());
+    // v0.3.29：老设备兼容平滑切换中的提示（旧中继继续播，新中继就绪后才切电视）
+    let cast_switch_text: Option<String> = app.cast.switch.as_ref().map(|s| s.overlay_text());
     let cast_snap = if app.cast.open {
         Some(CastSnap {
             scanning: app.cast.scanning,
@@ -3279,6 +3285,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         casting: bool,
         cast_name: Option<String>,
         cast_relay: Option<crate::castrelay::Status>,
+        /// v0.3.29：老设备兼容平滑切换提示（准备新位置 / 正在切换电视）
+        cast_switch: Option<String>,
         /// 投屏中是否允许拖动进度（老设备兼容 + 中继在跑时可拖动）
         cast_seekable: bool,
         btn_list: Vec<(PlayerBtn, String, bool)>,
@@ -3353,6 +3361,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             cast_name: cast_name.clone(),
             cast_seekable: cast_name.is_some() && app.cast.compat && relay_status.is_some(),
             cast_relay: relay_status.clone(),
+            cast_switch: cast_switch_text.clone(),
             btn_list: btns,
             ep_total,
             ep_idx: p.ep_idx,
@@ -3973,12 +3982,15 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         (relay_overlay_text(r), pal.accent)
                     };
                     theme::text_c(&p, c + Vec2::new(0.0, 46.0), &line, 14.0, color);
-                    let hint = if r.err.is_empty() && !r.client && r.had_client && !r.finished {
+                    let hint = if let Some(sw) = snap.cast_switch.as_deref() {
+                        sw
+                    } else if r.err.is_empty() && !r.client && r.had_client && !r.finished {
                         "电视连接中断：正在按当前位置自动续播，请稍候…（若长时间无反应，点「投屏中」重新连接）"
                     } else {
                         "老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」"
                     };
-                    theme::text_c(&p, c + Vec2::new(0.0, 74.0), hint, 12.5, pal.dim);
+                    let hint_col = if snap.cast_switch.is_some() { pal.accent } else { pal.dim };
+                    theme::text_c(&p, c + Vec2::new(0.0, 74.0), hint, 12.5, hint_col);
                 } else {
                     theme::text_c(
                         &p,

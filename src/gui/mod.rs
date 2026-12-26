@@ -13,6 +13,7 @@ mod views;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,10 @@ pub enum Msg {
         start_ms: i64,
         res: Result<Arc<crate::castrelay::Relay>, String>,
     },
+    /// 投屏（v0.3.29）：平滑切换——后台新中继已启动并预热就绪（旧中继此时仍在服务电视）
+    CastSwitchReady { seq: u64, res: Result<Arc<crate::castrelay::Relay>, String> },
+    /// 投屏（v0.3.29）：平滑切换——向电视下发新地址的结果（成功才停旧中继）
+    CastSwitchDone { seq: u64, res: Result<(), String> },
     /// 投屏（v0.3.24）：下一集提前解析 + 预转码完成；切到下一集时片源 / 起点一致即可直接接管
     CastNextReady {
         epoch: u64,
@@ -117,6 +122,9 @@ pub enum Msg {
 
 /// 最近投屏设备最多记住多少台（超出只保留最近的前若干个）
 pub const CAST_RECENT_CAP: usize = 8;
+
+/// 平滑切换被取消（被更新目标 / 断开投屏取代）时后台准备的哨兵错误，不提示用户
+const CAST_SWITCH_CANCELLED: &str = "__cast_switch_cancelled__";
 
 /// 投屏设备在「最近投屏」记录里的稳定键：优先用 UDN（设备唯一标识），其次控制地址，最后名称 + 地址。
 pub fn cast_dev_key(d: &CastDevice) -> String {
@@ -146,6 +154,80 @@ pub fn note_cast_recent(list: &mut Vec<String>, key: &str, cap: usize) {
 pub fn order_cast_devices(devs: &mut [CastDevice], recent: &[String]) {
     let rank = |d: &CastDevice| recent.iter().position(|k| *k == cast_dev_key(d)).unwrap_or(usize::MAX);
     devs.sort_by_key(rank);
+}
+
+/// 老设备兼容「平滑切换」目标（v0.3.29）：要切到的片源 / 起点（拖动进度、换集、换台都走这里）。
+#[derive(Clone, Debug)]
+pub struct CastGoal {
+    pub url: String,
+    pub title: String,
+    pub ua: String,
+    pub referer: String,
+    pub start_ms: i64,
+    /// 用户主动操作（拖动 / 换集）：失败时 toast 提示；自动流程静默
+    pub manual: bool,
+}
+
+/// 平滑切换中的新中继（v0.3.29）：旧中继继续给电视供流，新中继在后台启动并预热；
+/// 预热就绪后才向电视下发新链接，下发成功后才停旧中继——电视端不出现链接失效 / 网络不通中断。
+pub struct CastSwitch {
+    /// 本次切换请求代号（与 `CastState::switch_seq` 比较，丢弃过期回包）
+    pub seq: u64,
+    pub goal: CastGoal,
+    /// 取消标记：目标被替换 / 断开投屏时置 true，后台准备线程提前停掉新中继
+    pub cancel: Arc<AtomicBool>,
+    /// 新中继（后台准备完成后填入；下一集预转码直接接管时一开始就有）
+    pub relay: Option<Arc<crate::castrelay::Relay>>,
+    /// 已进入「向电视下发新地址」阶段
+    pub committing: bool,
+    /// 下发期间又来的最新目标：本次下发成功后立刻接着准备（不打断电视刚切过去的新会话）
+    pub queued: Option<CastGoal>,
+}
+
+impl CastSwitch {
+    /// 界面 / 日志用的目标位置（下发中若有排队目标，以最新目标为准）
+    pub fn target_ms(&self) -> i64 {
+        self.queued
+            .as_ref()
+            .map(|g| g.start_ms)
+            .unwrap_or(self.goal.start_ms)
+            .max(0)
+    }
+
+    /// 接收一个新的切换目标：
+    /// - 准备阶段（尚未下发）：取消旧准备、换成最新目标并返回 true（调用方按新 `seq` 重新准备）；
+    /// - 下发阶段：只把最新目标排队并返回 false（等 `CastSwitchDone` 成功后取 `queued` 再准备）。
+    pub fn accept_new_goal(&mut self, seq: u64, goal: CastGoal) -> bool {
+        if self.committing {
+            self.queued = Some(goal);
+            return false;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(r) = self.relay.take() {
+            r.stop();
+        }
+        // 新目标用新的取消标记（被替换的旧线程仍持有已置 true 的旧标记）
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.queued = None;
+        self.seq = seq;
+        self.goal = goal;
+        true
+    }
+
+    /// 取走排队的最新目标（下发成功后调用）。
+    pub fn take_queued(&mut self) -> Option<CastGoal> {
+        self.queued.take()
+    }
+
+    /// 画面覆盖层的切换提示文案（v0.3.29）。
+    pub fn overlay_text(&self) -> String {
+        let ts = crate::castrelay::fmt_ms(self.target_ms());
+        if self.committing || self.relay.is_some() {
+            format!("新位置 {} 已就绪，正在切换电视…", ts)
+        } else {
+            format!("正在准备新位置 {}…电视继续播放当前内容", ts)
+        }
+    }
 }
 
 /// 投屏面板状态（v0.3.2）。
@@ -196,6 +278,12 @@ pub struct CastState {
     pub next_epoch: u64,
     /// 已为哪一集发起过「下一集预转码」（避免每帧重复发起）
     pub next_started: Option<usize>,
+    /// 平滑切换（v0.3.29）：准备新位置 / 切换电视期间保留旧中继继续服务
+    pub switch: Option<CastSwitch>,
+    /// 平滑切换请求代号（每次新请求 / 取消自增）
+    pub switch_seq: u64,
+    /// 当前中继开始向电视提供服务的时刻（v0.3.29：无连接防火墙提示从这时起算，不含新中继预热耗时）
+    pub relay_serve_t0: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -1447,8 +1535,20 @@ impl App {
         (secs.min(CAST_PRECACHE_MAX_SECS) as i64) * 1000
     }
 
+    /// 取消平滑切换：丢弃待命中继，并让后台准备线程放弃下发。
+    fn cancel_cast_switch(&mut self) {
+        self.cast.switch_seq = self.cast.switch_seq.wrapping_add(1);
+        if let Some(mut sw) = self.cast.switch.take() {
+            sw.cancel.store(true, Ordering::Relaxed);
+            if let Some(r) = sw.relay.take() {
+                r.stop();
+            }
+        }
+    }
+
     /// 换代投屏目标前停掉旧中继，并清空本机转码会话状态（新目标从零开始）。
     fn reset_cast_session(&mut self) {
+        self.cancel_cast_switch();
         self.drop_relay();
         self.drop_next_relay();
         self.cast.next_started = None;
@@ -1457,6 +1557,7 @@ impl App {
         self.cast.pos_base_ms = 0;
         self.cast.pos_t0 = None;
         self.cast.relay_client = false;
+        self.cast.relay_serve_t0 = None;
     }
 
     /// 后台启动本机转码中继（老设备兼容）：`ffmpeg -i` 探测片源最长 6 秒、扫描大 HLS 列表也要数秒，
@@ -1506,6 +1607,7 @@ impl App {
     pub fn poll_cast_relay(&mut self, ctx: &egui::Context) {
         let active = self.cast.active.is_some();
         let now = Instant::now();
+        let switching = self.cast.switch.is_some();
         let mut alive = false;
         if let Some(r) = self.cast.relay.clone() {
             let st = r.status();
@@ -1515,9 +1617,28 @@ impl App {
                 self.toast(format!("本机转码出错：{}", st.err));
             }
             if active && self.cast.compat {
-                // 老设备兼容：界面时间 = 本会话起点 + 电视已播估算位置（v0.3.24：转码前沿会提前缓存到
-                // 上限，不能再拿 `out_ms` 当播放位置——否则暂停时进度条会自己跑到预缓存前沿），时长保留片源总时长
-                if let Some(p) = self.player.as_mut() {
+                if let Some(sw) = self.cast.switch.as_ref() {
+                    // v0.3.29 平滑切换准备 / 下发期间：电视仍在播旧中继；界面停在目标位置，
+                    // 缓冲条显示待命中继已预转到的位置（准备阶段至少到目标位置）
+                    if let Some(p) = self.player.as_mut() {
+                        let target = sw.target_ms();
+                        let (start_ms, buf_end) = match sw.relay.as_ref() {
+                            Some(pr) => {
+                                let pst = pr.status();
+                                if pst.dur_ms > 0 {
+                                    p.dur = pst.dur_ms as f64 / 1000.0;
+                                }
+                                let start = if sw.committing { pst.start_ms.max(0) } else { target };
+                                (start, (pst.start_ms + pst.out_ms).max(start))
+                            }
+                            None => (target, target),
+                        };
+                        p.time = start_ms as f64 / 1000.0;
+                        p.buf_end = buf_end as f64 / 1000.0;
+                    }
+                } else if let Some(p) = self.player.as_mut() {
+                    // 老设备兼容：界面时间 = 本会话起点 + 电视已播估算位置（v0.3.24：转码前沿会提前缓存到
+                    // 上限，不能再拿 `out_ms` 当播放位置——否则暂停时进度条会自己跑到预缓存前沿），时长保留片源总时长
                     if st.dur_ms > 0 {
                         p.dur = st.dur_ms as f64 / 1000.0;
                     }
@@ -1530,8 +1651,9 @@ impl App {
                         p.buf_end = 0.0;
                     }
                 }
-                // v0.3.24：当前集已提前缓到上限 / 已全部转完 → 空闲档期用来预转下一集（只发起一次）
-                if !self.cast.busy && (st.finished || st.throttled) {
+                // v0.3.24：当前集已提前缓到上限 / 已全部转完 → 空闲档期用来预转下一集（只发起一次）；
+                // v0.3.29：切换准备期间不预转下一集（CPU / 磁盘留给新位置）
+                if !switching && !self.cast.busy && (st.finished || st.throttled) {
                     self.spawn_cast_next_prefetch();
                 }
             } else if active {
@@ -1540,10 +1662,15 @@ impl App {
                     p.buf_end = 0.0;
                 }
             }
+            let served_ms = self
+                .cast
+                .relay_serve_t0
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(st.elapsed_ms);
             if active
                 && !st.client
                 && !self.cast.relay_warned
-                && st.elapsed_ms >= 10_000
+                && served_ms >= 10_000
                 && !st.had_client
                 && self.cast.resume_tries == 0
             {
@@ -1564,7 +1691,8 @@ impl App {
                 }
             } else if self.cast.relay_client {
                 self.cast.relay_client = false;
-                if active && !st.finished && st.err.is_empty() && st.had_client {
+                // v0.3.29：平滑切换中电视会主动从旧中继断开（马上改连新中继），这不是掉线，不安排自动续播
+                if active && !switching && !st.finished && st.err.is_empty() && st.had_client {
                     // 电视播放途中主动断开（旧电视长连接超时等）：稍后用当前位置重建中继并重新投屏
                     self.cast.resume_at = Some(now + Duration::from_millis(1200));
                     if self.cast.resume_since.is_none() {
@@ -1575,7 +1703,7 @@ impl App {
             }
         }
         // 自动续播（正在下发 dlna::play / 等预热时 busy=true，不重复触发；中继已被清掉时也靠这里恢复）
-        if active && !self.cast.resume_failed && !self.cast.busy {
+        if active && !self.cast.resume_failed && !self.cast.busy && self.cast.switch.is_none() {
             if let Some(at) = self.cast.resume_at {
                 if now >= at {
                     self.cast.resume_at = None;
@@ -1583,9 +1711,190 @@ impl App {
                 }
             }
         }
-        if alive || self.cast.resume_at.is_some() || self.cast.busy || active {
+        if alive || self.cast.resume_at.is_some() || self.cast.busy || active || self.cast.switch.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
+    }
+
+    /// 老设备兼容「平滑切换」（v0.3.29）：保留当前旧中继继续给电视供流，后台启动新中继并预热；
+    /// 新中继就绪后才向电视下发新链接，下发成功后旧中继才停（电视端不出现中断 / 网络不通）。
+    /// 已有切换在准备 → 换成最新目标重新准备；正在下发 → 排队，下发完成立刻接上。
+    /// 返回 false 表示当前没有可保留的旧中继（调用方走重建兜底）。
+    fn cast_switch_to(&mut self, goal: CastGoal, prebuilt: Option<Arc<crate::castrelay::Relay>>) -> bool {
+        if self.cast.active.is_none() || !self.cast.compat || self.cast.relay.is_none() {
+            return false;
+        }
+        // 界面先跳到目标位置（电视仍播旧内容，等新中继就绪后切换）
+        if let Some(p) = self.player.as_mut() {
+            p.time = goal.start_ms.max(0) as f64 / 1000.0;
+        }
+        if self.cast.switch.is_some() {
+            self.cast.switch_seq = self.cast.switch_seq.wrapping_add(1);
+            let seq = self.cast.switch_seq;
+            let accepted = self
+                .cast
+                .switch
+                .as_mut()
+                .map(|sw| sw.accept_new_goal(seq, goal.clone()))
+                .unwrap_or(false);
+            if !accepted {
+                crate::castrelay::dbg_log(&format!(
+                    "switch_queue seq={} target_ms={} (正在下发旧切换，排队)",
+                    seq, goal.start_ms
+                ));
+                return true;
+            }
+            // 准备阶段被新目标取代：释放 CPU 给新目标，按新 seq 重新准备
+            self.drop_next_relay();
+            self.cast.next_started = None;
+            if let Some(r) = prebuilt {
+                if let Some(sw) = self.cast.switch.as_mut() {
+                    sw.relay = Some(r);
+                }
+                self.begin_cast_switch_push(seq);
+            } else {
+                self.launch_switch_prepare(seq);
+            }
+            return true;
+        }
+        self.cast.switch_seq = self.cast.switch_seq.wrapping_add(1);
+        let seq = self.cast.switch_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        // 新目标优先：丢掉下一集预转，腾出转码 CPU / 磁盘（切换完成后再由 poll 重新发起）
+        self.drop_next_relay();
+        self.cast.next_started = None;
+        self.cast.switch = Some(CastSwitch {
+            seq,
+            goal,
+            cancel,
+            relay: prebuilt,
+            committing: false,
+            queued: None,
+        });
+        if self.cast.switch.as_ref().and_then(|s| s.relay.as_ref()).is_some() {
+            self.begin_cast_switch_push(seq);
+        } else {
+            self.launch_switch_prepare(seq);
+        }
+        true
+    }
+
+    /// 后台准备新中继（不阻塞界面、不打断电视）：探测 / 裁剪播放列表 / 起转并预热到门槛。
+    /// 就绪后经 `Msg::CastSwitchReady` 回到 UI 线程，再由 `begin_cast_switch_push` 下发给电视。
+    fn launch_switch_prepare(&mut self, seq: u64) {
+        let Some(sw) = self.cast.switch.as_ref() else { return };
+        if sw.seq != seq || sw.committing {
+            return;
+        }
+        let goal = sw.goal.clone();
+        let cancel = sw.cancel.clone();
+        let Some(dev) = self.cast.active.clone() else { return };
+        let dev_addr = dev.addr.clone();
+        let precache_ms = Self::cast_precache_ms(self.native.cast_precache_secs);
+        let tx = self.tx.clone();
+        crate::castrelay::dbg_log(&format!(
+            "switch_prepare spawn seq={} req_start_ms={} keep_old=true",
+            seq, goal.start_ms
+        ));
+        let _ = std::thread::Builder::new()
+            .name("cast-switch-prep".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                // 极短防抖：快速连点 / 拖动松手时合并成最新目标，避免并发起多个探测 / ffmpeg
+                std::thread::sleep(Duration::from_millis(120));
+                let res = (|| -> Result<Arc<crate::castrelay::Relay>, String> {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CAST_SWITCH_CANCELLED.to_string());
+                    }
+                    let r = Arc::new(crate::castrelay::Relay::start_prefetch(
+                        &goal.url, &goal.ua, &goal.referer, &dev_addr, goal.start_ms, precache_ms,
+                    )?);
+                    let deadline = Instant::now() + Duration::from_secs(25);
+                    let mut ready = false;
+                    loop {
+                        if cancel.load(Ordering::Relaxed) || r.is_stopped() {
+                            r.stop();
+                            return Err(CAST_SWITCH_CANCELLED.to_string());
+                        }
+                        // 预热门槛与首次投屏一致（256KB 或 2 秒媒体）：就绪前不推给电视，避免电视空连报错
+                        if r.wait_ready(256_000, 2_000, Duration::from_millis(200)) {
+                            ready = true;
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    let st = r.status();
+                    crate::castrelay::dbg_log(&format!(
+                        "switch_prepare ready={} seq={} req_start_ms={} actual_start_ms={} produced={} out_ms={} took={}ms err={:?}",
+                        ready,
+                        seq,
+                        goal.start_ms,
+                        st.start_ms,
+                        st.produced,
+                        st.out_ms,
+                        t0.elapsed().as_millis(),
+                        st.err
+                    ));
+                    if cancel.load(Ordering::Relaxed) || r.is_stopped() {
+                        r.stop();
+                        return Err(CAST_SWITCH_CANCELLED.to_string());
+                    }
+                    if !st.err.is_empty() {
+                        r.stop();
+                        return Err(st.err);
+                    }
+                    if st.produced == 0 && st.finished {
+                        r.stop();
+                        return Err("新位置没有可播放的数据".to_string());
+                    }
+                    if !ready && st.produced == 0 {
+                        r.stop();
+                        return Err("准备新位置超时（本地转码未就绪，已保留原播放）".to_string());
+                    }
+                    Ok(r)
+                })();
+                let _ = tx.send(Msg::CastSwitchReady { seq, res });
+            });
+    }
+
+    /// 新中继已就绪：向电视下发新地址（Stop → SetAVTransportURI → Play，失败再试一次）。
+    /// 此时旧中继仍在服务，电视切过去立刻有数据；成功后由 `Msg::CastSwitchDone` 提交并停旧中继。
+    fn begin_cast_switch_push(&mut self, seq: u64) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        let Some(sw) = self.cast.switch.as_mut() else { return };
+        if sw.seq != seq || sw.committing {
+            return;
+        }
+        let Some(relay) = sw.relay.clone() else { return };
+        sw.committing = true;
+        let target = relay.url().to_string();
+        let title = sw.goal.title.clone();
+        let st = relay.status();
+        crate::castrelay::dbg_log(&format!(
+            "switch_push seq={} req_start_ms={} actual_start_ms={} produced={} out_ms={}",
+            seq, sw.goal.start_ms, st.start_ms, st.produced, st.out_ms
+        ));
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-switch-push".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let mut res = crate::dlna::play(&dev, &target, &title);
+                if res.is_err() {
+                    std::thread::sleep(Duration::from_millis(400));
+                    res = crate::dlna::play(&dev, &target, &title);
+                }
+                crate::castrelay::dbg_log(&format!(
+                    "switch_push done seq={} ok={} took={}ms err={:?}",
+                    seq,
+                    res.is_ok(),
+                    t0.elapsed().as_millis(),
+                    res.as_ref().err()
+                ));
+                let _ = tx.send(Msg::CastSwitchDone { seq, res });
+            });
     }
 
     /// 后台线程：本机中继预热到一段数据（或结束 / 出错 / 超时）后，向电视下发播放。
@@ -1711,13 +2020,13 @@ impl App {
         });
     }
 
-    /// 切到下一集时尝试接管已提前转码好的中继（v0.3.24）：
-    /// 集序号 / 片源地址 / 起转偏移都一致才接管（缓存里已有数据，电视连上即播）；否则返回 false 走新建中继。
-    fn try_adopt_next_relay(&mut self, url: &str, start_ms: i64) -> bool {
-        let Some((ep_idx, title)) = self.player.as_ref().map(|p| (p.ep_idx, p.title.clone())) else {
+    /// 切到下一集时尝试接管已提前转码好的中继（v0.3.24 / v0.3.29）：
+    /// 集序号 / 片源地址 / 起转偏移都一致才接管（缓存里已有数据，电视连上即播）；
+    /// 接管走平滑切换（旧中继保留到电视切过去为止，不出现中断）；不匹配时返回 false 走新建中继。
+    fn try_adopt_next_relay(&mut self, url: &str, title: &str, start_ms: i64) -> bool {
+        let Some(ep_idx) = self.player.as_ref().map(|p| p.ep_idx) else {
             return false;
         };
-        let Some(dev) = self.cast.active.clone() else { return false };
         let ok = self.cast.next_relay.is_some()
             && self.cast.next_ep == Some(ep_idx)
             && self.cast.next_start_ms == start_ms
@@ -1726,27 +2035,48 @@ impl App {
             return false;
         }
         let Some(next) = self.cast.next_relay.take() else { return false };
-        self.drop_relay();
-        self.drop_next_relay();
-        self.cast.next_started = None;
-        self.cast.relay_err.clear();
-        self.cast.relay_warned = false;
-        self.cast.pos_t0 = None;
-        self.cast.relay_client = false;
-        self.cast.resume_tries = 0;
-        self.cast.resume_since = None;
-        self.cast.resume_at = None;
-        self.cast.resume_failed = false;
-        let target = next.url().to_string();
+        self.cast.next_ep = None;
+        self.cast.next_src.clear();
+        self.cast.next_start_ms = 0;
+        self.cast.next_epoch = self.cast.next_epoch.wrapping_add(1);
         let pst = next.status();
         crate::castrelay::dbg_log(&format!(
             "next_prefetch adopt ep={} start_ms={} produced={} out_ms={} finished={}",
             ep_idx, start_ms, pst.produced, pst.out_ms, pst.finished
         ));
+        if self.cast.active.is_some() && self.cast.compat && self.cast.relay.is_some() {
+            let (ua, referer) = self
+                .player
+                .as_ref()
+                .map(|p| (p.ua.clone(), p.referer.clone()))
+                .unwrap_or_default();
+            let goal = CastGoal {
+                url: url.to_string(),
+                title: title.to_string(),
+                ua,
+                referer,
+                start_ms,
+                manual: true,
+            };
+            return self.cast_switch_to(goal, Some(next));
+        }
+        // 没有旧中继可保留（极端情况）：退回直接接管
+        let Some(dev) = self.cast.active.clone() else { return false };
+        self.drop_relay();
         // 界面时间基准用中继实际起点（HLS 对齐到的分片起点可能略早于请求的位置）
         self.cast.pos_base_ms = pst.start_ms.max(0);
+        self.cast.pos_t0 = None;
+        self.cast.relay_client = false;
+        self.cast.relay_err.clear();
+        self.cast.relay_warned = false;
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
+        let target = next.url().to_string();
         self.cast.relay = Some(next);
-        self.spawn_cast_play(dev, target, title, "cast-play");
+        self.cast.relay_serve_t0 = Some(Instant::now());
+        self.spawn_cast_play(dev, target, title.to_string(), "cast-play");
         true
     }
 
@@ -1826,11 +2156,17 @@ impl App {
         self.cast.resume_since = None;
         self.cast.resume_at = None;
         self.cast.resume_failed = false;
+        // v0.3.29：平滑切换——旧中继继续给电视供流（电视不中断），新中继后台就绪后再切电视
+        let (f_url, f_title, f_ua, f_ref) = (url.clone(), title.clone(), ua.clone(), referer.clone());
+        let goal = CastGoal { url, title, ua, referer, start_ms, manual: true };
+        if self.cast_switch_to(goal, None) {
+            return true;
+        }
         if let Some(p) = self.player.as_mut() {
             p.time = start_ms as f64 / 1000.0;
         }
-        // 后台重建中继：ffmpeg 探测 / 起转不再阻塞界面（拖动进度条松手后不卡顿）
-        self.spawn_cast_relay(dev, title, url, ua, referer, start_ms);
+        // 没有旧中继可保留时的兜底：后台重建中继（ffmpeg 探测 / 起转不阻塞界面）
+        self.spawn_cast_relay(dev, f_title, f_url, f_ua, f_ref, start_ms);
         true
     }
 
@@ -1928,7 +2264,8 @@ impl App {
             }
         }
         let Some(dev) = self.cast.active.take() else { return };
-        // 先停本机转码中继（Drop 会结束 ffmpeg 与 HTTP 服务）与下一集预转码
+        // 先取消平滑切换（丢弃待命中继），再停本机转码中继（Drop 会结束 ffmpeg 与 HTTP 服务）与下一集预转码
+        self.cancel_cast_switch();
         self.drop_relay();
         self.drop_next_relay();
         self.cast.next_started = None;
@@ -1937,6 +2274,7 @@ impl App {
         self.cast.pos_base_ms = 0;
         self.cast.pos_t0 = None;
         self.cast.relay_client = false;
+        self.cast.relay_serve_t0 = None;
         self.cast.resume_tries = 0;
         self.cast.resume_since = None;
         self.cast.resume_at = None;
@@ -1990,13 +2328,25 @@ impl App {
             .as_ref()
             .map(|p| (p.ua.clone(), p.referer.clone()))
             .unwrap_or_default();
-        // 老设备兼容：换集 / 换台时重建中继（从头转新片源；后台准备不阻塞界面），普通模式直接用原地址
+        // 老设备兼容：换集 / 换台时平滑切换（旧中继继续播，新中继准备好再切电视），普通模式直接用原地址
         if self.cast.compat {
             if let Some(p) = self.player.as_mut() {
                 p.time = start_ms.max(0) as f64 / 1000.0;
             }
             // v0.3.24：下一集已提前转码缓存好（片源 / 起点一致）→ 直接接管，电视秒开
-            if self.try_adopt_next_relay(url, start_ms) {
+            if self.try_adopt_next_relay(url, title, start_ms) {
+                return true;
+            }
+            // v0.3.29：有旧中继时平滑切换（保留旧中继到新中继就绪并切过电视）
+            let goal = CastGoal {
+                url: url.to_string(),
+                title: title.to_string(),
+                ua: ua.clone(),
+                referer: referer.clone(),
+                start_ms,
+                manual: true,
+            };
+            if self.cast_switch_to(goal, None) {
                 return true;
             }
             self.spawn_cast_relay(dev, title.to_string(), url.to_string(), ua, referer, start_ms);
@@ -2013,6 +2363,7 @@ impl App {
         self.cast.busy = false;
         self.cast.scanning = false;
         self.cast.err.clear();
+        self.cancel_cast_switch();
         self.drop_relay();
         self.drop_next_relay();
         self.cast.next_started = None;
@@ -2021,6 +2372,7 @@ impl App {
         self.cast.pos_base_ms = 0;
         self.cast.pos_t0 = None;
         self.cast.relay_client = false;
+        self.cast.relay_serve_t0 = None;
         self.cast.resume_tries = 0;
         self.cast.resume_since = None;
         self.cast.resume_at = None;
@@ -2320,6 +2672,7 @@ impl App {
                             seq, start_ms, actual_start
                         ));
                         self.cast.relay = Some(relay);
+                        self.cast.relay_serve_t0 = Some(Instant::now());
                         self.cast.pos_base_ms = actual_start;
                         self.cast.pos_t0 = None;
                         self.cast.relay_client = false;
@@ -2340,6 +2693,121 @@ impl App {
                             self.cast.resume_at = Some(Instant::now() + Duration::from_millis(1500));
                         } else {
                             self.toast(msg);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            Msg::CastSwitchReady { seq, res } => {
+                let cur = matches!(self.cast.switch.as_ref(), Some(s) if s.seq == seq && !s.committing);
+                if !cur {
+                    // 已被更新目标 / 断开投屏取代：丢弃（Relay 的 Drop 会停掉新中继）
+                    return;
+                }
+                match res {
+                    Ok(relay) => {
+                        let st = relay.status();
+                        crate::castrelay::dbg_log(&format!(
+                            "switch_ready seq={} start_ms={} produced={} out_ms={}",
+                            seq, st.start_ms, st.produced, st.out_ms
+                        ));
+                        if let Some(sw) = self.cast.switch.as_mut() {
+                            if let Some(old) = sw.relay.replace(relay) {
+                                old.stop();
+                            }
+                        }
+                        self.begin_cast_switch_push(seq);
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        if e == CAST_SWITCH_CANCELLED {
+                            return;
+                        }
+                        let manual = self.cast.switch.as_ref().map(|s| s.goal.manual).unwrap_or(false);
+                        if let Some(sw) = self.cast.switch.take() {
+                            if let Some(r) = sw.relay {
+                                r.stop();
+                            }
+                        }
+                        crate::castrelay::dbg_log(&format!("switch_failed seq={} err={}", seq, e));
+                        if manual {
+                            self.toast(format!("切换失败，电视继续播放原内容：{}", e));
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            Msg::CastSwitchDone { seq, res } => {
+                let cur = matches!(self.cast.switch.as_ref(), Some(s) if s.seq == seq && s.committing);
+                if !cur {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        let Some(mut sw) = self.cast.switch.take() else { return };
+                        let Some(new_relay) = sw.relay.take() else { return };
+                        let pst = new_relay.status();
+                        // 提交：新中继接管，旧中继停止（此前旧中继一直服务电视，电视切过去立刻有数据）
+                        let old = self.cast.relay.replace(new_relay);
+                        if let Some(o) = old {
+                            o.stop();
+                        }
+                        self.cast.relay_serve_t0 = Some(Instant::now());
+                        self.cast.pos_base_ms = pst.start_ms.max(0);
+                        self.cast.pos_t0 = None;
+                        self.cast.relay_client = false;
+                        self.cast.relay_err.clear();
+                        self.cast.relay_warned = false;
+                        self.cast.resume_tries = 0;
+                        self.cast.resume_since = None;
+                        self.cast.resume_at = None;
+                        self.cast.resume_failed = false;
+                        self.cast.next_started = None;
+                        // 电视迟迟不来连新中继（个别电视 Play 后不拉流）：12 秒后按看门狗重试（连上即清除）
+                        if !self.cast.relay.as_ref().map(|r| r.status().client).unwrap_or(true) {
+                            self.cast.resume_at = Some(Instant::now() + Duration::from_millis(12_000));
+                        }
+                        if let Some(p) = self.player.as_mut() {
+                            if pst.dur_ms > 0 {
+                                p.dur = pst.dur_ms as f64 / 1000.0;
+                            }
+                            p.time = (pst.start_ms + pst.played_ms).max(0) as f64 / 1000.0;
+                            p.buf_end = (pst.start_ms + pst.out_ms).max(0) as f64 / 1000.0;
+                        }
+                        crate::castrelay::dbg_log(&format!(
+                            "switch_commit seq={} start_ms={} produced={} out_ms={}",
+                            seq, pst.start_ms, pst.produced, pst.out_ms
+                        ));
+                        if let Some(goal) = sw.take_queued() {
+                            crate::castrelay::dbg_log(&format!(
+                                "switch_queued_start seq={} target_ms={}",
+                                seq, goal.start_ms
+                            ));
+                            self.cast_switch_to(goal, None);
+                        }
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        let Some(sw) = self.cast.switch.take() else { return };
+                        if let Some(r) = sw.relay {
+                            r.stop();
+                        }
+                        crate::castrelay::dbg_log(&format!(
+                            "switch_push_failed seq={} err={} manual={}",
+                            seq, e, sw.goal.manual
+                        ));
+                        // 新地址下发失败：旧中继仍在，尽量把电视恢复到旧链接播放
+                        let restore = self
+                            .cast
+                            .active
+                            .clone()
+                            .zip(self.cast.relay.as_ref().map(|r| r.url().to_string()));
+                        if let Some((dev, target)) = restore {
+                            let title = self.player.as_ref().map(|p| p.title.clone()).unwrap_or_default();
+                            self.spawn_cast_play(dev, target, title, "cast-restore");
+                        }
+                        if sw.goal.manual {
+                            self.toast(format!("切换失败，已继续播放原内容：{}", e));
                         }
                         ctx.request_repaint();
                     }
@@ -2529,6 +2997,9 @@ impl App {
                     r.set_precache_ms(ms);
                 }
                 if let Some(r) = self.cast.next_relay.as_ref() {
+                    r.set_precache_ms(ms);
+                }
+                if let Some(r) = self.cast.switch.as_ref().and_then(|s| s.relay.as_ref()) {
                     r.set_precache_ms(ms);
                 }
                 if secs == 0 {
@@ -3416,6 +3887,59 @@ mod tests {
         left.sort();
         assert_eq!(left, vec!["a|2|0", "b|1|0"]);
         assert!(!purge_resume_for(&mut map, "a", "1"));
+    }
+
+    fn switch_goal(ms: i64, manual: bool) -> CastGoal {
+        CastGoal {
+            url: "https://example/v.m3u8".into(),
+            title: "测试剧".into(),
+            ua: "UA/1".into(),
+            referer: "https://ref/".into(),
+            start_ms: ms,
+            manual,
+        }
+    }
+
+    #[test]
+    fn cast_switch_prefers_latest_goal_and_queues_while_pushing() {
+        // 准备阶段：新目标直接替换旧准备（旧线程被取消、seq 更新），界面提示跟着最新目标
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sw = CastSwitch {
+            seq: 1,
+            goal: switch_goal(10_000, true),
+            cancel: cancel.clone(),
+            relay: None,
+            committing: false,
+            queued: None,
+        };
+        assert_eq!(sw.target_ms(), 10_000);
+        assert!(sw.overlay_text().contains("正在准备新位置"));
+        assert!(sw.accept_new_goal(2, switch_goal(20_000, true)));
+        assert_eq!(sw.seq, 2);
+        assert_eq!(sw.goal.start_ms, 20_000);
+        assert_eq!(sw.target_ms(), 20_000);
+        assert!(cancel.load(Ordering::Relaxed), "被替换的准备线程应被通知取消");
+        assert!(sw.queued.is_none());
+        // 下发阶段：正在切电视时不打断（不改 goal / seq），新目标只排队；界面显示最新排队目标
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let mut sw2 = CastSwitch {
+            seq: 5,
+            goal: switch_goal(30_000, true),
+            cancel: cancel2.clone(),
+            relay: None,
+            committing: true,
+            queued: None,
+        };
+        assert!(!sw2.accept_new_goal(6, switch_goal(40_000, true)));
+        assert_eq!(sw2.goal.start_ms, 30_000, "正在下发的目标不变");
+        assert_eq!(sw2.seq, 5, "下发中的请求代号不变（仍等它的回包）");
+        assert_eq!(sw2.queued.as_ref().map(|g| g.start_ms), Some(40_000));
+        assert_eq!(sw2.target_ms(), 40_000);
+        assert!(sw2.overlay_text().contains("正在切换电视"));
+        assert!(!cancel2.load(Ordering::Relaxed), "下发阶段不取消当前切换");
+        let q = sw2.take_queued().expect("应能取走排队目标");
+        assert_eq!(q.start_ms, 40_000);
+        assert!(sw2.take_queued().is_none());
     }
 
     #[test]

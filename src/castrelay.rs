@@ -745,6 +745,82 @@ fn probe_fps_segment(ffmpeg: &Path, seg_url: &str, ua: &str, referer: &str) -> O
     parse_probe_fps(&text)
 }
 
+/// HLS 点播播放列表缓存（v0.3.29）：同一片源短时间内反复拖动 / 反复投屏时复用已解析的分片表，
+/// 省去再取 master / 媒体列表的 1~3 秒网络耗时（切换进度点时电视更快看到新位置）。
+/// 只缓存 VOD 列表（直播列表会滚动变化）；TTL 5 分钟、最多 8 条。
+const HLS_CACHE_TTL: Duration = Duration::from_secs(300);
+const HLS_CACHE_MAX: usize = 8;
+
+struct HlsCacheEntry {
+    key: String,
+    at: Instant,
+    pl: HlsPlaylist,
+}
+
+static HLS_CACHE: Mutex<Vec<HlsCacheEntry>> = Mutex::new(Vec::new());
+
+fn hls_cache_key(src: &str, ua: &str, referer: &str) -> String {
+    format!("{}\n{}\n{}", src.trim(), ua.trim(), referer.trim())
+}
+
+fn hls_cache_get(key: &str) -> Option<HlsPlaylist> {
+    let mut cache = HLS_CACHE.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|e| now.duration_since(e.at) < HLS_CACHE_TTL);
+    cache.iter().find(|e| e.key == key).map(|e| e.pl.clone())
+}
+
+fn hls_cache_put(key: String, pl: &HlsPlaylist) {
+    if !pl.is_vod() || pl.total_ms <= 0 {
+        return;
+    }
+    let mut cache = HLS_CACHE.lock().unwrap();
+    let now = Instant::now();
+    cache.retain(|e| now.duration_since(e.at) < HLS_CACHE_TTL && e.key != key);
+    cache.push(HlsCacheEntry {
+        key,
+        at: now,
+        pl: pl.clone(),
+    });
+    if cache.len() > HLS_CACHE_MAX {
+        let drop_n = cache.len() - HLS_CACHE_MAX;
+        cache.drain(..drop_n);
+    }
+}
+
+#[cfg(test)]
+fn hls_cache_clear() {
+    HLS_CACHE.lock().unwrap().clear();
+}
+
+/// 帧率探测缓存（v0.3.29）：同一分片的帧率结果（含探测失败）复用，避免每次拖回前半段都再等 4 秒探测。
+const FPS_CACHE_MAX: usize = 16;
+static FPS_CACHE: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+
+fn probe_fps_cached(ffmpeg: &Path, seg_url: &str, ua: &str, referer: &str) -> Option<String> {
+    if seg_url.trim().is_empty() {
+        return None;
+    }
+    let key = format!("{}\n{}\n{}", seg_url.trim(), ua.trim(), referer.trim());
+    if let Some(hit) = FPS_CACHE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.clone())
+    {
+        return hit;
+    }
+    let v = probe_fps_segment(ffmpeg, seg_url, ua, referer)
+        .or_else(|| probe_source(ffmpeg, seg_url, ua, referer).ok().and_then(|(_, _, _, f)| f));
+    let mut cache = FPS_CACHE.lock().unwrap();
+    if cache.len() >= FPS_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push((key, v.clone()));
+    v
+}
+
 /// HLS 快速路径：自己取 m3u8（1~2 个请求，通常不到 1 秒；旧流程 `ffmpeg -i` 探测要 5~8 秒）——
 /// - 点播（`#EXT-X-ENDLIST` / `VOD`）：解析全部分片得到准确时长，裁剪出「从当前播放位置所在分片开始」的
 ///   播放列表交给 ffmpeg（`playlist_url` 为本机提供的地址），一开读就抓目标分片转码（起点准确、起播快）；
@@ -762,6 +838,17 @@ fn plan_hls(
     if !looks_like_hls(src) {
         return None;
     }
+    // 同一片源再次起转（拖动 / 换进度 / 重投）：直接复用已解析的点播分片表
+    let key = hls_cache_key(src, ua, referer);
+    if let Some(pl) = hls_cache_get(&key) {
+        dbg_log(&format!(
+            "hls_cache hit src={} segments={} total_ms={}",
+            src,
+            pl.segments.len(),
+            pl.total_ms
+        ));
+        return Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl));
+    }
     let (final_url, mut text) = http_get_text(src, ua, referer, HLS_FETCH_TIMEOUT).ok()?;
     let base = final_url;
     if text.contains("#EXT-X-STREAM-INF") {
@@ -769,9 +856,11 @@ fn plan_hls(
         let variant = pick_master_variant(&text, &base)?;
         let (v_final, v_text) = http_get_text(&variant, ua, referer, HLS_FETCH_TIMEOUT).ok()?;
         let pl = parse_hls_media(&v_text, &v_final)?;
+        hls_cache_put(key, &pl);
         return Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl));
     }
     let pl = parse_hls_media(&text, &base)?;
+    hls_cache_put(key, &pl);
     Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl))
 }
 
@@ -805,9 +894,7 @@ fn plan_hls_with(
     let need_fps = pl.segments.iter().skip(idx + 1).any(|s| s.discontinuity);
     let fps = if need_fps {
         let seg_url = pl.segments.get(idx).map(|s| s.url.as_str()).unwrap_or("");
-        probe_fps_segment(ffmpeg, seg_url, ua, referer).or_else(|| {
-            probe_source(ffmpeg, seg_url, ua, referer).ok().and_then(|(_, _, _, f)| f)
-        })
+        probe_fps_cached(ffmpeg, seg_url, ua, referer)
     } else {
         None
     };
@@ -2578,6 +2665,67 @@ mod tests {
         relay.stop();
         stop.store(true, Ordering::Relaxed);
         drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 真实 ffmpeg 集成测试（v0.3.29）：同一 HLS 片源第二次起转（模拟拖动进度条换位置）
+    /// 复用缓存的点播分片表——不再请求 m3u8（省 1~3 秒），而是直接按新位置裁剪并抓分片。
+    #[test]
+    fn relay_hls_playlist_cache_reused_on_second_seek_with_real_ffmpeg() {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_hls_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = hidden_cmd(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+            .args(["-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "aac", "-b:a", "64k"])
+            .args(["-f", "hls", "-hls_time", "2", "-hls_list_size", "0"])
+            .arg("-hls_segment_filename")
+            .arg(dir.join("seg%d.ts"))
+            .arg(dir.join("index.m3u8"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 HLS 失败");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (port, log) = spawn_test_file_server(dir.clone(), stop.clone());
+        let src = format!("http://127.0.0.1:{}/index.m3u8", port);
+        let wait_progress = |r: &Relay, min_ms: i64| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                let s = r.status();
+                if s.out_ms >= min_ms || s.finished || !s.err.is_empty() {
+                    return s;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            r.status()
+        };
+        // 第一次起转（0 秒）：取一次 m3u8
+        let r1 = Relay::start_from_with_ffmpeg(&ff, &src, "UA/1", "https://ref.example/", "192.168.3.23:9197", 0).unwrap();
+        let s1 = wait_progress(&r1, 1_000);
+        assert!(s1.err.is_empty(), "第一次起转出错：{}", s1.err);
+        r1.stop();
+        drop(r1);
+        let count_pl = || log.lock().unwrap().iter().filter(|l| l.starts_with("/index.m3u8 ||")).count();
+        let after_first = count_pl();
+        assert_eq!(after_first, 1, "第一次应只取一次 m3u8：{:?}", log.lock().unwrap());
+
+        // 第二次起转（4 秒处，模拟拖动）：命中缓存，不再请求 m3u8，起点对齐到第 3 个 2 秒分片
+        let r2 = Relay::start_from_with_ffmpeg(&ff, &src, "UA/1", "https://ref.example/", "192.168.3.23:9197", 4_000).unwrap();
+        let st2 = r2.status();
+        assert_eq!(st2.start_ms, 4_000, "新位置应对齐到分片起点");
+        let s2 = wait_progress(&r2, 1_000);
+        assert!(s2.err.is_empty(), "第二次起转出错：{}", s2.err);
+        assert!(s2.out_ms > 0 || s2.finished, "第二次应能正常转出");
+        assert_eq!(count_pl(), after_first, "第二次起转应复用缓存的播放列表（不再请求 m3u8）：{:?}", log.lock().unwrap());
+        r2.stop();
+        drop(r2);
+        stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
