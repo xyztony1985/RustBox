@@ -1,6 +1,6 @@
 # TVBox·RS
 
-> **本文件是 v0.1.0 的历史版本说明（保留不删）**。当前最新版本为 **v0.3.17（RustBox）**，请先看 [`README_V3_17.md`](README_V3_17.md) 与 [`docs/DESIGN_V3_17.md`](docs/DESIGN_V3_17.md)（README_V3_17 是最新情况的完整现状说明）。
+> **本文件是 v0.1.0 的历史版本说明（保留不删）**。当前最新版本为 **v0.3.18（RustBox）**，请先看 [`README_V3_18.md`](README_V3_18.md) 与 [`docs/DESIGN_V3_18.md`](docs/DESIGN_V3_18.md)（README_V3_18 是最新情况的完整现状说明）。
 
 用 Rust 写的 **TVBox 兼容客户端**：解析 TVBox 订阅配置 → 聚合搜索 / 分类浏览 / 详情选集 / 解析播放 / 直播，自带一套 **电视遥控器友好** 的网页播放器，单个可执行文件即可运行。
 

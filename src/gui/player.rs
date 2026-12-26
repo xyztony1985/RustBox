@@ -121,6 +121,9 @@ pub struct PlayerState {
     pub info_at: Option<Instant>,
     /// 鼠标悬停在「i」图标或信息卡片上时续期；过期即收起
     pub info_hover_until: Option<Instant>,
+    // ── 画面点击暂停 / 播放（v0.3.18）
+    /// 上一帧鼠标左键是否按下（用于轮询系统按键做边沿检测）
+    pub video_click_down: bool,
 }
 
 /// 当前播放媒体的技术信息（v0.3.14 信息面板）：全部来自 mpv 属性，播放器不自己探测。
@@ -284,6 +287,7 @@ pub fn play_from_detail(app: &mut App) {
         info_probed: false,
         info_at: None,
         info_hover_until: None,
+        video_click_down: true, // 初始视为已按下：进入播放器的那一下点击不切暂停
     });
     start_current(app);
 }
@@ -343,6 +347,7 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         info_probed: false,
         info_at: None,
         info_hover_until: None,
+        video_click_down: true, // 初始视为已按下：进入播放器的那一下点击不切暂停
     });
     start_current(app);
 }
@@ -1058,7 +1063,7 @@ pub fn on_btn_right(app: &mut App, btn: PlayerBtn, _ctx: &egui::Context) {
 // ───────────────────────────── 键盘 ─────────────────────────────
 
 pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
-    let (left, right, up, down, enter, space, esc, full_key, page_up, page_down) = ctx.input(|i| {
+    let (left, right, up, down, enter, space, esc, full_key, page_up, page_down, cast_key) = ctx.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowLeft),
             i.key_pressed(egui::Key::ArrowRight),
@@ -1070,6 +1075,8 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
             i.key_pressed(egui::Key::F),
             i.key_pressed(egui::Key::PageUp),
             i.key_pressed(egui::Key::PageDown),
+            // v0.3.18：投屏按钮移到标题栏后，全屏（无标题栏）下用 C 打开投屏面板
+            i.key_pressed(egui::Key::C),
         )
     });
     // 任意按键都算“有操作”：全屏隐藏控制条后按键会重新显示
@@ -1150,6 +1157,10 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
     }
     if full_key {
         set_fullscreen(app, ctx, !app.fullscreen);
+    }
+    if cast_key {
+        app.cast_open();
+        return;
     }
     // 上一集 / 下一集快捷入口（全屏、浮窗关闭时都可直接按）
     if page_up || page_down {
@@ -1709,23 +1720,22 @@ fn advance_next_episode(app: &mut App) -> bool {
 
 // ───────────────────────────── 绘制 ─────────────────────────────
 
+/// 底部控制条的按钮列表（v0.3.18）：
+/// - 「选集」入口移到剧名旁（见 `ep_chip_geom`），不再占底栏按钮；
+/// - 「投屏」「全屏」移到窗口标题栏图标（全屏下按 C 投屏、Esc / F 退出全屏）。
 fn btn_list(
     kind: PlayerKind,
     src_total: usize,
     parse_total: usize,
-    ep_total: usize,
+    _ep_total: usize,
 ) -> Vec<(PlayerBtn, String, bool)> {
     match kind {
         PlayerKind::Vod => {
-            // 上一集 / 下一集不再各占一个按钮：合并为「选集」入口（悬停浮窗 + 浮窗内上一集 / 下一集 + PgUp / PgDn）
             let mut v = vec![
                 (PlayerBtn::Rew, "« 10 秒".to_string(), false),
                 (PlayerBtn::PlayPause, String::new(), true),
                 (PlayerBtn::Fwd, "10 秒 »".to_string(), false),
             ];
-            if ep_total > 1 {
-                v.push((PlayerBtn::Episodes, ep_btn_label(0, ep_total), false));
-            }
             // 片头 / 片尾偏移标记（v0.3.12）：点击把当前播放进度记为本片的片头 / 片尾偏移
             v.push((PlayerBtn::MarkIntro, "片头".to_string(), false));
             v.push((PlayerBtn::MarkOutro, "片尾".to_string(), false));
@@ -1735,8 +1745,6 @@ fn btn_list(
             if parse_total > 0 {
                 v.push((PlayerBtn::Reparse, "换解析".to_string(), false));
             }
-            v.push((PlayerBtn::Cast, "投屏".to_string(), false));
-            v.push((PlayerBtn::Fullscreen, "全屏".to_string(), false));
             v.push((PlayerBtn::Close, "退出".to_string(), false));
             v
         }
@@ -1744,20 +1752,63 @@ fn btn_list(
             (PlayerBtn::PrevCh, "上一频道".to_string(), false),
             (PlayerBtn::PlayPause, String::new(), true),
             (PlayerBtn::NextCh, "下一频道".to_string(), false),
-            (PlayerBtn::Cast, "投屏".to_string(), false),
-            (PlayerBtn::Fullscreen, "全屏".to_string(), false),
             (PlayerBtn::Close, "退出".to_string(), false),
         ],
     }
 }
 
-/// 「选集」按钮文案：`选集 3/24`（超过 999 集时只显示「选集」，避免把按钮撑宽）。
+/// 「选集」入口文案：`选集 3/24`（超过 999 集时只显示「选集」，避免把入口撑宽）。
 fn ep_btn_label(ep_idx: usize, ep_total: usize) -> String {
     if ep_total > 999 {
         return "选集".to_string();
     }
     let cur = ep_idx.min(ep_total.saturating_sub(1)) + 1;
     format!("选集 {}/{}", cur, ep_total)
+}
+
+/// 画面点击切换暂停 / 播放的命中判定（纯函数，便于测试）：
+/// 只在鼠标左键「按下沿」、正在本机播放（非投屏）、没有面板 / 浮窗 / 信息卡片挡住、且光标落在画面区时触发。
+pub(crate) fn video_click_toggles(
+    down: bool,
+    prev_down: bool,
+    playing: bool,
+    overlay_open: bool,
+    cursor: Option<Pos2>,
+    video: Rect,
+) -> bool {
+    down && !prev_down && playing && !overlay_open && cursor.map(|c| video.contains(c)).unwrap_or(false)
+}
+
+/// 剧名旁「选集」入口几何（纯计算，便于测试）：返回 (截断后的剧名, 入口矩形)。
+/// `ep_label` 为空（非点播 / 只有 1 集）时不画入口，剧名可用满整个左侧信息区。
+pub(crate) fn ep_chip_geom(
+    screen: Rect,
+    fullscreen: bool,
+    bar_top: f32,
+    title: &str,
+    ep_label: &str,
+) -> (String, Option<Rect>) {
+    let left_pad = if fullscreen { 24.0 } else { 22.0 };
+    let left_w = if fullscreen {
+        (screen.width() * 0.24).clamp(170.0, 320.0)
+    } else {
+        (screen.width() * 0.30).clamp(240.0, 400.0)
+    };
+    let title_size = if fullscreen { 15.5 } else { 18.0 };
+    let x0 = screen.left() + left_pad;
+    let avail = (left_w - 8.0).max(80.0);
+    if ep_label.is_empty() {
+        return (theme::truncate(title, avail, title_size), None);
+    }
+    let chip_h = if fullscreen { 24.0 } else { 28.0 };
+    let chip_w = (theme::text_w(ep_label, 12.5) + 20.0).clamp(58.0, 136.0);
+    let title_max = (avail - chip_w - 10.0).max(40.0);
+    let t = theme::truncate(title, title_max, title_size);
+    let tw = theme::text_w(&t, title_size);
+    let cy = if fullscreen { bar_top + 46.0 } else { bar_top + 44.0 };
+    let cx = (x0 + tw + 12.0).min(x0 + avail - chip_w).max(x0);
+    let chip = Rect::from_min_size(Pos2::new(cx, cy - chip_h / 2.0), Vec2::new(chip_w, chip_h));
+    (t, Some(chip))
 }
 
 // ───────────────────────────── 选集浮窗 ─────────────────────────────
@@ -2017,6 +2068,56 @@ pub(crate) fn info_tech_rows(info: &MediaInfo, casting: bool) -> Vec<(&'static s
             parts.push(format!("音频 {}", ab));
         }
         rows.push(("码率", parts.join(" · ")));
+    }
+    rows
+}
+
+/// 信息卡片里的「来源」行（v0.3.18）：原先显示在剧名底下的那行信息（集数 / 集名 / 站点 / 线路 / 解析 / 投屏中）
+/// 收敛进视频信息卡片，控制条只留剧名 + 选集入口。
+pub(crate) struct SourceCtx<'a> {
+    pub ep_idx: usize,
+    pub ep_total: usize,
+    pub ep_name: &'a str,
+    pub site_name: &'a str,
+    pub via: &'a str,
+    /// 1 起的解析器序号（手动指定的解析器）
+    pub parse_no: Option<usize>,
+    pub cast_name: Option<&'a str>,
+    pub live_ch: usize,
+    pub live_total: usize,
+}
+
+pub(crate) fn info_source_rows(kind: PlayerKind, s: &SourceCtx) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    match kind {
+        PlayerKind::Vod => {
+            if s.ep_total > 0 {
+                rows.push(("剧集", format!("第 {} / {} 集", s.ep_idx + 1, s.ep_total)));
+            }
+            if !s.ep_name.trim().is_empty() {
+                rows.push(("集名", s.ep_name.trim().to_string()));
+            }
+            if !s.site_name.trim().is_empty() {
+                rows.push(("站点", s.site_name.trim().to_string()));
+            }
+            if !s.via.trim().is_empty() {
+                rows.push(("线路", s.via.trim().to_string()));
+            }
+            if let Some(n) = s.parse_no {
+                rows.push(("解析", format!("解析#{}", n)));
+            }
+        }
+        PlayerKind::Live => {
+            if s.live_total > 0 {
+                rows.push(("频道", format!("第 {} / {} 台", s.live_ch + 1, s.live_total)));
+            }
+            if s.live_total > 0 {
+                rows.push(("来源", "频道列表来自当前直播源".to_string()));
+            }
+        }
+    }
+    if let Some(cn) = s.cast_name {
+        rows.push(("投屏", format!("投屏中：{}", cn)));
     }
     rows
 }
@@ -2591,7 +2692,13 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     struct Snap {
         kind: PlayerKind,
         title: String,
-        sub: String,
+        /// v0.3.18：原剧名底下的信息行内容（集名 / 站点 / 线路 / 解析 / 直播频道）并入视频信息卡片
+        ep_name: String,
+        site_name: String,
+        via: String,
+        parse_no: Option<usize>,
+        live_ch: usize,
+        live_total: usize,
         status: PlayStatus,
         err: String,
         tried: Vec<Tried>,
@@ -2627,15 +2734,6 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 PlayerBtn::PlayPause => {
                     b.1 = if p.paused { "播放".to_string() } else { "暂停".to_string() };
                 }
-                PlayerBtn::Episodes => {
-                    b.1 = ep_btn_label(p.ep_idx, ep_total);
-                }
-                PlayerBtn::Cast => {
-                    b.1 = if cast_name.is_some() { "投屏中".to_string() } else { "投屏".to_string() };
-                }
-                PlayerBtn::Fullscreen => {
-                    b.1 = if fullscreen { "退出全屏".to_string() } else { "全屏".to_string() };
-                }
                 _ => {}
             }
         }
@@ -2645,37 +2743,11 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             .and_then(|s| s.episodes.get(p.ep_idx))
             .map(|e| e.name.clone())
             .unwrap_or_default();
-        let mut sub = match p.kind {
-            PlayerKind::Vod => {
-                let mut s = format!("{} / {} 集", p.ep_idx + 1, ep_total.max(1));
-                if !ep_name.is_empty() {
-                    s.push_str(&format!(" · {}", ep_name));
-                }
-                if !p.site_name.is_empty() {
-                    s.push_str(&format!(" · {}", p.site_name));
-                }
-                if !p.via.is_empty() {
-                    s.push_str(&format!(" · {}", p.via));
-                }
-                if p.parse_force.is_some() && parse_total > 0 {
-                    s.push_str(&format!(
-                        " · 解析#{}",
-                        p.parse_force.map(|i| i + 1).unwrap_or(0)
-                    ));
-                }
-                s
-            }
-            PlayerKind::Live => {
-                let mut s = format!("直播 · 第 {} / {} 台", p.live_ch + 1, p.live_channels.len().max(1));
-                if !p.live_channels.is_empty() {
-                    s.push_str(" · 频道列表来自当前直播源");
-                }
-                s
-            }
+        let parse_no = if p.kind == PlayerKind::Vod && p.parse_force.is_some() && parse_total > 0 {
+            p.parse_force.map(|i| i + 1)
+        } else {
+            None
         };
-        if let Some(cn) = &cast_name {
-            sub.push_str(&format!(" · 投屏中：{}", cn));
-        }
         // 本片是否已记录片头 / 片尾偏移（按钮激活态用）
         let mark = skip_mark_key(p)
             .and_then(|k| app.native.skip_marks.get(&k).copied())
@@ -2683,7 +2755,12 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         Snap {
             kind: p.kind,
             title: p.title.clone(),
-            sub,
+            ep_name,
+            site_name: p.site_name.clone(),
+            via: p.via.clone(),
+            parse_no,
+            live_ch: p.live_ch,
+            live_total: p.live_channels.len(),
             status: p.status,
             err: p.err.clone(),
             tried: p.tried.clone(),
@@ -2716,7 +2793,26 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     // 「i」视频信息圆圈与信息卡片（v0.3.14）：卡片内容只依赖快照，先算好用于悬停判定与绘制
     let info_center = info_btn_center(screen, fullscreen, base_bar_top);
     let info_rect = Rect::from_center_size(info_center, Vec2::splat(INFO_BTN_R * 2.0));
-    let info_tech = info_tech_rows(&snap.info, snap.casting);
+    // 来源行（v0.3.18：原剧名底下的信息行）+ 技术信息行
+    let info_tech: Vec<(&'static str, String)> = {
+        let src = info_source_rows(
+            snap.kind,
+            &SourceCtx {
+                ep_idx: snap.ep_idx,
+                ep_total: snap.ep_total,
+                ep_name: &snap.ep_name,
+                site_name: &snap.site_name,
+                via: &snap.via,
+                parse_no: snap.parse_no,
+                cast_name: snap.cast_name.as_deref(),
+                live_ch: snap.live_ch,
+                live_total: snap.live_total,
+            },
+        );
+        let mut v = src;
+        v.extend(info_tech_rows(&snap.info, snap.casting));
+        v
+    };
     // 地址行（v0.3.16）：投屏中若启用老设备兼容中继，额外列出「转码地址」（下发给电视的中继地址）
     let cast_url = snap
         .cast_relay
@@ -2733,15 +2829,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     let info_line_counts: Vec<usize> = info_urls.iter().map(|(_, ls)| ls.len()).collect();
     let info_h = info_card_height(info_tech.len(), &info_line_counts);
     let info_card = info_card_rect(screen, info_center, base_bar_top, info_h);
-    let info_sub = match snap.kind {
-        PlayerKind::Vod => format!(
-            "{} · 第 {} / {} 集",
-            snap.title,
-            snap.ep_idx + 1,
-            snap.ep_total.max(1)
-        ),
-        PlayerKind::Live => snap.title.clone(),
-    };
+    // 卡片副标题只留剧名（集数 / 集名等已作为来源行列在卡片里，避免重复）
+    let info_sub = snap.title.clone();
     // 「i」悬停：指针在圆圈或卡片上时续期（260ms 宽限，方便从圆圈移到卡片上）
     {
         let now = Instant::now();
@@ -2795,17 +2884,26 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         Pos2::new(screen.right(), (screen.bottom() - bar_h).max(screen.top() + 10.0)),
     );
 
-    // 控制条按钮矩形（与绘制共用）：用来判断鼠标是否停在「选集」按钮上，以及浮窗锚点
+    // 控制条按钮矩形（与绘制共用）；「选集」入口在剧名旁（v0.3.18），由 ep_chip_geom 计算
     let btn_rects = if bar_h > 0.0 {
         layout_player_buttons(screen, fullscreen, bar_top, &snap.btn_list)
     } else {
         Vec::new()
     };
-    let ep_btn_rect = snap
-        .btn_list
-        .iter()
-        .position(|b| b.0 == PlayerBtn::Episodes)
-        .and_then(|i| btn_rects.get(i).copied());
+    let title_full = match (&snap.cast_name, fullscreen) {
+        (Some(cn), true) => format!("{}  ·  投屏中：{}", snap.title, cn),
+        _ => snap.title.clone(),
+    };
+    let ep_label = if snap.kind == PlayerKind::Vod && snap.ep_total > 1 && bar_h > 0.0 {
+        ep_btn_label(snap.ep_idx, snap.ep_total)
+    } else {
+        String::new()
+    };
+    let (title_disp, ep_btn_rect) = if bar_h > 0.0 {
+        ep_chip_geom(screen, fullscreen, bar_top, &title_full, &ep_label)
+    } else {
+        (title_full.clone(), None)
+    };
     let ep_geom = match (snap.kind, ep_btn_rect) {
         (PlayerKind::Vod, Some(br)) if snap.ep_total > 1 => {
             Some(ep_panel_geom(screen, bar_top, br, snap.ep_total))
@@ -2864,6 +2962,32 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         .map(|p| p.kind == PlayerKind::Vod && (p.ep_pinned || p.ep_hover_until.is_some()))
         .unwrap_or(false);
 
+    // 画面左键点击切换暂停 / 播放（v0.3.18）：mpv 子窗口吃掉了画面区的鼠标事件（主窗口收不到点击），
+    // 所以每帧轮询系统鼠标左键状态取“按下沿”，再按轮询到的光标位置判断是否落在画面区。
+    // 投屏中 / 选表面板打开 / 信息卡片打开 / 控制条区域都不触发。
+    {
+        let down = crate::win::left_button_state().0;
+        let prev = app.player.as_ref().map(|p| p.video_click_down).unwrap_or(false);
+        if let Some(p) = app.player.as_mut() {
+            p.video_click_down = down;
+        }
+        let can_toggle = matches!(snap.status, PlayStatus::Playing)
+            && !snap.casting
+            && !app.cast.open
+            && !ep_open
+            && !info_open;
+        if video_click_toggles(
+            down,
+            prev,
+            can_toggle,
+            false,
+            cursor_pt.map(|(x, y)| Pos2::new(x, y)),
+            video_rect,
+        ) {
+            toggle_pause(app);
+        }
+    }
+
     // 同步 mpv 子窗口的位置与可见性（投屏中由电视播放，本机不显示视频子窗口）
     if let Some(h) = app.video_hwnd {
         let px = (
@@ -2921,34 +3045,34 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                     Stroke::new(1.0, pal.line),
                 );
 
-                // 左侧信息
+                // 左侧信息（v0.3.18）：只留剧名 + 紧挨着的「选集」入口；原剧名底下的信息行已并入视频信息卡片
                 let left_pad = if fullscreen { 24.0 } else { 22.0 };
-                let left_w = if fullscreen {
-                    (screen.width() * 0.24).clamp(170.0, 320.0)
-                } else {
-                    (screen.width() * 0.30).clamp(240.0, 400.0)
-                };
                 let title_size = if fullscreen { 15.5 } else { 18.0 };
-                let title_y = if fullscreen { bar.top() + 38.0 } else { bar.top() + 12.0 };
-                let title = match (&snap.cast_name, fullscreen) {
-                    (Some(cn), true) => format!("{}  ·  投屏中：{}", snap.title, cn),
-                    _ => snap.title.clone(),
-                };
+                let title_y = if fullscreen { bar_top + 38.0 } else { bar_top + 44.0 - 12.5 };
                 theme::text(
                     &p,
                     Pos2::new(bar.left() + left_pad, title_y),
-                    &theme::truncate(&title, left_w - 16.0, title_size),
+                    &title_disp,
                     title_size,
                     pal.text,
                 );
-                if !fullscreen {
-                    theme::text(
-                        &p,
-                        Pos2::new(bar.left() + left_pad, bar.top() + 40.0),
-                        &theme::truncate(&snap.sub, left_w - 30.0, 12.5),
-                        12.5,
-                        pal.dim,
+                if let Some(chip) = ep_btn_rect {
+                    let resp = theme::hit(ui, chip, ("epchip", 0usize));
+                    let hov = resp.hovered() || ep_open;
+                    let fill = if hov { pal.card_hi } else { pal.card };
+                    let border = if hov { pal.accent } else { pal.line };
+                    p.rect_filled(chip, Rounding::same(7.0), fill);
+                    p.rect_stroke(chip, Rounding::same(7.0), Stroke::new(1.0_f32, border));
+                    p.text(
+                        chip.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &ep_label,
+                        egui::FontId::proportional(12.5),
+                        if hov { pal.text } else { pal.btn_text },
                     );
+                    if resp.clicked() {
+                        ep_clicked = true;
+                    }
                 }
 
                 // 右侧按钮（字号统一 15，全屏控制条略矮）；矩形由 layout_player_buttons 预先算好
@@ -3713,40 +3837,146 @@ mod tests {
     }
 
     #[test]
-    fn vod_button_list_merges_prev_next_into_episodes() {
+    fn bottom_bar_omits_episodes_cast_and_fullscreen() {
         fn kinds(v: &[(PlayerBtn, String, bool)]) -> Vec<PlayerBtn> {
             v.iter().map(|b| b.0).collect()
         }
-        // 多集：出现「选集」，不再有独立的上一集 / 下一集按钮；选集排在 10 秒 » 之后
+        // v0.3.18：底栏不再有「选集」（移到剧名旁）、「投屏」「全屏」（移到窗口标题栏图标）
         let v = btn_list(PlayerKind::Vod, 1, 0, 24);
         let btns = kinds(&v);
-        assert!(btns.contains(&PlayerBtn::Episodes));
-        assert!(v.iter().all(|b| b.1 != "上一集" && b.1 != "下一集"));
         assert_eq!(
-            &btns[..4],
-            &[
+            btns,
+            vec![
                 PlayerBtn::Rew,
                 PlayerBtn::PlayPause,
                 PlayerBtn::Fwd,
-                PlayerBtn::Episodes
+                PlayerBtn::MarkIntro,
+                PlayerBtn::MarkOutro,
+                PlayerBtn::Close
             ]
         );
-        // 单集电影：不出现「选集」，但仍有「片头」「片尾」偏移标记按钮
-        let single = btn_list(PlayerKind::Vod, 1, 0, 1);
-        assert!(!kinds(&single).contains(&PlayerBtn::Episodes));
-        assert!(kinds(&single).contains(&PlayerBtn::MarkIntro));
-        assert!(kinds(&single).contains(&PlayerBtn::MarkOutro));
-        // 「片头」「片尾」紧跟在「选集」之后、换线路之前（多集）
-        let ep_i = btns.iter().position(|b| *b == PlayerBtn::Episodes).unwrap();
-        assert_eq!(btns[ep_i + 1], PlayerBtn::MarkIntro);
-        assert_eq!(btns[ep_i + 2], PlayerBtn::MarkOutro);
-        assert_eq!(v[ep_i + 1].1, "片头");
-        assert_eq!(v[ep_i + 2].1, "片尾");
-        // 直播列表不变（没有片头 / 片尾标记）
-        let live = btn_list(PlayerKind::Live, 0, 0, 0);
-        assert!(kinds(&live).contains(&PlayerBtn::NextCh));
-        assert!(!kinds(&live).contains(&PlayerBtn::MarkIntro));
-        assert!(!kinds(&live).contains(&PlayerBtn::MarkOutro));
+        assert!(v.iter().all(|b| b.1 != "上一集" && b.1 != "下一集"));
+        assert_eq!(v[3].1, "片头");
+        assert_eq!(v[4].1, "片尾");
+        // 多线路 + 有解析器：换线路 / 换解析插在片尾之后、退出之前
+        let rich = kinds(&btn_list(PlayerKind::Vod, 2, 1, 24));
+        assert_eq!(
+            rich,
+            vec![
+                PlayerBtn::Rew,
+                PlayerBtn::PlayPause,
+                PlayerBtn::Fwd,
+                PlayerBtn::MarkIntro,
+                PlayerBtn::MarkOutro,
+                PlayerBtn::Source,
+                PlayerBtn::Reparse,
+                PlayerBtn::Close
+            ]
+        );
+        // 直播：上一频道 / 播放 / 下一频道 / 退出，没有片头片尾
+        let live = kinds(&btn_list(PlayerKind::Live, 0, 0, 0));
+        assert_eq!(
+            live,
+            vec![
+                PlayerBtn::PrevCh,
+                PlayerBtn::PlayPause,
+                PlayerBtn::NextCh,
+                PlayerBtn::Close
+            ]
+        );
+        for b in [PlayerBtn::Episodes, PlayerBtn::Cast, PlayerBtn::Fullscreen] {
+            assert!(!btns.contains(&b));
+            assert!(!live.contains(&b));
+        }
+    }
+
+    #[test]
+    fn ep_chip_sits_next_to_title_and_stays_in_left_block() {
+        let sc = screen();
+        let bar_top = sc.bottom() - 92.0;
+        // 无选集入口（单集 / 直播）：剧名可用满左侧信息区，入口为 None
+        let (t, chip) = ep_chip_geom(sc, false, bar_top, "选集测试剧", "");
+        assert_eq!(t, "选集测试剧");
+        assert!(chip.is_none());
+        // 多集：入口紧跟剧名右侧、与控制条按钮同一行，不越出左侧信息区
+        let (t, chip) = ep_chip_geom(sc, false, bar_top, "选集测试剧", "选集 3/60");
+        assert_eq!(t, "选集测试剧");
+        let chip = chip.unwrap();
+        let title_w = theme::text_w(&t, 18.0);
+        assert!((chip.left() - (22.0 + title_w + 12.0)).abs() < 0.01);
+        assert!((chip.center().y - (bar_top + 44.0)).abs() < 0.01);
+        assert!(chip.right() <= 22.0 + 1280.0 * 0.30 - 8.0 + 0.01);
+        // 超长剧名被截断，入口仍完整落在左侧信息区内且不越出屏幕
+        let long = "很长很长".repeat(30);
+        let (t2, chip2) = ep_chip_geom(sc, false, bar_top, &long, "选集 1/60");
+        assert!(t2.ends_with('…'));
+        let chip2 = chip2.unwrap();
+        assert!(chip2.right() <= 22.0 + 1280.0 * 0.30 - 8.0 + 0.01);
+        assert!(chip2.left() >= 22.0);
+        assert!(chip2.width() >= 58.0);
+        // 全屏：入口同样紧邻剧名，纵向与全屏按钮行（bar_top + 46）对齐
+        let fbar = sc.bottom() - 70.0;
+        let (_, fchip) = ep_chip_geom(sc, true, fbar, "选集测试剧", "选集 3/60");
+        let fchip = fchip.unwrap();
+        assert!((fchip.center().y - (fbar + 46.0)).abs() < 0.01);
+        assert!(fchip.left() >= 24.0);
+        // 全屏时锚点仍在屏幕内，浮窗可贴其上方展开
+        let g = ep_panel_geom(sc, fbar, fchip, 60);
+        assert_eq!(g.panel.bottom(), fbar - 10.0);
+        assert!(g.panel.left() >= sc.left() + 16.0 - 0.01);
+    }
+
+    #[test]
+    fn info_card_carries_source_rows_moved_from_title_area() {
+        let full = SourceCtx {
+            ep_idx: 2,
+            ep_total: 60,
+            ep_name: "第03集",
+            site_name: "本地测试站",
+            via: "直链",
+            parse_no: Some(2),
+            cast_name: Some("客厅电视"),
+            live_ch: 0,
+            live_total: 0,
+        };
+        let rows = info_source_rows(PlayerKind::Vod, &full);
+        let labels: Vec<&str> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(labels, vec!["剧集", "集名", "站点", "线路", "解析", "投屏"]);
+        assert_eq!(rows[0].1, "第 3 / 60 集");
+        assert_eq!(rows[1].1, "第03集");
+        assert_eq!(rows[2].1, "本地测试站");
+        assert_eq!(rows[3].1, "直链");
+        assert_eq!(rows[4].1, "解析#2");
+        assert_eq!(rows[5].1, "投屏中：客厅电视");
+        // 空字段省略；未指定解析器不出「解析」行；未投屏不出「投屏」行
+        let bare = SourceCtx {
+            ep_idx: 0,
+            ep_total: 1,
+            ep_name: " ",
+            site_name: "",
+            via: "",
+            parse_no: None,
+            cast_name: None,
+            live_ch: 0,
+            live_total: 0,
+        };
+        let rows = info_source_rows(PlayerKind::Vod, &bare);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "剧集");
+        assert_eq!(rows[0].1, "第 1 / 1 集");
+        // 直播：频道位置 + 来源说明；投屏中追加投屏行
+        let live = SourceCtx {
+            live_ch: 1,
+            live_total: 8,
+            cast_name: Some("盒子"),
+            ..bare
+        };
+        let rows = info_source_rows(PlayerKind::Live, &live);
+        let labels: Vec<&str> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(labels, vec!["频道", "来源", "投屏"]);
+        assert_eq!(rows[0].1, "第 2 / 8 台");
+        assert_eq!(rows[1].1, "频道列表来自当前直播源");
+        assert_eq!(rows[2].1, "投屏中：盒子");
     }
 
     #[test]
@@ -4031,5 +4261,27 @@ mod tests {
                 assert!(info_rect.right() <= sc.right() - 22.0 - 140.0);
             }
         }
+    }
+
+    #[test]
+    fn video_click_toggles_pause_only_on_press_inside_picture() {
+        let video = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1280.0, 628.0));
+        let inside = Some(Pos2::new(640.0, 300.0));
+        let bar = Some(Pos2::new(640.0, 680.0));
+        // 按下沿 + 画面内 + 正在本机播放 → 切换
+        assert!(video_click_toggles(true, false, true, false, inside, video));
+        // 不是按下沿（按住 / 抬起）不触发
+        assert!(!video_click_toggles(true, true, true, false, inside, video));
+        assert!(!video_click_toggles(false, true, true, false, inside, video));
+        assert!(!video_click_toggles(false, false, true, false, inside, video));
+        // 点在画面外（底部控制条 / 光标未知）不触发
+        assert!(!video_click_toggles(true, false, true, false, bar, video));
+        assert!(!video_click_toggles(true, false, true, false, None, video));
+        // 投屏中 / 未起播（解析中、失败）/ 面板浮窗卡片打开时不触发
+        assert!(!video_click_toggles(true, false, false, false, inside, video));
+        assert!(!video_click_toggles(true, false, true, true, inside, video));
+        // 控制条隐藏时画面占满整屏（含底部原控制条区域）
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+        assert!(video_click_toggles(true, false, true, false, bar, full));
     }
 }

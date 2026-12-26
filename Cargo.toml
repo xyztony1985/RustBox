@@ -1,6 +1,6 @@
 [package]
 name = "rustbox"
-version = "0.3.17"
+version = "0.3.18"
 edition = "2021"
 description = "RustBox：TVBox 兼容的轻量影视聚合 / 直播 / 原生播放器（Rust 实现）"
 license = "MIT"
@@ -42,6 +42,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Graphics_Dwm",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # 调试构建也保留优化，界面（egui）与图片解码不至于卡顿

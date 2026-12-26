@@ -2830,6 +2830,28 @@ impl eframe::App for App {
             player::hide_video(self);
         }
 
+        // 标题栏图标按钮（v0.3.18）：「投屏」「全屏」在播放界面以图标形式显示在系统标题栏上
+        // （全屏时没有标题栏，图标隐藏；全屏下按 C 打开投屏、Esc / F 退出全屏）
+        #[cfg(windows)]
+        {
+            let icon_visible = self.player.is_some() && !self.fullscreen;
+            if let Some(h) = self.main_hwnd {
+                crate::win::sync_title_icons(
+                    h as windows_sys::Win32::Foundation::HWND,
+                    ctx,
+                    icon_visible,
+                    self.cast.active.is_some(),
+                );
+            }
+            match crate::win::take_title_action() {
+                crate::win::TITLE_ACT_CAST => self.cast_open(),
+                crate::win::TITLE_ACT_FULLSCREEN => {
+                    player::set_fullscreen(self, ctx, !self.fullscreen)
+                }
+                _ => {}
+            }
+        }
+
         if let Some(a) = self.pending.take() {
             self.do_act(a, ctx);
         }
