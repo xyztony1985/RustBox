@@ -117,12 +117,24 @@ pub struct CastState {
     pub req_seq: u64,
     /// 老设备兼容：先由本机转码为 MPEG-TS 再发给电视（持久化到 native.json 的 cast_compat）
     pub compat: bool,
-    /// 老设备兼容模式下的本机转码中继（None = 未启用）
-    pub relay: Option<crate::castrelay::Relay>,
+    /// 老设备兼容模式下的本机转码中继（None = 未启用）；用 Arc 便于后台线程等它预热就绪
+    pub relay: Option<std::sync::Arc<crate::castrelay::Relay>>,
     /// 已经提示过的中继错误（避免每帧重复 toast）
     pub relay_err: String,
     /// 已提示过「电视还没连上本机转码服务」
     pub relay_warned: bool,
+    /// 老设备兼容：当前中继会话的起点偏移（毫秒；拖动 / 快进 / 自动续播后更新）
+    pub pos_base_ms: i64,
+    /// 老设备兼容：电视连上当前会话的时刻（用它 + `pos_base_ms` 估算电视播放位置）
+    pub pos_t0: Option<std::time::Instant>,
+    /// 上一帧电视是否已连接（检测「连上后又断开」）
+    pub relay_client: bool,
+    /// 自动续播：已尝试次数 / 首次尝试时间 / 计划下一次尝试的时刻
+    pub resume_tries: u32,
+    pub resume_since: Option<std::time::Instant>,
+    pub resume_at: Option<std::time::Instant>,
+    /// 自动续播放弃（多次失败）：界面改为提示手动重新连接
+    pub resume_failed: bool,
 }
 
 #[derive(Clone)]
@@ -1001,17 +1013,37 @@ impl App {
             });
     }
 
+    /// 停止并移除当前本机转码中继（后台预热线程可能还持有 Arc，所以必须显式 stop 才会真正结束 ffmpeg）。
+    fn drop_relay(&mut self) {
+        if let Some(old) = self.cast.relay.take() {
+            old.stop();
+        }
+    }
+
     /// 计算实际发给电视的地址：普通模式原样直投；老设备兼容模式启动本机转码中继并返回本地地址。
-    fn cast_target_url(&mut self, src: &str, ua: &str, referer: &str, dev_addr: &str) -> Result<String, String> {
-        self.cast.relay = None;
+    /// `start_ms`：本机转码的片源起点偏移（毫秒；拖动进度 / 自动续播时 > 0，0 = 从头开始）。
+    fn cast_target_url(
+        &mut self,
+        src: &str,
+        ua: &str,
+        referer: &str,
+        dev_addr: &str,
+        start_ms: i64,
+    ) -> Result<String, String> {
+        self.drop_relay();
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
+        self.cast.pos_base_ms = 0;
+        self.cast.pos_t0 = None;
+        self.cast.relay_client = false;
         if !self.cast.compat {
             return Ok(src.to_string());
         }
-        let r = crate::castrelay::Relay::start(src, ua, referer, dev_addr)?;
+        let start = start_ms.max(0);
+        let r = crate::castrelay::Relay::start_from(src, ua, referer, dev_addr, start)?;
+        self.cast.pos_base_ms = start;
         let u = r.url().to_string();
-        self.cast.relay = Some(r);
+        self.cast.relay = Some(std::sync::Arc::new(r));
         Ok(u)
     }
 
@@ -1023,22 +1055,213 @@ impl App {
         self.cast.compat
     }
 
-    /// 每帧轮询本机转码中继：错误只提示一次；电视迟迟没连上来时提示检查防火墙。
+    /// 每帧轮询本机转码中继：错误只提示一次；电视迟迟没连上来时提示检查防火墙；
+    /// 同步界面显示位置；电视中途断开时自动续播。
     pub fn poll_cast_relay(&mut self, ctx: &egui::Context) {
-        let Some(r) = self.cast.relay.as_ref() else { return };
-        let st = r.status();
-        if !st.err.is_empty() && self.cast.relay_err != st.err {
-            self.cast.relay_err = st.err.clone();
-            self.toast(format!("本机转码出错：{}", st.err));
+        let active = self.cast.active.is_some();
+        let now = Instant::now();
+        let mut alive = false;
+        if let Some(r) = self.cast.relay.clone() {
+            let st = r.status();
+            alive = !st.finished || st.client;
+            if !st.err.is_empty() && self.cast.relay_err != st.err {
+                self.cast.relay_err = st.err.clone();
+                self.toast(format!("本机转码出错：{}", st.err));
+            }
+            if active && self.cast.compat {
+                // 老设备兼容：界面时间 = 本会话起点 + 已转出的媒体时间（与电视播放位置基本一致），时长保留片源总时长
+                if let Some(p) = self.player.as_mut() {
+                    if st.dur_ms > 0 {
+                        p.dur = st.dur_ms as f64 / 1000.0;
+                    }
+                    if !st.live {
+                        let pos = (st.start_ms + st.out_ms).max(0) as f64 / 1000.0;
+                        p.time = if p.dur > 0.0 { pos.min(p.dur) } else { pos };
+                    }
+                }
+            }
+            if active
+                && !st.client
+                && !self.cast.relay_warned
+                && st.elapsed_ms >= 10_000
+                && !st.had_client
+                && self.cast.resume_tries == 0
+            {
+                // 启动后 10 秒电视还没来取流：多半是 Windows 防火墙拦了入站连接
+                self.cast.relay_warned = true;
+                self.toast("电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」");
+            }
+            // 电视连接状态：连上时记下时刻（用来估算电视播到的位置），断开时安排自动续播
+            if st.client {
+                if !self.cast.relay_client {
+                    self.cast.relay_client = true;
+                    self.cast.pos_t0 = Some(now);
+                    // 本次会话电视已连上：清零续播计数（下一条连接再断时重新计）
+                    self.cast.resume_at = None;
+                    self.cast.resume_tries = 0;
+                    self.cast.resume_since = None;
+                    self.cast.resume_failed = false;
+                }
+            } else if self.cast.relay_client {
+                self.cast.relay_client = false;
+                if active && !st.finished && st.err.is_empty() && st.had_client {
+                    // 电视播放途中主动断开（旧电视长连接超时等）：稍后用当前位置重建中继并重新投屏
+                    self.cast.resume_at = Some(now + Duration::from_millis(1200));
+                    if self.cast.resume_since.is_none() {
+                        self.cast.resume_since = Some(now);
+                    }
+                }
+                // 注意：pos_t0 保留到 try_resume_cast 里算出续播位置后，由 cast_target_url 清掉
+            }
         }
-        if self.cast.active.is_some() && !st.client && !self.cast.relay_warned && st.elapsed_ms >= 10_000 {
-            // 启动后 10 秒电视还没来取流：多半是 Windows 防火墙拦了入站连接
-            self.cast.relay_warned = true;
-            self.toast("电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」");
+        // 自动续播（正在下发 dlna::play / 等预热时 busy=true，不重复触发；中继已被清掉时也靠这里恢复）
+        if active && !self.cast.resume_failed && !self.cast.busy {
+            if let Some(at) = self.cast.resume_at {
+                if now >= at {
+                    self.cast.resume_at = None;
+                    self.try_resume_cast();
+                }
+            }
         }
-        if !st.finished || st.client {
+        if alive || self.cast.resume_at.is_some() || self.cast.busy || active {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
+    }
+
+    /// 后台线程：本机中继预热到一段数据（或结束 / 出错 / 超时）后，向电视下发播放。
+    /// 拖动 / 快进 / 续播时 ffmpeg 要重新定位起转，预热好再让电视来取流可避免电视干等而断开。
+    fn spawn_cast_play(&mut self, dev: CastDevice, target: String, title: String, name: &'static str) {
+        let relay = self.cast.relay.clone();
+        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        let seq = self.cast.req_seq;
+        self.cast.busy = true;
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let res = match relay {
+                    Some(r) => {
+                        let t0 = Instant::now();
+                        let ok = r.wait_ready(1_200_000, 3500, Duration::from_secs(25));
+                        let st = r.status();
+                        crate::castrelay::dbg_log(&format!(
+                            "wait_ready ok={} stop={} ms={} produced={} out_ms={} err={:?}",
+                            ok,
+                            r.is_stopped(),
+                            t0.elapsed().as_millis(),
+                            st.produced,
+                            st.out_ms,
+                            st.err
+                        ));
+                        if r.is_stopped() {
+                            // 已被新的中继替换 / 断开投屏：放弃本次下发
+                            return;
+                        }
+                        if !st.err.is_empty() {
+                            Err(st.err)
+                        } else {
+                            crate::dlna::play(&dev, &target, &title)
+                        }
+                    }
+                    None => crate::dlna::play(&dev, &target, &title),
+                };
+                let _ = tx.send(Msg::CastPlayed { seq, dev, res });
+            });
+    }
+
+    /// 电视中途断开后自动续播：按断开时电视大致播到的位置重建中继，并向电视重新下发播放。
+    fn try_resume_cast(&mut self) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        let Some((url, title, ua, referer)) = self.player.as_ref().map(|p| {
+            (p.resolved.clone(), p.title.clone(), p.ua.clone(), p.referer.clone())
+        }) else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        // 电视连上当前会话后经过的时间 ≈ 电视已播到的相对位置（留 300ms 余量，宁可重一点不跳内容）
+        let elapsed_ms = self.cast.pos_t0.map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
+        let mut target = self.cast.pos_base_ms + (elapsed_ms - 300).max(0);
+        if let Some(r) = self.cast.relay.as_ref() {
+            let st = r.status();
+            target = target.min(st.start_ms + st.out_ms.max(0));
+            if st.dur_ms > 0 {
+                target = target.min((st.dur_ms - 1000).max(0));
+            }
+        }
+        let target = target.max(self.cast.pos_base_ms);
+        self.cast.resume_tries = self.cast.resume_tries.saturating_add(1);
+        if self.cast.resume_tries > 6 {
+            self.cast.resume_failed = true;
+            self.cast.resume_at = None;
+            self.cast.busy = false;
+            self.toast("投屏连接反复断开，自动重连已停止：请点「投屏中」重新连接");
+            return;
+        }
+        crate::castrelay::dbg_log(&format!(
+            "auto_resume try={} from={}ms to={}ms",
+            self.cast.resume_tries, self.cast.pos_base_ms, target
+        ));
+        let target_url = match self.cast_target_url(&url, &ua, &referer, &dev.addr, target) {
+            Ok(u) => u,
+            Err(e) => {
+                self.cast.err = format!("本机转码启动失败：{}", e);
+                self.cast.busy = false;
+                self.cast.resume_at = Some(Instant::now() + Duration::from_millis(1500));
+                return;
+            }
+        };
+        if let Some(p) = self.player.as_mut() {
+            p.time = target as f64 / 1000.0;
+        }
+        self.spawn_cast_play(dev, target_url, title, "cast-resume");
+    }
+
+    /// 老设备兼容模式下拖动进度：以 `sec` 秒为起点重建中继并让电视从该位置继续播放。
+    /// 返回是否已接手（普通投屏 / 非点播返回 false）。
+    pub fn cast_seek(&mut self, sec: f64) -> bool {
+        if !self.cast.compat || self.cast.relay.is_none() {
+            return false;
+        }
+        let Some(dev) = self.cast.active.clone() else { return false };
+        let Some((url, title, ua, referer, dur)) = self.player.as_ref().map(|p| {
+            (p.resolved.clone(), p.title.clone(), p.ua.clone(), p.referer.clone(), p.dur)
+        }) else {
+            return false;
+        };
+        let Some(r) = self.cast.relay.as_ref() else { return false };
+        let rst = r.status();
+        let total_ms = if rst.dur_ms > 0 { rst.dur_ms } else { (dur.max(0.0) * 1000.0) as i64 };
+        // 进度条夹在 [0, 时长 - 1s]（与中继起点上限一致）
+        let max_ms = (total_ms - 1000).max(0);
+        let start_ms = ((sec * 1000.0).round() as i64).clamp(0, max_ms);
+        crate::castrelay::dbg_log(&format!(
+            "cast_seek from={}ms to={}ms url={}",
+            rst.start_ms, start_ms, if url.is_empty() { "<empty>" } else { "ok" }
+        ));
+        if url.trim().is_empty() {
+            return false;
+        }
+        // 新的用户操作：重置自动续播计数
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
+        let target_url = match self.cast_target_url(&url, &ua, &referer, &dev.addr, start_ms) {
+            Ok(u) => u,
+            Err(e) => {
+                let msg = format!("本机转码启动失败：{}", e);
+                self.cast.err = msg.clone();
+                self.toast(msg);
+                return true;
+            }
+        };
+        if let Some(p) = self.player.as_mut() {
+            p.time = start_ms as f64 / 1000.0;
+        }
+        self.spawn_cast_play(dev, target_url, title, "cast-seek");
+        true
     }
 
     /// 连接到所选设备并播放当前片源。
@@ -1054,7 +1277,11 @@ impl App {
         }
         let title = p.title.clone();
         let (ua, referer) = (p.ua.clone(), p.referer.clone());
-        let target = match self.cast_target_url(&url, &ua, &referer, &dev.addr) {
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
+        let target = match self.cast_target_url(&url, &ua, &referer, &dev.addr, 0) {
             Ok(u) => u,
             Err(e) => {
                 let msg = format!("本机转码启动失败：{}", e);
@@ -1063,26 +1290,25 @@ impl App {
                 return;
             }
         };
-        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
-        let seq = self.cast.req_seq;
         self.cast.busy = true;
         self.cast.err.clear();
-        let tx = self.tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("cast-play".into())
-            .spawn(move || {
-                let res = crate::dlna::play(&dev, &target, &title);
-                let _ = tx.send(Msg::CastPlayed { seq, dev, res });
-            });
+        self.spawn_cast_play(dev, target, title, "cast-play");
     }
 
     /// 断开投屏：通知设备停止，并让本机从头续播当前集 / 频道。
     pub fn cast_stop(&mut self) {
         let Some(dev) = self.cast.active.take() else { return };
         // 先停本机转码中继（Drop 会结束 ffmpeg 与 HTTP 服务）
-        self.cast.relay = None;
+        self.drop_relay();
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
+        self.cast.pos_base_ms = 0;
+        self.cast.pos_t0 = None;
+        self.cast.relay_client = false;
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
         self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
         let seq = self.cast.req_seq;
         self.cast.busy = false;
@@ -1102,6 +1328,15 @@ impl App {
 
     /// 正在投屏时，把新片源（换集 / 换线路 / 换台 / 自动连播）同步到设备；返回是否已交给投屏。
     pub fn cast_play_remote(&mut self, url: &str, title: &str) -> bool {
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
+        self.cast_play_at(url, title, 0)
+    }
+
+    /// 以片源起点 `start_ms` 投屏给当前设备（老设备兼容模式下据此重建中继）；返回是否已交给投屏。
+    fn cast_play_at(&mut self, url: &str, title: &str, start_ms: i64) -> bool {
         let Some(dev) = self.cast.active.clone() else { return false };
         if url.trim().is_empty() {
             return false;
@@ -1112,7 +1347,7 @@ impl App {
             .map(|p| (p.ua.clone(), p.referer.clone()))
             .unwrap_or_default();
         // 老设备兼容：换集 / 换台时重建中继（从头转新片源），普通模式直接用原地址
-        let target = match self.cast_target_url(url, &ua, &referer, &dev.addr) {
+        let target = match self.cast_target_url(url, &ua, &referer, &dev.addr, start_ms) {
             Ok(u) => u,
             Err(e) => {
                 let msg = format!("本机转码启动失败：{}", e);
@@ -1121,16 +1356,12 @@ impl App {
                 return true;
             }
         };
-        self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
-        let seq = self.cast.req_seq;
-        let title = title.to_string();
-        let tx = self.tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("cast-play".into())
-            .spawn(move || {
-                let res = crate::dlna::play(&dev, &target, &title);
-                let _ = tx.send(Msg::CastPlayed { seq, dev, res });
-            });
+        if self.cast.compat {
+            if let Some(p) = self.player.as_mut() {
+                p.time = start_ms.max(0) as f64 / 1000.0;
+            }
+        }
+        self.spawn_cast_play(dev, target, title.to_string(), "cast-play");
         true
     }
 
@@ -1140,9 +1371,16 @@ impl App {
         self.cast.busy = false;
         self.cast.scanning = false;
         self.cast.err.clear();
-        self.cast.relay = None;
+        self.drop_relay();
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
+        self.cast.pos_base_ms = 0;
+        self.cast.pos_t0 = None;
+        self.cast.relay_client = false;
+        self.cast.resume_tries = 0;
+        self.cast.resume_since = None;
+        self.cast.resume_at = None;
+        self.cast.resume_failed = false;
         self.cast.scan_seq = self.cast.scan_seq.wrapping_add(1);
         self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
         if let Some(dev) = self.cast.active.take() {
@@ -1354,8 +1592,16 @@ impl App {
                             .map(|d| d.control_url == dev.control_url)
                             .unwrap_or(false);
                         if was {
-                            // 换集 / 换台后的同步投屏：静默成功
+                            // 换集 / 换台 / 拖动 / 自动续播后的同步投屏：静默成功
                             self.cast.err.clear();
+                            // 兼容模式：下发了播放但电视还没来连（拖动后电视起播偏慢等）→ 12 秒后看门狗重试
+                            if self.cast.compat {
+                                if let Some(r) = self.cast.relay.as_ref() {
+                                    if !r.status().client {
+                                        self.cast.resume_at = Some(Instant::now() + Duration::from_millis(12_000));
+                                    }
+                                }
+                            }
                         } else {
                             self.cast.active = Some(dev.clone());
                             self.cast.err.clear();
@@ -1366,8 +1612,22 @@ impl App {
                             }
                             if let Some(p) = self.player.as_mut() {
                                 p.paused = false;
-                                p.time = 0.0;
-                                p.dur = 0.0;
+                                if self.cast.compat && self.cast.relay.is_some() {
+                                    // 老设备兼容：保留片源时长，本机显示时间从本次中继起点起算（由 poll_cast_relay 持续更新）
+                                    p.time = self.cast.pos_base_ms as f64 / 1000.0;
+                                    let d = self
+                                        .cast
+                                        .relay
+                                        .as_ref()
+                                        .map(|r| r.status().dur_ms)
+                                        .unwrap_or(0);
+                                    if p.dur <= 0.0 && d > 0 {
+                                        p.dur = d as f64 / 1000.0;
+                                    }
+                                } else {
+                                    p.time = 0.0;
+                                    p.dur = 0.0;
+                                }
                             }
                             self.toast(format!("已投屏到 {}", dev.name));
                         }
@@ -1375,7 +1635,13 @@ impl App {
                     }
                     Err(e) => {
                         // 本次下发失败：停掉刚启动的本机转码中继
-                        self.cast.relay = None;
+                        self.drop_relay();
+                        if self.cast.resume_tries > 0 && !self.cast.resume_failed {
+                            // 自动续播途中失败：不打扰用户，稍后重试（次数用尽会统一提示）
+                            crate::castrelay::dbg_log(&format!("auto_resume play_err={}", e));
+                            self.cast.resume_at = Some(Instant::now() + Duration::from_millis(1500));
+                            return;
+                        }
                         let msg = format!("投屏失败：{}", e);
                         if self.cast.open {
                             self.cast.err = msg;

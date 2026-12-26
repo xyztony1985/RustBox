@@ -13,7 +13,7 @@
 
 **RustBox 是纯原生 Rust 桌面客户端（egui 自绘界面 + libmpv 嵌入播放）。当前界面的基线是：顶栏「点播 / 直播 / 设置 + 常驻搜索框 + 右上角深浅色切换按钮」，
 点播页「左侧频道栏（筛选 / 标签 / 响应时间排序 / 测速）+ 右侧内容」双栏，浅色 / 深色主题（默认跟随系统）；
-播放器支持进度条点击拖动、全屏播放与 DLNA/UPnP 投屏（按本机每个 IPv4 网卡接口逐接口 SSDP 搜索，多网卡机器也能发现局域网电视；「老设备兼容」可选由本机 ffmpeg 分块转码成 MPEG-TS 边转边播，旧电视也能投屏）；「继续观看」可单条删除 / 清空。**
+播放器支持进度条点击拖动、全屏播放与 DLNA/UPnP 投屏（按本机每个 IPv4 网卡接口逐接口 SSDP 搜索，多网卡机器也能发现局域网电视；「老设备兼容」可选由本机 ffmpeg 分块转码成 MPEG-TS 边转边播，旧电视也能投屏，该模式下进度条可拖动 / `←/→` 跳转、电视断开会自动续播）；「继续观看」可单条删除 / 清空。**
 
 ## 1. 需求（用户原文要点，全部有效）
 
@@ -21,6 +21,8 @@
 
 - 「接下来测试投屏到这台设备：`[TV] UA65JU6800`。这台设备是旧电视，可能不支持 HLS。考虑在投屏时增加一个老设备的专用选项，借助本机对播放的视频进行转换。注意，转换时不要将整个大文件一次性转完再投放，这样播放体验很不好，最好能够分块转换，分块无缝播放。」
   → 投屏面板增加「老设备兼容」选项：开启后投屏不由电视直接拉原始片源，而是由本机边转换边通过本地 HTTP 喂给电视（分段/分块输出、连续无缝播放），不整片转完再投；必须能在真实旧电视上成功播放。
+- 「我现在播的视频，播到快6分钟的时候就断了，没有再继续转，这是问题一。问题二，这种模式下，我没办法拖动播放条的进度。」
+  → ① 老设备兼容投屏长片（真实片源 4:58 起插播一段分辨率 / 帧率 / 时间戳都不同的广告，5 处 `#EXT-X-DISCONTINUITY`）不得在数分钟处断流、转码停滞，须持续播完整片；② 该模式下进度条可点击 / 拖动，`←/→` 与 ±10 秒可跳转，电视从目标位置继续播放，界面时间显示真实播放位置。
 
 **v0.3.3 需求**
 
@@ -54,7 +56,7 @@
 | mpv `user-data` / `title` | `RustBox` |
 | 数据模型 | 完全兼容 TVBox 订阅格式与旧 `data/native.json`（新增字段全部带默认值；v0.3.4 新增 `cast_compat`） |
 | 外部依赖（可选） | `ffmpeg.exe`（仅「老设备兼容」投屏使用；不入库，由用户放在 `rustbox.exe` 同目录 / PATH / `RUSTBOX_FFMPEG`） |
-| 文档 | `DESIGN_V3_4.md`（本文）/ `README_V3_4.md`；旧版本文档与 `bin/rustbox_v0.3.0_old.exe` `bin/rustbox_v0.3.1_old.exe` `bin/rustbox_v0.3.2_old.exe` `bin/rustbox_v0.3.3_old.exe` 保留不动 |
+| 文档 | `DESIGN_V3_4.md`（本文）/ `README_V3_4.md`；旧版本文档与 `bin/rustbox_v0.3.0_old.exe` `bin/rustbox_v0.3.1_old.exe` `bin/rustbox_v0.3.2_old.exe` `bin/rustbox_v0.3.3_old.exe` `bin/rustbox_v0.3.4_old.exe`（初版 v0.3.4：未含断流 / 拖动修复）保留不动 |
 
 ## 3. 信息架构与路由
 
@@ -247,6 +249,7 @@
 - 命中区：点播且已取到时长且 `Playing`（暂停时 `PlayStatus` 仍为 `Playing`，暂停也可拖）；轨道 `x = 22 .. right-22`、`cy = bottom - 13`，可见高 4px（悬停 / 拖动 6px）；命中区高 ~28px、左右各外扩 10px，`click_and_drag` + 手型光标，不与按钮条重叠。
 - 按下 / 拖动：`f = clamp((x - left) / w, 0, 1)`，时间标签与已播轨道即时跟随（`drag_frac`），拖柄 5.5 → 7.5px，拖柄上方 64×24 目标时间气泡（在控制条内，`cy - 25`）；松手 / 单击才发 `PlayerBtn::SeekTo(f × dur)`。
 - `seek_abs`：仅点播、`dur > 0`、`Playing`；目标夹在 `[0, dur - 0.3]`；先更新 `p.time` 再 `seek <秒> absolute`，随后由 `time-pos` 校正。
+- **老设备兼容投屏中**（`cast.active.is_some() && cast.compat && cast.relay.is_some()`）：进度条点击 / 拖动、`←/→`、`±10 秒` 不走 mpv，统一走 `cast_seek_to(app, sec)` → `App::cast_seek(sec)`：以目标位置为片源起点重建本机中继，电视从该位置重新播放（见 §8.5）。命中与拖动逻辑同上；`can_seek` 放宽为 `!casting || cast_seekable`（`cast_seekable = casting && compat && relay_status.is_some()`）。普通投屏（非兼容）仍不可拖动；`cast_seek` 返回 false（中继不在）时退回本地 mpv 绝对跳转。
 
 ### 8.3 全屏播放
 
@@ -306,26 +309,36 @@ cast: CastState {
   active: Option<CastDevice>, busy: bool, err: String,
   scan_seq: u64, req_seq: u64,
   // v0.3.4 老设备兼容
-  compat: bool, relay: Option<castrelay::Relay>, relay_err: String, relay_warned: bool,
+  compat: bool, relay: Option<Arc<castrelay::Relay>>, relay_err: String, relay_warned: bool,
+  // v0.3.4 进度 / 自动续播
+  pos_base_ms: i64, pos_t0: Option<Instant>, relay_client: bool,
+  resume_tries: u32, resume_since: Option<Instant>, resume_at: Option<Instant>, resume_failed: bool,
 }
 ```
 
 - 打开 `cast_open()`：`open = true`，清错误；`devices` 为空且未在扫描 → `cast_scan()`（后台 `discover(2600ms)` → `Msg::CastScan{seq, res}`）。
 - 结果：`CastScan` 序号不匹配丢弃；成功写 `devices` 并把 `sel` 夹在范围内。
 - **老设备兼容开关**：`compat` 初值来自 `native.cast_compat`（`NativeData`，持久化于 `native.json`；缺省 `false`）；面板复选框点击（非 busy / 非扫描）→ `cast_toggle_compat()`：取反并写回 `native.cast_compat` + `save_native()`。开启时投屏走下面的「§8.5 本机转码中继」。
-- **取投屏地址** `cast_target_url(src, ua, referer, dev_addr) -> Result<String, String>`（`cast_connect` 与 `cast_play_remote` 共用）：先清空 `relay` / `relay_err` / `relay_warned`；`compat == false` 直接返回原地址；`compat == true` 调 `castrelay::Relay::start(src, ua, referer, dev_addr)`（`ua` / `referer` 取当前 `App.player`），成功把 `Relay` 存入 `cast.relay` 并返回其本地中继 URL（`http://<本机IP>:<端口>/cast/<token>.ts`），失败返回错误文案（toast「本机转码启动失败：…」/ 面板红字）。投屏给电视的始终是返回的 URL。
-- 连接 `cast_connect(dev)`：`busy` 时忽略；取 `player.resolved`，为空 → toast「片源地址尚未解析完成，请稍候再投屏」；`cast_target_url(...)` 得到目标 URL（失败 → toast「本机转码启动失败：原因」）→ 后台 `dlna::play(dev, target, title)` → `Msg::CastPlayed{seq, dev, res}`。
-  - 成功且**不是**当前已投屏设备（首次投屏 / 换设备）：`active = Some(dev)`、关面板、`mpv.stop()`、`p.time = p.dur = 0`、toast「已投屏到 设备名」；界面切到「投屏中」：视频子窗口隐藏，画面区显示投屏图标 + 「正在投屏到 X」+ 提示，副标题追加 `· 投屏中：X`，按钮变「投屏中」。
-  - 成功且是同一设备（换集 / 换台后的同步）：静默成功，不重复 toast。
-  - 失败：面板开着 → 状态行红字 `err`；面板已关（换集同步失败）→ `err` + toast「投屏失败：原因」。
+- **中继句柄与释放 `drop_relay()`**：`relay` 用 `Arc<Relay>` 保存（后台预热线程也克隆一份），因此不能只把 `Option` 置 `None`——必须先 `old.stop()`（停 ffmpeg、`shutdown` 在途连接、停监听）再丢弃。`cast_target_url`、`cast_stop`、`cast_forget`、`CastPlayed` 失败分支都经 `drop_relay()` 释放。
+- **取投屏地址** `cast_target_url(src, ua, referer, dev_addr, start_ms) -> Result<String, String>`（`cast_connect` / `cast_play_at` / `cast_seek` / `try_resume_cast` 共用）：先 `drop_relay()` 并清 `relay_err / relay_warned / pos_base_ms / pos_t0 / relay_client`；`compat == false` 直接返回原地址（忽略 `start_ms`）；`compat == true` 调 `castrelay::Relay::start_from(src, ua, referer, dev_addr, start_ms.max(0))`（`ua` / `referer` 取当前 `App.player`），成功记 `pos_base_ms = start_ms`、把 `Arc<Relay>` 存入 `cast.relay` 并返回其本地中继 URL（`http://<本机IP>:<端口>/cast/<token>.ts`）；失败返回错误文案（`cast.err` + toast「本机转码启动失败：…」/ 面板红字）。投屏给电视的始终是返回的 URL。
+- **预热再播** `spawn_cast_play(dev, target, title, name)`（`cast_connect` / `cast_play_at` / `cast_seek` / `try_resume_cast` 共用）：`req_seq += 1`、`busy = true`，后台线程：若 `relay` 存在先 `wait_ready(1_200_000 字节, 3500ms 媒体, 25s 超时)`（拖动 / 快进 / 续播时 ffmpeg 要定位起转 5–9 秒才有首字节，电视若过早连上又收不到数据会主动断开 10053）；返回后若 `r.is_stopped()`（已被新跳转 / 断开取代）直接放弃不下发；出错回 `Err(st.err)`；否则 `dlna::play(&dev, &target, &title)`；回 `Msg::CastPlayed{seq, dev, res}`。各路径记调试日志 `wait_ready ok=.. stop=.. ms=.. produced=.. out_ms=.. err=..`。
+- 连接 `cast_connect(dev)`：`busy` 时忽略；取 `player.resolved`，为空 → toast「片源地址尚未解析完成，请稍候再投屏」；重置续播计数（`resume_*` 清零）；`cast_target_url(..., 0)` 得到目标 URL（失败 → `cast.err` + toast「本机转码启动失败：原因」）→ `spawn_cast_play(..., "cast-play")`。
+  - `CastPlayed Ok` 且**不是**当前已投屏设备（首次投屏 / 换设备）：`active = Some(dev)`、关面板、`mpv.stop()`；兼容模式保留中继时长 `dur` 并把 `time = pos_base_ms/1000`（随后由 `poll_cast_relay` 持续更新为真实位置），普通模式 `time = dur = 0`；toast「已投屏到 设备名」；界面切到「投屏中」（视频子窗口隐藏、画面区投屏图标 + 提示、副标题追加 `· 投屏中：X`、按钮变「投屏中」）。
+  - `CastPlayed Ok` 且是同一设备（换集 / 换线路 / 换台同步 / 拖动 / 续播）：静默成功；兼容模式下若电视还没连上本会话（`!relay.status().client`）设 12 秒看门狗 `resume_at = now + 12s`（拖动后电视起播偏慢时重试）。
+  - `CastPlayed Err`：`drop_relay()`；若在自动续播途中（`resume_tries > 0 && !resume_failed`）不打扰用户，记 `auto_resume play_err=…` 并 1.5 秒后重试（次数用尽统一提示）；否则按旧规则写 `err`（面板开着）或 `err + toast`「投屏失败：原因」（面板已关）。
 - **投屏中操作**：
-  - 换集 / 换线路 / 换解析 / 换台 / 自动连播：`start_current`（Live 分支）与 `on_resolved` 不再本机 `load_media`，改为 `p.status = Playing` + `cast_play_remote(url, title)`（后台 `play` 同步到电视）；老设备兼容开启时 `cast_play_remote` 先经 `cast_target_url` 重建中继（旧 `Relay` 被替换 / Drop 即杀掉旧 ffmpeg 与端口，新会话从头转码），再把新中继 URL 推给电视。
+  - 换集 / 换线路 / 换解析 / 换台 / 自动连播：`start_current`（Live 分支）与 `on_resolved` 不再本机 `load_media`，改为 `p.status = Playing` + `cast_play_remote(url, title)`（重置续播计数 → `cast_play_at(url, title, 0)`）：兼容模式先 `cast_target_url(..., 0)` 重建中继（旧中继 `stop` 杀旧 ffmpeg、关端口），再把新中继 URL 推给电视（`p.time = 0`）；普通模式同旧。
   - 暂停 / 继续：toast「投屏中由电视控制播放；在「投屏」面板可断开投屏」。
-  - 进度条：投屏中不可拖动（`can_seek` 要求 `!casting`）。
+  - **拖动进度 / 跳转**（老设备兼容模式可用；普通投屏不可拖）：进度条点击 / 拖动、`←/→`、`±10 秒` → `cast_seek(sec) -> bool`：要求 `compat && relay.is_some()` 且 `active` 存在；`start_ms = clamp(round(sec*1000), 0, dur_ms - 1000)`（`dur_ms` 取中继总时长，否则 `p.dur`）；记 `cast_seek from=.. to=..`；重置续播计数；`cast_target_url(..., start_ms)` 重建中继（旧中继被 `stop`，在途预热被 `is_stopped` 拦截，新端口新 token）；`p.time = start_ms/1000`；`spawn_cast_play(..., "cast-seek")` 预热后 `dlna::play` 新 URL（电视从目标位置起播）。返回 false 时（普通投屏 / 中继不在）调用方退回旧逻辑。
   - 点「投屏中」：打开面板（`devices` 已缓存时不重新扫描），显示绿色状态「已投屏到：X」、该设备行高亮 + 右侧「已投屏」，底部出现「断开投屏」按钮。
-  - **中继轮询** `poll_cast_relay(ctx)`（每帧 `update` 中在 `poll_player` 之后调用）：读 `cast.relay.status()`；`relay.err` 变化 → toast「本机转码出错：…」；`active.is_some() && !status.client && !relay_warned && status.elapsed_ms >= 10_000` → toast「电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」」并置 `relay_warned`（每次投屏会话只提醒一次）；`!finished || client` 时 `request_repaint_after(300ms)`。
-- 断开 `cast_stop()`：`active.take()` → **清 `cast.relay`（杀掉 ffmpeg、关闭中继端口）** 与 `relay_err` / `relay_warned` → 后台 `dlna::stop(dev)` → `Msg::CastStopped`；toast「已断开投屏」；若播放器仍在 → `start_current` 本机从头续播当前集 / 频道。
-- 关闭播放器 `cast_forget()`（由 `close_player` 调用）：关面板、清 busy / scanning / err、递增 `scan_seq` 与 `req_seq`（作废在途回包）、**清 `cast.relay`**、若有 `active` 则后台 `Stop`。`CastPlayed` 返回失败时同样清 `cast.relay`。
+- **中继轮询** `poll_cast_relay(ctx)`（每帧 `update` 中在 `poll_player` 之后调用）：
+  - 读 `cast.relay.status()`：`err` 变化 → toast「本机转码出错：…」；`active && !client && !relay_warned && !had_client && elapsed_ms >= 10_000 && resume_tries == 0` → toast「电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」」并置 `relay_warned`（每次会话一次）。
+  - **界面时间**（`active && compat`）：`p.dur = dur_ms/1000`（`dur_ms > 0` 时）；非直播时 `p.time = clamp((start_ms + out_ms)/1000, 0, dur)`——即「本会话起点 + 已转出媒体时间」（片源真实位置）。
+  - **连接状态与自动续播**：`st.client` 上升沿（电视连上本会话）→ `relay_client = true`、`pos_t0 = Some(now)`，清零 `resume_tries / resume_since / resume_at / resume_failed`；下降沿（连上后断开）且 `active && !finished && err 为空 && had_client` → `resume_at = now + 1200ms`（`resume_since` 首次置 now）。`pos_t0` 保留到 `try_resume_cast` 算完位置（由 `cast_target_url` 清）。
+  - 到期且 `active && !resume_failed && !busy` → `try_resume_cast()`：`target = clamp(pos_base_ms + (pos_t0.elapsed() - 300ms).max(0), pos_base_ms, min(start_ms + out_ms, dur_ms - 1000))`；`resume_tries += 1`，超过 6 次 → `resume_failed = true` + toast「投屏连接反复断开，自动重连已停止：请点「投屏中」重新连接」；否则记 `auto_resume try=.. from=.. to=..`、`cast_target_url(..., target)`（失败 1.5s 后重试）、`p.time = target/1000`、`spawn_cast_play(..., "cast-resume")`。
+  - `alive || resume_at.is_some() || busy || active` 时 `request_repaint_after(300ms)`。
+- 断开 `cast_stop()`：`active.take()` → `drop_relay()`、清 `relay_err / relay_warned / pos_base_ms / pos_t0 / relay_client / resume_*` → 后台 `dlna::stop(dev)` → `Msg::CastStopped`；toast「已断开投屏」；若播放器仍在 → `start_current` 本机从头续播当前集 / 频道。
+- 关闭播放器 `cast_forget()`（由 `close_player` 调用）：关面板、清 busy / scanning / err、`drop_relay()`、清 `relay_* / pos_* / resume_*`、递增 `scan_seq` 与 `req_seq`（作废在途回包）、若有 `active` 则后台 `Stop`。
 
 #### 投屏面板 `draw_cast_modal`
 
@@ -351,15 +364,17 @@ cast: CastState {
 #### 启动与策略选择（`Relay::start`）
 
 1. **找 ffmpeg** `find_ffmpeg()`：环境变量 `RUSTBOX_FFMPEG`（是文件即用）→ `rustbox.exe` 同目录 `ffmpeg.exe` / `ffmpeg\ffmpeg.exe` / `ffmpeg\bin\ffmpeg.exe` → 开发构建向上两级 `bin/ffmpeg.exe` → Windows `where ffmpeg.exe` 首个结果。找不到 → 报错「未找到 ffmpeg：请把 ffmpeg.exe 放到 rustbox.exe 同目录（bin\ffmpeg.exe），或加入 PATH 后重试」。
-2. **探测片源** `probe_source`：`ffmpeg -nostdin -hide_banner -i <src>`（HTTP 源在 `-i` 前加 UA / Referer / `-rw_timeout 15000000`），最多 6 秒；`parse_probe(stderr)` 解析：
+2. **探测片源** `probe_source(...) -> Result<(Mode, bool, i64, Option<String>), String>`：`ffmpeg -nostdin -hide_banner -i <src>`（HTTP 源在 `-i` 前加 UA / Referer / `-rw_timeout 15000000`），最多 6 秒；`parse_probe(stderr)` 解析：
    - 视频编码取首个非 `mjpeg` / `png` 的 Video 流；音频取首个 Audio 流；
-   - **直拷 `Mode::Copy`**：视频是 `h264` 且音频是 `aac` / `mp3` / 无音频（只换封装，几乎不占 CPU）；
-   - **转码 `Mode::Transcode`**：其余情况（如 HEVC、MPEG-4、VC-1 视频，或 AC3 / DTS 音频）；
-   - 时长取 `Duration:`，`N/A` 或解析不到 → `live = true`、`dur_ms = 0`。
-3. **ffmpeg 输出参数** `build_ffmpeg_args(mode, src, ua, referer)`：
-   - 公共：`-nostdin -hide_banner -loglevel error -progress pipe:2 -nostats`；输入选项（`-user_agent` / `-referer` / `-rw_timeout 15000000`，仅 http(s) 源）必须在 `-i <src>` 之前；结尾 `-f mpegts -muxdelay 0 -muxpreload 0 -flush_packets 1 pipe:1`（每写完一个包即吐出，边转边发；`-progress pipe:2` 的 `out_time_us/ms` 行解析为已转出媒体时间，其他 stderr 行记为 `last_log`，失败时作错误文案）；
+   - **分段流一律转码**：`Input #0, hls` / `Input #0, dash`（HLS / DASH 切片流）即使视频是 h264、音频是 aac / mp3 也走 `Mode::Transcode`。原因：切片列表中间可能插播广告（分辨率 / 帧率 / PTS 突变，带 `#EXT-X-DISCONTINUITY`），直拷原样拼接会让旧电视在广告边界处解码卡死断流（用户片源 4:58 插 1080p30 广告，实测电视 ~5 分钟断）；
+   - **直拷 `Mode::Copy`**：单一文件源（mp4 / flv / ts 等，非 hls / dash）且 h264 + aac / mp3 / 无音频（只换封装，几乎不占 CPU）；
+   - **转码 `Mode::Transcode`**：其余情况（分段流、HEVC / MPEG-4 / VC-1 视频、AC3 / DTS 音频等）；
+   - `parse_probe_fps(stderr)`：取含 `Video:` 行的 `<N> fps`（5..=120 才采用，如 `"25"`）存入 `Shared.fps`；
+   - 时长取 `Duration:`，`N/A` 或解析不到 → `live = true`、`dur_ms = 0`；探测失败 / 超时兜底 `(Transcode, true, 0, None)`。
+3. **ffmpeg 输出参数** `build_ffmpeg_args(mode, src, ua, referer, start_ms, fps)`：
+   - 公共：`-nostdin -hide_banner -loglevel error -progress pipe:2 -nostats`；输入选项（`-user_agent` / `-referer` / `-rw_timeout 15000000`，仅 http(s) 源）必须在 `-i <src>` 之前；`start_ms > 0` 时也在 `-i` 之前加 `-ss <秒.毫秒>`（拖动 / 续播从该处起转，对 HLS 输入同样生效）；结尾 `-f mpegts -muxdelay 0 -muxpreload 0 -flush_packets 1 pipe:1`（每写完一个包即吐出，边转边发；`-progress pipe:2` 的 `out_time_us/ms` 行解析为已转出媒体时间，其他 stderr 行记为 `last_log`，失败时作错误文案）；
    - 直拷：`-c copy`；
-   - 转码：`-c:v libx264 -preset veryfast -crf 23 -maxrate 5M -bufsize 10M -pix_fmt yuv420p -profile:v high -level 4.0 -c:a aac -b:a 128k -ac 2 -ar 44100`。
+   - 转码：`-c:v libx264 -preset veryfast -crf 23 -maxrate 5M -bufsize 10M -pix_fmt yuv420p -profile:v high -level 4.0`；有 `fps` 时加 `-vf fps=<fps>`（恒定帧率：把插播广告的 30fps 归一为与正片一致的 25fps）；`-af asetpts=N/SR/TB`（音频按采样点重新计时，消除不连续点造成的非单调 DTS）；`-c:a aac -b:a 128k -ac 2 -ar 44100`。
 4. **中继地址**：`TcpListener::bind("0.0.0.0:0")` 取随机端口；`pick_local_ip(dev_addr)` 选电视能访问的本机 IPv4：`dlna::local_ipv4s()`（v0.3.4 改为 `pub(crate)`）中优先与电视同 `/24` 的 → 到电视的 UDP 路由出口 → 第一个非回环；URL 为 `http://<ip>:<port>/cast/<token>.ts`（token 16 位十六进制）。`status().mode` 在探测完成前为 `None`。
 
 #### 分块 / 流式与背压（无缝播放的关键）
@@ -368,17 +383,22 @@ cast: CastState {
 - **双水位背压**（`Condvar` 唤醒）：无客户端时缓冲上限 `PREBUF_MAX = 2MB`（启动即预转一小段，电视 GET 一到就有数据）；有客户端时 `produced - sent ≤ AHEAD_MAX = 8MB`——电视播到哪、转码就转到哪，内存有界、也不会因转得太超前占满内存或磁盘（全程不写盘）。读线程在 `produced >= sent + limit` 时 `wait_timeout(200ms)` 等待。
 - **HTTP 服务**：`accept_loop` 非阻塞 accept，每连接独立线程 `serve_client`；请求头读到 `\r\n\r\n` 或 8KB；`parse_request_line` 取方法 + 去 query 的路径：
   - 路径不等于 `/cast/<token>.ts` → `404`；`HEAD` → 只回头（200，`Content-Type: video/mp2t`、`transferMode.dlna.org: Streaming`、`Accept-Ranges: none`、`Cache-Control: no-cache`、`Connection: close`）；非 `GET` → `405`；
-  - `GET` → 写同一响应头后循环：`mem::take(&mut st.buf)` → `write_all`（阻塞写形成对读线程的天然背压；`set_nodelay(true)`，读超时 5s / 写超时 20s）→ `sent += 写出字节` → `notify_all`；转码结束且缓冲写空即收尾关闭。
-- **连接模式修复** `prepare_conn(sock)`：`set_nonblocking(false)` + `set_nodelay(true)` + 读写超时。**原因**：Windows 上从非阻塞监听套接字 accept 出来的连接会继承非阻塞模式，不切回阻塞时 `write_all` 在发送缓冲区满时会直接报 `WSAEWOULDBLOCK (10035)` 断流——真实电视表现为「连上 1 秒即断、反复重连、界面一直等待电视连接」，而本机回环测试因为读得快很难暴露（见测试 `nonblocking_listener_conn_is_blocking`）。
-- **会话与世代号 `gen`**：启动时 `begin_session(shared, fresh=true, has_client=false)` 预缓冲并 `gen=1`；**首个 `GET`** 发现 `fresh && !has_client && !finished` → 接管当前缓冲（`fresh=false, has_client=true, peer=…`），电视从第一块开始收，几乎零等待；若电视中途断开（写失败）→ 置 `has_client=false, fresh=false`，后续 `GET` 走 `begin_session(shared, false, true, peer)`：`gen+1`、清空缓冲与统计、杀掉旧 ffmpeg、重新 `spawn_ffmpeg` 从头转码；旧连接线程与旧读/进度线程发现 `st.gen != gen` 即自行退出 / 丢弃数据（世代号保证旧线程不会污染新会话）。
-- **运行状态 `Relay::status() -> Status`**：`url / mode / out_ms / dur_ms / produced / sent / client / peer / finished / live / err / elapsed_ms`。`Relay` 被 Drop 或 `stop()`：置停止标志、`kill_child`（`Child::kill` + `wait`，Windows 用 `CREATE_NO_WINDOW 0x0800_0000` 不弹黑窗）、`notify_all`；进程退出不残留 ffmpeg。
-- **调试日志**：环境变量 `RUSTBOX_CAST_LOG=<文件路径>` 时，`dbg_log` 追加记录中继连接详情（请求行与主要请求头、接管 / 重开会话、写失败错误码与已写字节、结束原因），排障用；不设置则无任何输出。
+  - `GET` → 写同一响应头后循环：`mem::take(&mut st.buf)` → `write_all` → `sent += 写出字节` → `notify_all`；转码结束且缓冲写空即收尾关闭。`set_nodelay(true)`，读超时 5s（只用于读请求头）。
+- **连接模式修复** `prepare_conn(sock)`：`set_nonblocking(false)` + `set_nodelay(true)` + 读超时 5s + **写超时不设（None）**。原因：
+  - Windows 上从非阻塞监听套接字 accept 出来的连接会继承非阻塞模式，不切回阻塞时写缓冲满会直接报 `WSAEWOULDBLOCK (10035)` 断流——真实电视表现为「连上 1 秒即断、反复重连、界面一直等待电视连接」（见测试 `nonblocking_listener_conn_is_blocking`）。
+  - 写超时不能设：电视播放器缓冲满（约 20–40 秒数据）后会**暂停读 socket**（TCP 窗口归零），这并非断线；若设了写超时，Windows 写满超时报 `10060`（且连接不可再用），中继误判电视断开——初版 v0.3.4 实测每约 30 秒写超时一次、触发重连重启，播放闪断。现在写为阻塞写，电视恢复读取即续写；需要退出阻塞写时由 `shutdown_clients` 叫醒（见下）。
+- **在途连接登记与叫醒**：客户端 `GET` 写完响应头后把克隆句柄登记进 `Shared.clients`（`(peer, TcpStream)`）；`begin_session`（换会话）与 `Relay::stop` / `Drop` 调 `shutdown_clients()` 对所有已登记连接 `shutdown(Both)`，阻塞在写上的连接线程立即返回错误退出（日志 `write_err … superseded=… stopped=true`）；连接线程退出时注销自己。`write_err` 日志现附带 `superseded=… stopped=…`，用于区分「电视真断开（10054）」与「被新会话 / 停止叫醒」。
+- **会话与世代号 `gen`**：启动时 `begin_session(shared, fresh=true, has_client=false)` 预缓冲并 `gen=1`；**首个 `GET`** 发现 `fresh && !has_client && !finished` → 接管当前缓冲（`fresh=false, has_client=true, peer=…`），电视从第一块开始收，几乎零等待；若电视中途断开（写失败）→ 置 `has_client=false, fresh=false`，后续 `GET` 走 `begin_session(shared, false, true, peer)`：`gen+1`、`shutdown` 旧连接、清空缓冲与统计、杀掉旧 ffmpeg、重新 `spawn_ffmpeg` 从头转码；旧连接线程与旧读 / 进度线程发现 `st.gen != gen` 即自行退出 / 丢弃数据（世代号保证旧线程不会污染新会话）。
+- **预热再播** `Relay::wait_ready(min_bytes, min_out_ms, timeout) -> bool`：等 `produced >= min_bytes || out_ms >= min_out_ms || finished || err 非空 || stop`（每 100ms 醒来检查 stop）；已停止返回 false。GUI 的 `spawn_cast_play` 用 `(1_200_000 字节, 3500ms 媒体, 25s)` 预热后才 `dlna::play`；返回后 `is_stopped()` 为真则放弃下发（被新的拖动 / 断开取代）。实测 `-ss` 起播首字节延迟：0s→4.9s、288s→5.9s、600s→7.4s、1385s→8.5s。
+- **拖动进度（从 `start_ms` 起转）**：`Relay::start_from(src, ua, referer, dev_addr, start_ms)` 把起点夹在 `[0, dur_ms - 1000]`（直播忽略）并写入 `Shared.start_ms`；`build_ffmpeg_args` 在 `-i` 前加 `-ss`；`status().start_ms` 回传 GUI 用来把 `out_ms` 换算成片源绝对位置。每次拖动都新建中继（新端口 / 新 token / 新 ffmpeg），旧中继 `stop`。
+- **运行状态 `Relay::status() -> Status`**：`url / mode / out_ms / dur_ms / produced / sent / client / had_client / start_ms / peer / finished / live / err / elapsed_ms`。`Relay` 被 Drop 或 `stop()`：置停止标志、`shutdown_clients`、`kill_child`（`Child::kill` + `wait`，Windows 用 `CREATE_NO_WINDOW 0x0800_0000` 不弹黑窗）、`notify_all`；进程退出不残留 ffmpeg。
+- **调试日志**：环境变量 `RUSTBOX_CAST_LOG=<文件路径>` 时，`dbg_log` 追加记录中继连接详情（请求行与主要请求头、接管 / 重开会话、`relay_start … start_ms=… fps=…`、`cast_seek from=… to=…`、`wait_ready ok=…`、`auto_resume try=… from=… to=…`、写失败错误码与已写字节、结束原因），排障用；不设置则无任何输出。
 
 #### 界面显示（`gui/player.rs` / `gui/mod.rs`）
 
-- 投屏中画面覆盖层（`relay_overlay_text`）：投屏图标 + 「正在投屏到 X」下方 14px 一行「本机封装 / 本机转码 <进度> · 电视已连接，边转边播 / 等待电视连接… / 转码完成，等待电视连接… / 已全部发送 / 本机转码出错：…」（出错红字，正常 `accent`）；再下一行 12.5px `dim` 提示「老设备兼容：由本机边转边播；首次使用如弹出 Windows 防火墙提示请选「允许访问」；点「投屏中」可断开」。非老设备兼容时保持原提示。
-- `relay_progress(r)`：直播 / 时长未知 → `<直拷|转码> · 已转 mm:ss`；否则 `<直拷|转码> mm:ss / mm:ss`（`fmt_ms`）。
-- 控制条副标题追加 ` · 本机<进度>`；投屏面板状态行同（见 §8.4 面板）。
+- 投屏中画面覆盖层（`relay_overlay_text`）：投屏图标 + 「正在投屏到 X」下方 14px 一行「本机封装 / 本机转码 <位置> / <总时长> · 状态」（不再重复模式词），状态依次为 `已全部发送` / `电视已连接，边转边播`（`client`）/ `转码完成，等待电视连接…` / `电视连接中断，正在自动续播…`（`had_client && !client && !finished`）/ `等待电视连接…`；出错红字「本机转码出错：…」。再下一行 12.5px `dim` 提示：正常为「老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」」；断线续播中改为「电视连接中断：正在按当前位置自动续播，请稍候…（若长时间无反应，点「投屏中」重新连接）」。非老设备兼容时保持原提示。
+- `relay_progress(r)`：直播 / 时长未知 → `<直拷|转码> · 已转 mm:ss`（绝对位置）；否则 `<直拷|转码> <位置> / <总时长>`（`fmt_ms`；位置 = `start_ms + out_ms`）。
+- 控制条副标题追加 ` · 本机<进度>`；投屏面板状态行同（见 §8.4 面板）；进度条时间（`p.time`）与总时长（`p.dur`）由 `poll_cast_relay` 按 `start_ms + out_ms` / `dur_ms` 每帧同步（拖动后立刻显示目标位置）。
 - `poll_cast_relay` 两处 toast：`err` 变化 →「本机转码出错：…」；10 秒仍无电视连上 →「电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」」（每次会话一次）。防火墙实测：Win11 的 `rustbox.exe` 规则仅对 Public 阻止，WLAN 为 Private 时入站默认允许，本机实测电视可直接连上中继端口；其他机器若为 Public 网络需在弹窗点允许或放行 `rustbox.exe`。
 
 ## 9. 数据模型与持久化
@@ -439,14 +459,19 @@ cast: CastState {
 - **#51 Windows 上必须把 accept 的连接显式切回阻塞模式**：监听套接字为非阻塞（为了停止标志轮询）；Windows 上 accept 出的连接会继承非阻塞模式，`write_all` 发送缓冲区一满就报 `WSAEWOULDBLOCK (10035)`，中继随即关连接 —— 真实三星电视表现为连 1 秒即断、连 3 次都被断、界面永远「等待电视连接…」。修复：`prepare_conn` 在每连接开头 `set_nonblocking(false)`（并设 `TCP_NODELAY`、读 5s / 写 20s 超时），随后 `write_all` 的阻塞写天然形成对 ffmpeg 读线程的背压。补回归测试 `nonblocking_listener_conn_is_blocking`（阻塞连接上未就绪的 `read` 会等满超时，非阻塞会立即返回）。
 - **#52 `dlna::play` 容错重写：Stop → SetURI（重试一次）→ 等状态脱离 TRANSITIONING（≤1.2s）→ Play（对 701 / 705 重试 3 次）**：真实三星 `[TV] UA65JU6800` 在「SetURI → 150ms → Play」下会停在上轮残留状态并返回 `701 Transition not available`（直连脚本单次 Stop → SetURI → Play 均 200）。改为先 Stop 清状态、等设备就绪后再 Play，并在播放动作上对 701 / 705 做 300 / 550 / 800ms 退避重试；失败仍返回设备 `errorCode + errorDescription`。
 - **#53 老设备兼容是投屏选项（持久化到 `native.json.cast_compat`），并带排障可观测性**：面板复选框一键开关、下次启动沿用；开启后所有投屏路径（首次投屏 / 换集同步 / 换设备）都经 `cast_target_url` 建中继，断开 / 退出 / 失败即清 `relay`（Drop 杀 ffmpeg、关端口）。界面在覆盖层 / 面板 / 控制条显示「直拷 / 转码 + 已转时长 / 总时长」与连接状态；10 秒仍无电视连接则 toast 提醒检查 Windows 防火墙；环境变量 `RUSTBOX_CAST_LOG` 可把中继连接的请求行 / 会话 / 写错误记入文件用于排障（默认关闭）。
+- **#54 HLS / DASH 分段流一律本机转码并归一帧率 / 音频时间戳（不直拷）**：用户片源（电影天堂 `dyttm3u8` → `play.dyttzyv.com/.../index.m3u8`，700 分片 / 46:10 / 5 处 `#EXT-X-DISCONTINUITY`）在 4:58 起插播 1920x1080 30fps 广告（PTS 从 1.4s 重开），随后正片 PTS 跳到 299.7s。直拷 `-c copy` 把不同参数 / PTS 突变原样拼进一条 TS，真实电视 `[TV] UA65JU6800` 解码卡死后断开（「播到快 6 分钟就断了，没有再继续转」：中继没客户端后被背压刹住）。修复：`parse_probe` 见 `Input #0, hls` / `dash` 即 `Mode::Transcode`（仅单一文件源 H.264 + AAC/MP3 保留直拷）；转码加 `-vf fps=<片源帧率>`（`parse_probe_fps` 取 Video 行 `N fps`，5..=120）与 `-af asetpts=N/SR/TB`。实测 ffmpeg 穿越不连续点：视频 1733 帧 PTS 单调、音频包增量 1023/1024/1025 无回退、输出恒 1920x800 25fps。
+- **#55 中继写不设超时：电视缓冲满后暂停读 socket 不是断线**：初版 v0.3.4 给连接设了 20s 写超时；真实电视把缓冲（约 20–40 秒数据）填满后会暂停读 HTTP（TCP 窗口归零），20 秒后 Windows 写报 `10060` 且连接不可再用，中继误判电视断开 → 每约 30 秒重连重启一次（日志 `write_err … (os error 10060) written=6.5MB chunks=5 after=26546ms`）。改为 `set_write_timeout(None)` 阻塞写；在途连接登记进 `Shared.clients`，换会话 / `stop()` 时 `shutdown_clients()` 对它们 `shutdown(Both)` 叫醒阻塞线程退出（`write_err … superseded=… stopped=true`）。实测同片源旧连接连续 114.8 秒写出 29MB 无超时，直到拖动被 `stopped=true` 叫醒。
+- **#56 预热再播 `wait_ready` + 后台下发，放弃过期下发**：`-ss` 起转（拖动 / 续播）首字节要 5–9 秒；若先 `dlna::play` 让电视来连，电视等不到数据会 10053 断开。改为 `spawn_cast_play`：`wait_ready(1.2MB 或 3.5s 媒体，25s 超时)` 后再 `dlna::play`；期间中继被新跳转 / 断开 `stop()` 则不发（`is_stopped` 检查，日志 `wait_ready ok=false stop=true`）；`busy` 互斥（进行中忽略新请求，最后一次用户操作生效）。
+- **#57 兼容模式拖动进度 = 以目标位置 `-ss` 重建中继 + 电视重新播放**：`Relay::start_from(..., start_ms)` 把 `-ss` 放在 `-i` 前；`cast_seek(sec)` 重置续播计数、`cast_target_url(..., start_ms)` 新建中继（新端口 / token）、`p.time = start_ms/1000`、`spawn_cast_play` 下发新 URL；旧中继 `stop()`，在途预热被 `is_stopped` 拦截。`seek_abs` / `seek_rel`（进度条点击拖动、`←/→`、±10 秒）与 `can_seek`（`!casting || cast_seekable`）都走此路径；普通投屏仍不可拖。拖动后 `CastPlayed Ok` 且电视 12 秒没来连 → `resume_at` 看门狗重试。
+- **#58 电视中途断开自动续播 + 界面时间改为片源真实位置**：`poll_cast_relay` 检测 `relay_client` 下降沿（`had_client && !client && !finished && err 空`）→ 1.2 秒后 `try_resume_cast`：以 `pos_base_ms + (pos_t0.elapsed() - 300ms)`（夹在 `[pos_base_ms, min(start_ms + out_ms, dur - 1000)]`）为起点重建中继并重新 `dlna::play`，最多 6 次，用尽 toast 提示手动重连；电视连上（上升沿）清零计数；`CastPlayed Err` 在续播途中静默重试（1.5s 后）。界面时间改为 `p.time = (start_ms + out_ms)/1000`、`p.dur = dur_ms/1000`（`relay_progress` 同用 `start_ms + out_ms`），控制条 / 面板 / 覆盖层显示一致，均为片源绝对位置。
 
 ## 11. 测试
 
-- 单元测试（`cargo test --release`，**56 项全部通过**；另有 1 项 `#[ignore]` 的真实局域网手动验证 `manual_lan_discover`，用 `cargo test --release manual_lan_discover -- --ignored --nocapture` 运行）：
+- 单元测试（`cargo test --release`，**58 项全部通过**；另有 1 项 `#[ignore]` 的真实局域网手动验证 `manual_lan_discover`，用 `cargo test --release manual_lan_discover -- --ignored --nocapture` 运行）：
   - `gui::theme::tests`：焦点几何导航（顶栏 ↔ 内容、侧栏 ↔ 内容、落地辅助 `skip_tabs/focus_act/reanchor`）、`reveal_only_on_explicit_focus_changes`、`ThemePref` 序列化、`mix_blends_between_colors`、调色板亮度 / 对比自检等（沿用 v3.1 并补 mix）。
   - `gui::sites::tests`：站名解析、标签统计、URL 标签清洗、`channel_order`（延迟 / 默认 / 文本 / 标签 / 组合）。
   - `dlna::tests`（10 项）：`parse_device_desc_finds_avtransport_and_resolves_relative_url`、`parse_device_desc_without_avtransport_is_none`、`absolute_control_url_is_kept`、`parse_search_response_reads_location_case_insensitively`、`msearch_targets_media_renderer`、`mime_and_didl_meta`、`chunked_body_is_decoded`、`parse_samsung_tv_description`（真实三星电视描述：命名空间前缀 + AVTransport 排在第三 + 站内绝对路径）、`http_request_stops_at_content_length_without_waiting_for_close`（keep-alive 设备读满正文 <1s 返回）、`local_ipv4s_are_usable_addresses`（不含回环 / 链路本地、不重复、`scan_sockets()` 非空）。
-  - `castrelay::tests`（11 项，v0.3.4）：`parse_probe_h264_aac_is_copy_with_duration`、`parse_probe_other_codecs_transcode`、`parse_probe_live_without_duration`、`ffmpeg_args_put_input_options_before_i`（UA / Referer / 超时必须位于 `-i` 之前）、`progress_line_parsing`（`out_time_us/ms` → 毫秒，N/A 忽略）、`request_line_parsing`（方法大写、去 query）、`local_ip_prefers_same_subnet`、`same_subnet24_checks_first_three_octets`、`nonblocking_listener_conn_is_blocking`（回归：非阻塞监听 accept 的连接经 `prepare_conn` 切回阻塞，否则慢客户端下 `write_all` 报 10035 断流）、`relay_streams_progressively_with_real_ffmpeg`（真实 ffmpeg：生成 12s HLS → 中继自动选 `Mode::Copy` → HTTP GET 边读边验 TS 0x47 同步字节 ≥99%、分 ≥5 次到达、`finished`、`out_ms > 8000`）、`relay_transcodes_incompatible_source_with_real_ffmpeg`（真实 ffmpeg：MPEG-4 Part 2 源自动选 `Mode::Transcode` → libx264/AAC 输出可读 TS 至片尾）。两项真实 ffmpeg 测试在 `bin/ffmpeg.exe` 不存在时自动跳过。
+  - `castrelay::tests`（12 项，v0.3.4）：`parse_probe_hls_is_transcoded_to_normalize_discontinuities`（HLS 分段流即使 H.264+AAC 也转码）、`parse_probe_fps_extracts_video_rate`、`parse_probe_other_codecs_transcode`、`parse_probe_live_without_duration`、`ffmpeg_args_put_input_options_before_i`（UA / Referer / 超时 / `-ss` 位于 `-i` 之前；转码带 `-vf fps=25` 与 `-af asetpts=N/SR/TB`；直拷无滤镜）、`progress_line_parsing`（`out_time_us/ms` → 毫秒，N/A 忽略）、`request_line_parsing`（方法大写、去 query）、`local_ip_prefers_same_subnet`、`same_subnet24_checks_first_three_octets`、`nonblocking_listener_conn_is_blocking`（回归：非阻塞监听 accept 的连接经 `prepare_conn` 切回阻塞且写超时为 None，否则慢客户端下写报 10035 / 缓冲满被误判断流）、`relay_streams_progressively_with_real_ffmpeg`（真实 ffmpeg：生成 12s HLS → 中继选 `Mode::Transcode` → HTTP GET 边读边验 TS 0x47 同步字节 ≥99%、分 ≥5 次到达、`finished`、`out_ms > 8000`）、`relay_transcodes_incompatible_source_with_real_ffmpeg`（真实 ffmpeg：MPEG-4 Part 2 源自动选 `Mode::Transcode` → libx264/AAC 输出可读 TS 至片尾）、`relay_starts_from_offset_with_real_ffmpeg`（真实 ffmpeg：`start_ms > 0` 经 `-ss` 起转、状态 `start_ms` 正确且输出为片源中段）。真实 ffmpeg 测试在 `bin/ffmpeg.exe` 不存在时自动跳过。
   - `gui::mod::tests`：`drop_history_removes_only_matching_item`（按 `(site, id)` 同时匹配才删除，其余保留顺序）。
 - `--web` 回归：`scripts/e2e_check.py 19527 18601` → **passed=67 failed=0**（当前构建重跑）。
 - 原生 GUI 实测（`--data-dir .tools/v32data`，mock 3 站 + 本地直播源 + `.tools/cast_mock.py` 假 DLNA 设备 + 真实局域网三星电视）：
@@ -467,7 +492,12 @@ cast: CastState {
   - 电视端只读查询 `GetTransportInfo / GetPositionInfo`：投屏后 `state=PLAYING`、`position 0:00:00 → 0:00:16.267 → 0:01:12.322`（持续播放 1 分 12 秒，位置随墙钟推进），`TrackURI` 为 `http://192.168.3.24:<端口>/cast/<token>.ts`；
   - 点「投屏中」→ 面板状态行「已投屏到：[TV] UA65JU6800 · 本机直拷 01:23 / 10:34」、设备行「已投屏」→ 点「断开投屏」：toast「已断开投屏」、`ffmpeg.exe` 退出、电视 `GetTransportInfo` 变为 `STOPPED`、本机继续播放；控制条副标题与覆盖层随状态刷新；
   - 排障记录：① 初始版本电视连上中继 1.2 秒即断、连 3 次都断（日志 `write_err=os error 10035`）→ 定位为 Windows accept 继承非阻塞模式，加 `prepare_conn` 修复后一次成功；② 修复前 `dlna::play` 旧流程两次返回 701 → 重写后成功；③ 本机 WLAN 为 Private 网络、`rustbox.exe` 无阻止规则，未弹防火墙提示即可入站；
-  - 回归：`cargo test --release` → **56 passed / 0 failed / 1 ignored**；`--web` e2e → **passed=67 failed=0**；`--version` → `rustbox 0.3.4`。
+  - **v0.3.4 修订（断流 / 拖动，真实旧电视 `[TV] UA65JU6800`，片源「广州风云」第 10 集 `dyttm3u8` 线路 46:10，`--data-dir .tools/v35data`，`RUSTBOX_CAST_LOG=.tools/cast_dbg6.log`）**：
+    - 片源分析：HLS 692 分片、5 处 `#EXT-X-DISCONTINUITY`（0s / 298.32s / 317.39s / 1515.39s / 1532.85s）；74–78 分片（298–317s）是插播广告：正片 1920x800 25fps ~1–2Mbps，广告 1920x1080 30fps 2.7–3.1Mbps 且 PTS 重开、正片 PTS 跳至 299.7s。旧实现直拷 → 电视在 ~4:58–5:03 卡死断开（用户「播到快 6 分钟就断了」）。
+    - 修复后投屏（`start_ms=0`、`mode=Transcode`、`fps=Some("25")`）：`wait_ready ok=true ms=4930 out_ms=4899` → 电视 `GET` 后 `PLAYING` 连续 122 秒（pos 0:00:06 → 0:01:40 → 0:02:02）无 `write_err`、无重连；初版 v0.3.4 同场景每 26–34 秒 `write_err … (os error 10060)` 重连一次。
+    - 拖动进度：点进度条约 10.4% 处 → 日志 `cast_seek from=0ms to=289166ms` → `relay_start … start_ms=289166` → `wait_ready ok=true ms=7832 out_ms=9055` → 电视 `GET` 新 URL `PLAYING`；60 秒后电视 `pos=0:01:17`（片源位置 ≈ 06:06），已跨过 298.32s / 317.39s 两处不连续点持续播放、无 `write_err` / `auto_resume`；旧连接被 `shutdown_clients` 叫醒（`write_err … (os error 10054) written=29045116 chunks=10 after=114853ms superseded=false stopped=true`），不再有 20 秒写超时。界面显示「本机转码 <位置> / 46:10 · 电视已连接，边转边播」/ 右下角时间同步为片源位置。
+    - 其它：自动续播在初版测试中触发并成功恢复过（`auto_resume try=1..2` → 电视重新 `PLAYING`）；本次修复后不再需要（不再误判断线）。
+  - 回归：`cargo test --release` → **58 passed / 0 failed / 1 ignored**；`--web` e2e → **passed=67 failed=0**；`--version` → `rustbox 0.3.4`。
 
 ## 12. 已知限制
 
@@ -475,12 +505,12 @@ cast: CastState {
 - 投屏要求电视能直接访问片源地址：需要本机代理 / 防盗链 / 非 HTTP 协议的片源无法投屏（面板底部有提示）；投屏后不获取电视端播放进度（本机进度条不显示）。**v0.3.4 起可勾选「老设备兼容」绕过**：由本机转码中继喂给电视（见下条与 §8.5）。
 - **老设备兼容投屏（v0.3.4）**：
   - 需要本机有 `ffmpeg.exe`（不入库：放在 `rustbox.exe` 同目录 / PATH / 环境变量 `RUSTBOX_FFMPEG`）；没有时点设备后提示「本机转码启动失败：未找到 ffmpeg：…」；不勾选开关时投屏行为与 v0.3.3 相同、不需要 ffmpeg。
-  - 转码模式（非 H.264 视频或非 AAC / MP3 音频）吃 CPU（libx264 `veryfast` CRF 23、`maxrate 5M`、yuv420p high@4.0 + AAC 128k 立体声），低配机器可能卡顿；直拷模式只换封装，几乎不占 CPU。4K / HEVC 重编码性能取决于 CPU。
-  - 中继只提供**单个顺序流**：不支持电视端拖动（`Accept-Ranges: none`），电视每次（重新）`GET` 都会从头重新转码 / 播放；换集 / 换台会重建中继会话。直播源同样可转（无总时长，进度显示「已转 mm:ss」）。
-  - 界面上的「已转时长」是中继（ffmpeg）转出的位置，领先电视实际播放位置（最多约 `AHEAD_MAX` 8MB 对应时长，约十几到二十秒），不代表电视已播到这里。
+  - 转码模式吃 CPU（HLS / DASH 分段流一律转码；单一文件源为非 H.264 视频或非 AAC / MP3 音频也转码）：libx264 `veryfast` CRF 23、`maxrate 5M`、yuv420p high@4.0 + `-vf fps=<片源帧率>` + AAC 128k 立体声，低配机器可能卡顿；直拷模式（仅单一文件源 H.264 + AAC/MP3）只换封装，几乎不占 CPU。4K / HEVC 重编码性能取决于 CPU。
+  - 中继只提供**单个顺序流**（`Accept-Ranges: none`）：电视端原生拖动不可用；v0.3.4 修订起在界面拖进度条 / `←/→` / ±10 秒由本机以目标位置 `-ss` 重建中继、让电视重新播放（拖动后有 6–10 秒定位等待：预热 + 电视重新缓冲）；换集 / 换台同样重建中继会话。直播源可转但不可拖（无总时长，进度显示「已转 mm:ss」）。
+  - 界面上的「位置 / 已转时长」= 本会话起点 + 中继（ffmpeg）已转出时间，领先电视实际播放位置（最多约 `AHEAD_MAX` 8MB 对应时长，低码率片源可达数十秒；电视自身也有 20–40 秒缓冲），不代表电视已播到这里。
   - 中继监听 `0.0.0.0:<随机端口>`、路径含随机 token，仅在投屏期间存在；需要系统防火墙允许 `rustbox.exe` 入站（本机 WLAN 为 Private 时默认允许；Public 网络需在弹窗点允许或手动放行）。中继 IP 优先取与电视同 /24 的网卡，其次到电视的路由出口。
   - `find_ffmpeg` 的 PATH 搜索（`where ffmpeg.exe`）仅 Windows 实现；非 Windows 请用 `RUSTBOX_FFMPEG` 或把 `ffmpeg` 放到可执行文件同目录。
-- 投屏中本机无法暂停 / 拖动进度；设备不支持 `Pause` 语义，暂停由电视遥控器控制。
+- 投屏中本机无法暂停（设备不支持 `Pause` 语义，暂停由电视遥控器控制）；普通投屏（未勾选老设备兼容）不可拖动进度，老设备兼容模式可拖（见上）。
 - 全屏自动隐藏控制条依赖 2.8s 活跃窗口；若鼠标停在全屏画面底部 120px 内，控制条会保持显示。
 - 主界面按 `F` 进入的窗口全屏不会随 `Esc` 退出（`Esc` 在顶层页面用于返回 / 清输入），再按一次 `F` 退出。
 - 投屏设备列表为每次扫描（2.6s）的瞬时结果，不缓存到磁盘；部分电视响应 SSDP 较慢时需点「重新搜索」。
@@ -499,7 +529,10 @@ cast: CastState {
 | DIDL-Lite | `SetAVTransportURI` 携带的元数据 XML（片名、类型、MIME、地址） |
 | MPEG-TS | MPEG 传输流（`video/mp2t`，188 字节包、0x47 同步字节）；旧电视 / 机顶盒普遍支持的封装，中继的输出格式 |
 | 老设备兼容 / 本机转码中继（Relay） | v0.3.4 投屏选项：本机 `ffmpeg` 把片源实时封装 / 转码为 MPEG-TS，经本机 HTTP（`/cast/<token>.ts`）边转边喂给电视 |
-| 直拷 / 转码（Copy / Transcode） | 中继的两种输出策略：`-c copy` 只换封装（H.264 + AAC/MP3）；否则 libx264 + AAC 重编码 |
+| 直拷 / 转码（Copy / Transcode） | 中继的两种输出策略：`-c copy` 只换封装（仅单一文件源 H.264 + AAC/MP3）；否则 libx264 + AAC 重编码（HLS / DASH 分段流一律转码并归一帧率 / 音频时间戳） |
+| 分段流（HLS / DASH） | `Input #0, hls` / `dash` 的切片播放列表源；切片间可能带 `#EXT-X-DISCONTINUITY` 插播广告（分辨率 / 帧率 / PTS 突变），不能直接 `-c copy` 拼给旧电视 |
+| 预热（`wait_ready`） | 拖动 / 续播后 ffmpeg `-ss` 定位起转需 5–9 秒才出首字节；等预缓冲到 1.2MB 或 3.5 秒媒体（≤25s）再向电视下发 `SetAVTransportURI / Play`，避免电视空连后主动断开 |
+| 自动续播 | 电视中途断开连接时，按 `pos_base_ms + 电视已播时长` 估算位置，1.2 秒后以该位置重建中继并重新下发播放（最多 6 次，用尽提示手动重连） |
 | 预缓冲 / 背压 | 无客户端时最多先转 `PREBUF_MAX`(2MB)；有客户端时 `produced - sent ≤ AHEAD_MAX`(8MB)，转码被阻塞等待电视消费——内存有界、不落盘 |
 | 世代号 `gen` | 中继每次重开会话 +1；旧连接线程 / 旧读线程发现不匹配即退出，避免旧会话污染新会话 |
 | `fs_last_activity` | 全屏播放时最近一次「有操作」的时刻（按键 / 鼠标按下 / 光标移动），用于控制条自动隐藏 |
@@ -516,4 +549,4 @@ cast: CastState {
 | 0.3.1 | 2026-12-25 | 用户反馈：频道列表滚了又弹回 → 滚动只由显式焦点变化触发（`reveal_next`，`reanchor` 不滚）；进度条不能拖 → 点击 / 拖动绝对跳转 + 目标时间气泡（暂停可用）；其他问题：筛选变化回顶部、空筛选可一键清空、可点击控件手型光标、详情落地不滚过封面、收藏页点频道切首页、搜索序号丢弃旧回包、连播同步详情集数、设置页文案修正（`DESIGN_V3_1.md`） |
 | 0.3.2 | 2026-12-25 | 用户需求：① 播放器增加全屏播放 + 投屏（DLNA/UPnP AVTransport 自实现：SSDP 发现、AVTransport 控制、投屏面板、投屏中换集同步、断开 / 退出 Stop、全屏 70px 控制条自动隐藏与光标轮询）；② 首页右上角去掉时钟，改为右上角深浅色切换按钮（左键切换、右键恢复跟随系统）；③ 继续观看支持删除（卡片 ×、清空、悬停 / 选中按 Delete，均立即落盘）；④ 界面精致化（四档圆角、三层柔和阴影、悬停颜色过渡、矢量图标、竖条小标题、悬浮细滚动条、调色板微调、调色板圆角统一）；⑤ 文档约定改版：正文只记最新设计要求，变更过程统一记入文末「变更记录」（本文） |
 | 0.3.3 | 2026-12-26 | 用户反馈「投屏没有找到电视，正常应该要有的，检查一下算法吧」→ 修复投屏设备发现算法：根因是旧算法只用一个 `0.0.0.0:0` socket 发 SSDP，多网卡机器上组播出口落到 VPN 虚拟网卡（只收到 VPN 段 1 台设备，局域网三星电视收不到）；改为 `GetAdaptersAddresses` 枚举已连接 IPv4 接口 + 每接口 `bind((ip,0))` 且 `IP_MULTICAST_IF` 固定出口 + 双 ST（`MediaRenderer:1` / `upnp:rootdevice`）+ 1/3 超时补发 + 并行短超时（连接 0.9s / 读写 1.5s）探测设备描述 + HTTP 按 `Content-Length` / chunked 及时收尾 + 描述按 AVTransport 服务过滤、按 `udn` / `control_url` 去重；实测发现并投屏到真实三星电视 `[TV] UA65JU6800`（本文） |
-| 0.3.4 | 2026-12-26 | 用户需求「测试投屏到 `[TV] UA65JU6800`（旧电视，可能不支持 HLS）；投屏增加老设备专用选项，借助本机转换视频，不要整片转完再投，要分块转换、分块无缝播放」→ 新增 `src/castrelay.rs` 本机 ffmpeg 转码中继：投屏面板勾选「老设备兼容」后由本机把片源实时封装（H.264+AAC/MP3 直拷）/ 转码（libx264+AAC）为连续 MPEG-TS，经本机 HTTP `http://<同网段IP>:<随机端口>/cast/<token>.ts` 边转边喂给电视（`PREBUF_MAX` 2MB 预缓冲、`AHEAD_MAX` 8MB 背压、首 GET 接管会话、重开 `gen` 世代号、不落盘）；界面显示直拷/转码进度与电视连接状态、10s 未连上提醒防火墙、`RUSTBOX_CAST_LOG` 排障日志；`dlna::play` 容错重写（Stop → SetURI 重试 → 等非 TRANSITIONING → Play 对 701/705 重试）修复真实三星 701；修复 Windows 非阻塞监听 accept 连接继承非阻塞导致中继 10035 断流（`prepare_conn`）；实测真实三星电视 `PLAYING` 连续播放 1 分 12 秒、断开即 `STOPPED`；测试 56 项（+castrelay 11 项，含真实 ffmpeg 直拷 / 转码集成测试）（本文） |
+| 0.3.4 | 2026-12-26 | 用户需求「测试投屏到 `[TV] UA65JU6800`（旧电视，可能不支持 HLS）；投屏增加老设备专用选项，借助本机转换视频，不要整片转完再投，要分块转换、分块无缝播放」→ 新增 `src/castrelay.rs` 本机 ffmpeg 转码中继：投屏面板勾选「老设备兼容」后由本机把片源实时封装（H.264+AAC/MP3 直拷）/ 转码（libx264+AAC）为连续 MPEG-TS，经本机 HTTP `http://<同网段IP>:<随机端口>/cast/<token>.ts` 边转边喂给电视（`PREBUF_MAX` 2MB 预缓冲、`AHEAD_MAX` 8MB 背压、首 GET 接管会话、重开 `gen` 世代号、不落盘）；界面显示直拷/转码进度与电视连接状态、10s 未连上提醒防火墙、`RUSTBOX_CAST_LOG` 排障日志；`dlna::play` 容错重写（Stop → SetURI 重试 → 等非 TRANSITIONING → Play 对 701/705 重试）修复真实三星 701；修复 Windows 非阻塞监听 accept 连接继承非阻塞导致中继 10035 断流（`prepare_conn`）；实测真实三星电视 `PLAYING` 连续播放 1 分 12 秒、断开即 `STOPPED`；测试 56 项（+castrelay 11 项，含真实 ffmpeg 直拷 / 转码集成测试）；**同日修订**（用户反馈「播到快 6 分钟的时候就断了，没有再继续转」「这种模式下，我没办法拖动播放条的进度」）→ ① 断流根因：真实片源在 4:58 起插播 1080p30 广告（`#EXT-X-DISCONTINUITY`、PTS 重开），H.264+AAC 直拷原样拼接让旧电视解码卡死；修复：HLS / DASH 分段流一律本机转码 + `-vf fps=<片源帧率>` 恒定帧率 + `-af asetpts=N/SR/TB` 音频重计时；② 中继写超时 20s 在电视缓冲满暂停读 socket 时误报 `10060`、每约 30 秒重连一次 → 写不设超时 + 在途连接登记 `Shared.clients` 与 `shutdown_clients` 叫醒；③ 新增 `Relay::start_from(start_ms)`（`-ss` 置于 `-i` 前）与 `wait_ready` 预热再播（后台 `dlna::play`，已被新跳转取代则放弃）；④ 兼容模式支持拖动进度条 / `←/→` / ±10 秒（`cast_seek` 以目标位置重建中继并重新投屏，`can_seek` 放宽，界面时间 = `start_ms + out_ms`、总时长保留）、电视断线自动续播（1.2s 后按估算位置重建，最多 6 次）与 12 秒看门狗；实测从 0 投屏持续播放 >2 分钟无断流，点进度条跳到 289.166s 后电视从该处播放并跨过 298.32s / 317.39s 不连续点持续 `PLAYING`，旧连接写 29MB / 114.8s 无写超时；测试 58 项（+castrelay 12 项，含 `start_ms` 起点与写超时回归）（本文） |

@@ -521,6 +521,15 @@ fn toggle_pause(app: &mut App) {
 }
 
 fn seek_rel(app: &mut App, delta: f64) {
+    // 老设备兼容投屏中：相对跳转同样走「重建中继 + 电视重新播放」
+    if app.cast.active.is_some() && app.cast.compat && app.cast.relay.is_some() {
+        let target = match app.player.as_ref() {
+            Some(p) if p.kind == PlayerKind::Vod && p.dur > 0.0 => (p.time + delta).clamp(0.0, (p.dur - 0.3).max(0.0)),
+            _ => return,
+        };
+        cast_seek_to(app, target);
+        return;
+    }
     if let Some(p) = app.player.as_ref() {
         if p.kind != PlayerKind::Vod {
             return;
@@ -531,6 +540,20 @@ fn seek_rel(app: &mut App, delta: f64) {
     }
     if let Some(m) = &app.mpv {
         let _ = m.command(&["seek", &format!("{:.2}", delta), "relative"]);
+    }
+}
+
+/// 投屏中（老设备兼容）跳转：让主状态以目标位置重建中继并让电视从该处继续播放。
+fn cast_seek_to(app: &mut App, sec: f64) {
+    if let Some(p) = app.player.as_mut() {
+        let t = sec.clamp(0.0, (p.dur - 0.3).max(0.0));
+        p.time = t;
+    }
+    if !app.cast_seek(sec) {
+        // 中继已被清掉（例如刚断开）：退回本地播放器跳转
+        if let Some(m) = &app.mpv {
+            let _ = m.command(&["seek", &format!("{:.3}", sec), "absolute"]);
+        }
     }
 }
 
@@ -545,6 +568,14 @@ fn seek_abs(app: &mut App, sec: f64) {
         p.time = t;
         t
     };
+    if app.cast.active.is_some() && app.cast.compat && app.cast.relay.is_some() {
+        cast_seek_to(app, target);
+        return;
+    }
+    if app.cast.active.is_some() {
+        // 普通投屏（电视直接拉片源地址）不支持拖动进度
+        return;
+    }
     if let Some(m) = &app.mpv {
         let _ = m.command(&["seek", &format!("{:.3}", target), "absolute"]);
     }
@@ -874,15 +905,17 @@ fn fit_16_9(max: Vec2) -> (f32, f32) {
 }
 
 /// 中继进度文案：`转码 00:12 / 45:10`（直播或时长未知：`转码 · 已转 00:12`）。
+/// 显示的是片源绝对位置 = 本会话起点 + 已转出的媒体时间。
 fn relay_progress(r: &crate::castrelay::Status) -> String {
     let m = r.mode.map(|m| m.label()).unwrap_or("转码");
+    let pos = (r.start_ms + r.out_ms).max(0);
     if r.live || r.dur_ms <= 0 {
-        format!("{} · 已转 {}", m, crate::castrelay::fmt_ms(r.out_ms))
+        format!("{} · 已转 {}", m, crate::castrelay::fmt_ms(pos))
     } else {
         format!(
             "{} {} / {}",
             m,
-            crate::castrelay::fmt_ms(r.out_ms),
+            crate::castrelay::fmt_ms(pos),
             crate::castrelay::fmt_ms(r.dur_ms)
         )
     }
@@ -894,16 +927,25 @@ fn relay_overlay_text(r: &crate::castrelay::Status) -> String {
         return format!("本机转码出错：{}", r.err);
     }
     let verb = if r.mode == Some(crate::castrelay::Mode::Copy) { "本机封装" } else { "本机转码" };
+    // 覆盖层里动词已含「封装 / 转码」，不再重复模式名，只显示「位置 / 总时长」
+    let pos = (r.start_ms + r.out_ms).max(0);
+    let prog = if r.live || r.dur_ms <= 0 {
+        format!("已转 {}", crate::castrelay::fmt_ms(pos))
+    } else {
+        format!("{} / {}", crate::castrelay::fmt_ms(pos), crate::castrelay::fmt_ms(r.dur_ms))
+    };
     let tail = if r.finished && r.sent >= r.produced {
         "已全部发送"
     } else if r.client {
         "电视已连接，边转边播"
     } else if r.finished {
         "转码完成，等待电视连接…"
+    } else if r.had_client {
+        "电视连接中断，正在自动续播…"
     } else {
         "等待电视连接…"
     };
-    format!("{} {} · {}", verb, relay_progress(r), tail)
+    format!("{} {} · {}", verb, prog, tail)
 }
 
 struct CastSnap {
@@ -980,6 +1022,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         casting: bool,
         cast_name: Option<String>,
         cast_relay: Option<crate::castrelay::Status>,
+        /// 投屏中是否允许拖动进度（老设备兼容 + 中继在跑时可拖动）
+        cast_seekable: bool,
         btn_list: Vec<(PlayerBtn, String, bool)>,
     }
     let snap = {
@@ -1051,6 +1095,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             btn_idx: p.btn_idx,
             casting: cast_name.is_some(),
             cast_name: cast_name.clone(),
+            cast_seekable: cast_name.is_some() && app.cast.compat && relay_status.is_some(),
             cast_relay: relay_status.clone(),
             btn_list: btns,
         }
@@ -1215,7 +1260,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                 let can_seek = snap.kind == PlayerKind::Vod
                     && dur > 0.0
                     && matches!(snap.status, PlayStatus::Playing)
-                    && !snap.casting;
+                    && (!snap.casting || snap.cast_seekable);
                 let cy = if fullscreen { bar.top() + 14.0 } else { screen.bottom() - 13.0 };
                 let track_pad = if fullscreen { 24.0 } else { 22.0 };
                 let track = Rect::from_min_max(
@@ -1342,13 +1387,12 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                         (relay_overlay_text(r), pal.accent)
                     };
                     theme::text_c(&p, c + Vec2::new(0.0, 46.0), &line, 14.0, color);
-                    theme::text_c(
-                        &p,
-                        c + Vec2::new(0.0, 74.0),
-                        "老设备兼容：由本机边转边播；首次使用如弹出 Windows 防火墙提示请选「允许访问」；点「投屏中」可断开",
-                        12.5,
-                        pal.dim,
-                    );
+                    let hint = if r.err.is_empty() && !r.client && r.had_client && !r.finished {
+                        "电视连接中断：正在按当前位置自动续播，请稍候…（若长时间无反应，点「投屏中」重新连接）"
+                    } else {
+                        "老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」"
+                    };
+                    theme::text_c(&p, c + Vec2::new(0.0, 74.0), hint, 12.5, pal.dim);
                 } else {
                     theme::text_c(
                         &p,

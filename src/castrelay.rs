@@ -64,6 +64,10 @@ pub struct Status {
     pub sent: u64,
     /// 电视是否已连上
     pub client: bool,
+    /// 本次会话是否曾有电视连上过（用于区分「还没连上」与「连上后又断开」）
+    pub had_client: bool,
+    /// 本会话的片源起点偏移（毫秒；拖动 / 快进后 > 0），界面显示位置 = start_ms + out_ms
+    pub start_ms: i64,
     /// 已连上的电视地址（ip:port）
     pub peer: String,
     /// 转码已结束（数据可能还没发完）
@@ -85,7 +89,10 @@ fn is_http(src: &str) -> bool {
 }
 
 /// 把 `ffmpeg -i <src>` 打出来的输入信息解析成（策略, 是否直播, 时长毫秒）。
-/// 视频是 H.264 且音频是 AAC / MP3（或无音频）时直拷，其余转码；没有时长（N/A 或解析不到）视为直播。
+/// 视频是 H.264 且音频是 AAC / MP3（或无音频）、并且是**单一文件**（mp4 / flv / ts 等）时才直拷；
+/// HLS / DASH 等分段流一律重编码：这类片源常在中间插广告（分辨率、帧率、SPS/PPS、时间戳中途突变），
+/// `-c copy` 原样拼接会让老电视解码器卡死并断开连接（实测 4:58 处插 1080p30 广告导致 5 分钟断流）。
+/// 没有时长（N/A 或解析不到）视为直播。
 pub fn parse_probe(text: &str) -> (Mode, bool, i64) {
     let re_stream = regex::Regex::new(r"(?i)Stream #\d+:\d+[^:]*:\s*(Video|Audio):\s*([A-Za-z0-9_]+)").ok();
     let mut vcodec = String::new();
@@ -116,15 +123,44 @@ pub fn parse_probe(text: &str) -> (Mode, bool, i64) {
         }
     }
     let live = dur_ms <= 0;
+    let low = text.to_ascii_lowercase();
+    let segmented = low.contains("input #0, hls") || low.contains("input #0, dash");
     let copy_ok_v = vcodec == "h264";
     let copy_ok_a = acodec.is_empty() || acodec == "aac" || acodec == "mp3";
-    let mode = if copy_ok_v && copy_ok_a { Mode::Copy } else { Mode::Transcode };
+    let mode = if copy_ok_v && copy_ok_a && !segmented {
+        Mode::Copy
+    } else {
+        Mode::Transcode
+    };
     (mode, live, dur_ms)
 }
 
-/// 生成 ffmpeg 参数：输入选项（UA / Referer / 读写超时）必须在 `-i` 之前，
+/// 从探测信息里取视频帧率（如 `25` / `23.98` / `29.97`），用于转码时把输出归一成恒定帧率
+/// （插播广告或混合帧率片段不会让输出帧率中途跳变）。解析不到或数值异常时返回 None。
+pub fn parse_probe_fps(text: &str) -> Option<String> {
+    let line = text.lines().find(|l| l.contains("Video:"))?;
+    let re = regex::Regex::new(r"(\d+(?:\.\d+)?)\s*fps").ok()?;
+    let cap = re.captures(line)?;
+    let v: f64 = cap[1].parse().ok()?;
+    if (5.0..=120.0).contains(&v) {
+        Some(cap[1].to_string())
+    } else {
+        None
+    }
+}
+
+/// 生成 ffmpeg 参数：输入选项（UA / Referer / 读写超时 / `-ss` 起点）必须在 `-i` 之前，
 /// 输出固定 `-f mpegts pipe:1` 并开 `-flush_packets 1`（每写完一个包就吐出来，边转边发）。
-pub fn build_ffmpeg_args(mode: Mode, src: &str, ua: &str, referer: &str) -> Vec<String> {
+/// `start_ms > 0` 时在输入端跳转（快进 / 拖动进度条后的续播起点），输出时间从 0 重新计时。
+/// `fps` 为探测到的片源帧率：重编码时用 `fps=<fps>` 把输出统一成恒定帧率。
+pub fn build_ffmpeg_args(
+    mode: Mode,
+    src: &str,
+    ua: &str,
+    referer: &str,
+    start_ms: i64,
+    fps: Option<&str>,
+) -> Vec<String> {
     let mut a: Vec<String> = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
     a.extend(["-progress".into(), "pipe:2".into(), "-nostats".into()]);
     if is_http(src) {
@@ -138,6 +174,10 @@ pub fn build_ffmpeg_args(mode: Mode, src: &str, ua: &str, referer: &str) -> Vec<
         }
         a.extend(["-rw_timeout".into(), "15000000".into()]);
     }
+    if start_ms > 0 {
+        a.push("-ss".into());
+        a.push(format!("{:.3}", start_ms as f64 / 1000.0));
+    }
     a.push("-i".into());
     a.push(src.to_string());
     match mode {
@@ -148,8 +188,20 @@ pub fn build_ffmpeg_args(mode: Mode, src: &str, ua: &str, referer: &str) -> Vec<
             a.extend(
                 [
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "5M", "-bufsize", "10M",
-                    "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.0", "-c:a", "aac", "-b:a", "128k",
-                    "-ac", "2", "-ar", "44100",
+                    "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.0",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+            // 恒定帧率：广告 / 混合帧率片段统一到片源帧率，避免输出中段帧率跳变
+            if let Some(f) = fps {
+                a.push("-vf".into());
+                a.push(format!("fps={}", f));
+            }
+            a.extend(
+                [
+                    // 音频按采样点重新计时：消除插播广告 / 时间戳回跳导致的非单调 DTS
+                    "-af", "asetpts=N/SR/TB", "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
                 ]
                 .iter()
                 .map(|s| s.to_string()),
@@ -276,7 +328,13 @@ fn hidden_cmd(ffmpeg: &Path) -> Command {
 }
 
 /// 快速探测片源：`ffmpeg -i <src>`（不带输出，打印完输入信息就退出）。最多等 6 秒。
-fn probe_source(ffmpeg: &Path, src: &str, ua: &str, referer: &str) -> Result<(Mode, bool, i64), String> {
+/// 返回（输出策略, 是否直播, 时长毫秒, 视频帧率）。
+fn probe_source(
+    ffmpeg: &Path,
+    src: &str,
+    ua: &str,
+    referer: &str,
+) -> Result<(Mode, bool, i64, Option<String>), String> {
     let mut c = hidden_cmd(ffmpeg);
     if is_http(src) {
         if !ua.trim().is_empty() {
@@ -308,7 +366,7 @@ fn probe_source(ffmpeg: &Path, src: &str, ua: &str, referer: &str) -> Result<(Mo
             // 探测超时：杀掉 ffmpeg，按「直播 + 转码」继续（不阻塞投屏）
             let _ = child.kill();
             let _ = child.wait();
-            return Ok((Mode::Transcode, true, 0));
+            return Ok((Mode::Transcode, true, 0, None));
         }
     };
     if !text.contains("Input #0") && !text.contains("Stream #") {
@@ -317,7 +375,8 @@ fn probe_source(ffmpeg: &Path, src: &str, ua: &str, referer: &str) -> Result<(Mo
         let msg = if last.is_empty() { "ffmpeg 无法读取片源".to_string() } else { last.to_string() };
         return Err(msg);
     }
-    Ok(parse_probe(&text))
+    let (mode, live, dur_ms) = parse_probe(&text);
+    Ok((mode, live, dur_ms, parse_probe_fps(&text)))
 }
 
 // ───────────────────────────── 中继服务 ─────────────────────────────
@@ -339,6 +398,8 @@ struct State {
     produced: u64,
     sent: u64,
     has_client: bool,
+    /// 本次会话是否曾有电视连上过
+    had_client: bool,
     /// 初始预缓冲会话：第一个 GET 直接接管，不重启
     fresh: bool,
     finished: bool,
@@ -359,11 +420,18 @@ struct Shared {
     referer: String,
     path: String,
     mode: Mode,
+    /// 探测到的视频帧率（如 "25"）；重编码时用于恒定帧率归一
+    fps: Option<String>,
     live: bool,
     dur_ms: i64,
+    /// 片源起点偏移（毫秒）：拖动 / 快进后由 ffmpeg `-ss` 跳到这里再开始转
+    start_ms: i64,
     st: Mutex<State>,
     cv: Condvar,
     child: Mutex<Option<Child>>,
+    /// 在途客户端连接（`peer` → 克隆句柄）：换会话 / 停止中继时 `shutdown` 它们，
+    /// 让阻塞在写上的连接线程立刻醒来退出（电视播放器缓冲满时会长时间不读 socket）。
+    clients: Mutex<Vec<(SocketAddr, TcpStream)>>,
     started: Instant,
 }
 
@@ -379,6 +447,7 @@ pub fn fmt_ms(ms: i64) -> String {
 }
 
 fn set_err(shared: &Shared, gen: u64, msg: String) {
+    dbg_log(&format!("set_err gen={} msg={}", gen, msg));
     let mut st = shared.st.lock().unwrap();
     if st.gen == gen && st.err.is_empty() {
         st.err = msg;
@@ -394,6 +463,15 @@ fn kill_child(shared: &Shared) {
     }
 }
 
+/// 叫醒所有在途连接：`shutdown` 让阻塞在写上的连接线程立刻返回错误并退出。
+/// 用于换会话（旧世代连接不再需要）与停止中继（绝不能漏下卡在 write 上的线程）。
+fn shutdown_clients(shared: &Shared) {
+    let list: Vec<(SocketAddr, TcpStream)> = std::mem::take(&mut *shared.clients.lock().unwrap());
+    for (_, c) in list {
+        let _ = c.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 /// 启动一次新的 ffmpeg 会话（先作废旧会话）。`fresh=true` 表示这是预缓冲会话（可被第一个 GET 接管）。
 fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str) -> u64 {
     let gen = {
@@ -403,6 +481,7 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
         st.produced = 0;
         st.sent = 0;
         st.has_client = has_client;
+        st.had_client = has_client;
         st.fresh = fresh;
         st.finished = false;
         st.err.clear();
@@ -419,6 +498,7 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
         st.gen
     };
     // 旧进程在锁外杀掉（gen 已变，旧读线程不会再往新缓冲里写）
+    shutdown_clients(shared);
     kill_child(shared);
     dbg_log(&format!("begin_session gen={} fresh={} has_client={} peer={}", gen, fresh, has_client, peer));
     spawn_ffmpeg(shared, gen);
@@ -426,7 +506,7 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
 }
 
 fn spawn_ffmpeg(shared: &Arc<Shared>, gen: u64) {
-    let args = build_ffmpeg_args(shared.mode, &shared.src, &shared.ua, &shared.referer);
+    let args = build_ffmpeg_args(shared.mode, &shared.src, &shared.ua, &shared.referer, shared.start_ms, shared.fps.as_deref());
     let mut c = hidden_cmd(&shared.ffmpeg);
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     match c.args(&args).spawn() {
@@ -510,6 +590,10 @@ fn pump_output(shared: Arc<Shared>, mut out: impl Read, gen: u64) {
             };
             st.err = msg;
         }
+        dbg_log(&format!(
+            "ffmpeg_exit gen={} code={:?} out_ms={} produced={} sent={} err={:?} last_log={:?}",
+            gen, code, st.out_ms, st.produced, st.sent, st.err, st.last_log
+        ));
     }
     shared.cv.notify_all();
 }
@@ -557,7 +641,7 @@ pub fn parse_request_line(text: &str) -> Option<(String, String)> {
 }
 
 /// 调试日志：设置环境变量 RUSTBOX_CAST_LOG=<文件路径> 时记录中继连接详情（排障用）。
-fn dbg_log(msg: &str) {
+pub(crate) fn dbg_log(msg: &str) {
     if let Ok(p) = std::env::var("RUSTBOX_CAST_LOG") {
         if p.is_empty() {
             return;
@@ -569,18 +653,28 @@ fn dbg_log(msg: &str) {
     }
 }
 
-/// 连接就绪设置：切回阻塞模式 + 关闭 Nagle + 读写超时。
+/// 连接就绪设置：切回阻塞模式 + 关闭 Nagle + 读超时（只用于读请求头）。
 /// Windows 上从非阻塞监听套接字 accept 出来的连接会继承非阻塞模式，
-/// 必须显式切回阻塞：否则 write_all 在缓冲区满时会直接报 WSAEWOULDBLOCK(10035) 断流，
+/// 必须显式切回阻塞：否则写缓冲满时会直接报 WSAEWOULDBLOCK(10035) 断流，
 /// 电视表现为一连上就断、反复重连（见测试 nonblocking_listener_conn_is_blocking）。
+/// 写不设超时：电视播放器缓冲满后会暂停读 socket（TCP 窗口归零），这并非断线；
+/// 若设了写超时，Windows 会以 10060 报错且连接不可再用，中继会误判电视断开而 20 秒重连一次
+/// （片段卡顿）。阻塞写由「换会话 / 停止中继」时的 `shutdown_clients` 负责唤醒退出。
 fn prepare_conn(sock: &TcpStream) {
     let _ = sock.set_nonblocking(false);
     let _ = sock.set_nodelay(true);
     let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(20)));
+    let _ = sock.set_write_timeout(None);
 }
 
-fn serve_client(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStream, peer: SocketAddr) {
+fn serve_client(shared: &Arc<Shared>, stop: &AtomicBool, sock: TcpStream, peer: SocketAddr) {
+    serve_client_inner(shared, stop, sock, peer);
+    // 线程退出（正常收尾 / 被 shutdown）：注销连接并唤醒等待方
+    shared.clients.lock().unwrap().retain(|(p, _)| *p != peer);
+    shared.cv.notify_all();
+}
+
+fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStream, peer: SocketAddr) {
     prepare_conn(&sock);
     let t_conn = std::time::Instant::now();
     // 读请求头（到 \r\n\r\n 或 8KB 上限）
@@ -628,6 +722,7 @@ fn serve_client(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStream, pe
         if st.fresh && !st.has_client && !st.finished && st.gen > 0 {
             st.fresh = false;
             st.has_client = true;
+            st.had_client = true;
             st.peer = peer.ip().to_string();
             shared.cv.notify_all();
             st.gen
@@ -644,6 +739,10 @@ fn serve_client(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStream, pe
         shared.cv.notify_all();
         dbg_log(&format!("conn peer={} header write failed", peer));
         return;
+    }
+    // 登记本连接：换会话 / 停止中继时 `shutdown_clients` 靠它把可能阻塞在写上的本线程叫醒
+    if let Ok(c) = sock.try_clone() {
+        shared.clients.lock().unwrap().push((peer, c));
     }
     let mut total_written: u64 = 0;
     let mut write_chunks: u64 = 0;
@@ -690,21 +789,26 @@ fn serve_client(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStream, pe
         };
         if !chunk.is_empty() {
             if let Err(e) = sock.write_all(&chunk) {
-                // 电视断开：停止发送并把「已发送」记到实际写出之前，后续转码自然被背压刹住
+                // 写失败：电视真断开（RST）、被新会话取代、或中继停止（shutdown 唤醒）。
+                // 停止发送并把「已发送」记到实际写出之前，后续转码自然被背压刹住。
+                let mut st = shared.st.lock().unwrap();
+                let superseded = st.gen != gen;
                 dbg_log(&format!(
-                    "conn peer={} write_err={} written={} chunks={} after={}ms gen={}",
+                    "conn peer={} write_err={} written={} chunks={} after={}ms gen={} superseded={} stopped={}",
                     peer,
                     e,
                     total_written,
                     write_chunks,
                     t_conn.elapsed().as_millis(),
-                    gen
+                    gen,
+                    superseded,
+                    stop.load(Ordering::Relaxed)
                 ));
-                let mut st = shared.st.lock().unwrap();
                 if st.gen == gen {
                     st.has_client = false;
                     st.fresh = false;
                 }
+                drop(st);
                 shared.cv.notify_all();
                 return;
             }
@@ -777,10 +881,15 @@ pub struct Relay {
 impl Relay {
     /// 启动中继（自动查找 ffmpeg）。`src` 为片源地址，`dev_addr` 为投屏设备的 "ip:port"。
     pub fn start(src: &str, ua: &str, referer: &str, dev_addr: &str) -> Result<Relay, String> {
+        Relay::start_from(src, ua, referer, dev_addr, 0)
+    }
+
+    /// 启动中继并从片源第 `start_ms` 毫秒处开始转（拖动进度条 / 快进 / 自动续播用）。
+    pub fn start_from(src: &str, ua: &str, referer: &str, dev_addr: &str, start_ms: i64) -> Result<Relay, String> {
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
             "未找到 ffmpeg：请把 ffmpeg.exe 放到 rustbox.exe 同目录（bin\\ffmpeg.exe），或加入 PATH 后重试".to_string()
         })?;
-        Relay::start_with_ffmpeg(&ffmpeg, src, ua, referer, dev_addr)
+        Relay::start_from_with_ffmpeg(&ffmpeg, src, ua, referer, dev_addr, start_ms)
     }
 
     /// 指定 ffmpeg 路径启动中继（测试与自定义路径用）。
@@ -791,13 +900,31 @@ impl Relay {
         referer: &str,
         dev_addr: &str,
     ) -> Result<Relay, String> {
+        Relay::start_from_with_ffmpeg(ffmpeg, src, ua, referer, dev_addr, 0)
+    }
+
+    /// 指定 ffmpeg 路径 + 起点偏移启动中继（测试用）。
+    pub fn start_from_with_ffmpeg(
+        ffmpeg: &Path,
+        src: &str,
+        ua: &str,
+        referer: &str,
+        dev_addr: &str,
+        start_ms: i64,
+    ) -> Result<Relay, String> {
         if src.trim().is_empty() {
             return Err("片源地址为空".to_string());
         }
         if !ffmpeg.is_file() {
             return Err(format!("ffmpeg 不存在：{}", ffmpeg.display()));
         }
-        let (mode, live, dur_ms) = probe_source(ffmpeg, src, ua, referer)?;
+        let (mode, live, dur_ms, fps) = probe_source(ffmpeg, src, ua, referer)?;
+        // 起点夹在片源范围内（不留最后 1 秒，避免一开转就结束）；直播源忽略起点
+        let start_ms = if live || dur_ms <= 0 {
+            0
+        } else {
+            start_ms.clamp(0, (dur_ms - 1000).max(0))
+        };
         let ip = pick_local_ip(dev_addr).ok_or_else(|| "找不到与电视互通的本机 IPv4 地址".to_string())?;
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("本机端口监听失败：{}", e))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -811,14 +938,17 @@ impl Relay {
             referer: referer.to_string(),
             path: path.clone(),
             mode,
+            fps: fps.clone(),
             live,
             dur_ms,
+            start_ms,
             st: Mutex::new(State {
                 gen: 0,
                 buf: Vec::new(),
                 produced: 0,
                 sent: 0,
                 has_client: false,
+                had_client: false,
                 fresh: false,
                 finished: false,
                 err: String::new(),
@@ -831,6 +961,7 @@ impl Relay {
             }),
             cv: Condvar::new(),
             child: Mutex::new(None),
+            clients: Mutex::new(Vec::new()),
             started: Instant::now(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -844,7 +975,39 @@ impl Relay {
         }
         // 立刻预转一小段，电视的 GET 一到就有数据
         begin_session(&shared, true, false, "");
+        dbg_log(&format!("relay_start url={} mode={:?} live={} dur_ms={} start_ms={} fps={:?}", url, mode, live, dur_ms, start_ms, fps));
         Ok(Relay { url, port, path, shared, stop })
+    }
+
+    /// 中继是否已被要求停止（被新的中继替换 / 断开投屏）。后台线程在预热后据此放弃下发播放。
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// 等预缓冲够一段（`min_bytes` 字节或 `min_out_ms` 毫秒媒体）再让电视来取流。
+    /// 拖动 / 快进后 ffmpeg 需要重新定位并起转（实测 5–9 秒才有首字节），电视若过早连上却迟迟收不到数据
+    /// 会主动断开（10053）；先预热再下发播放可避免。转码结束 / 出错 / 超时也会返回。
+    pub fn wait_ready(&self, min_bytes: u64, min_out_ms: i64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.shared.st.lock().unwrap();
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if st.finished || !st.err.is_empty() {
+                return true;
+            }
+            if st.produced >= min_bytes || st.out_ms >= min_out_ms {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
+            let (g, _) = self.shared.cv.wait_timeout(st, wait).unwrap();
+            st = g;
+        }
     }
 
     /// 投屏给电视的地址。
@@ -870,6 +1033,8 @@ impl Relay {
             produced: st.produced,
             sent: st.sent,
             client: st.has_client,
+            had_client: st.had_client,
+            start_ms: self.shared.start_ms,
             peer: st.peer.clone(),
             finished: st.finished,
             live: st.live,
@@ -880,6 +1045,7 @@ impl Relay {
     /// 停止服务并结束 ffmpeg。
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        shutdown_clients(&self.shared);
         kill_child(&self.shared);
         self.shared.cv.notify_all();
     }
@@ -898,12 +1064,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_probe_h264_aac_is_copy_with_duration() {
-        let text = "Input #0, hls, from 'https://x/a.m3u8':\n  Duration: 00:45:12.34, start: 0.000000, bitrate: 2500 kb/s\n  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080\n  Stream #0:1: Audio: aac (LC), 44100 Hz, stereo\n";
+    fn parse_probe_hls_is_transcoded_to_normalize_discontinuities() {
+        // HLS 即使编码是 H.264 + AAC 也一律重编码：切片播放列表可能在中间插播广告
+        // （分辨率 / 帧率 / 时间戳突变），直拷会让老电视在广告边界处卡死断流。
+        let text = "Input #0, hls, from 'https://x/a.m3u8':\n  Duration: 00:45:12.34, start: 0.000000, bitrate: 2500 kb/s\n  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 25 fps, 25 tbr\n  Stream #0:1: Audio: aac (LC), 44100 Hz, stereo\n";
         let (mode, live, dur) = parse_probe(text);
-        assert_eq!(mode, Mode::Copy);
+        assert_eq!(mode, Mode::Transcode);
         assert!(!live);
         assert_eq!(dur, (45 * 60 + 12) as i64 * 1000 + 340);
+        // DASH 同理
+        let dash = "Input #0, dash, from 'https://x/a.mpd':\n  Duration: 00:10:00.00\n  Stream #0:0: Video: h264\n  Stream #0:1: Audio: aac\n";
+        assert_eq!(parse_probe(dash).0, Mode::Transcode);
+        // 单一文件（mp4 / flv 等）且 H.264 + AAC：直拷（无中途参数跳变风险）
+        let mp4 = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'D:/v/a.mp4':\n  Duration: 00:45:12.34, start: 0.000000, bitrate: 2500 kb/s\n  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 25 fps\n  Stream #0:1: Audio: aac (LC), 44100 Hz, stereo\n";
+        let (mode, live, _) = parse_probe(mp4);
+        assert_eq!(mode, Mode::Copy);
+        assert!(!live);
+    }
+
+    #[test]
+    fn parse_probe_fps_extracts_video_rate() {
+        let t = "  Stream #0:0: Video: h264 (High), yuv420p, 1920x800, 25 fps, 25 tbr, 90k tbn\n  Stream #0:1: Audio: aac, 44100 Hz\n";
+        assert_eq!(parse_probe_fps(t).as_deref(), Some("25"));
+        let t2 = "  Stream #0:0: Video: h264, yuv420p, 1920x1080, 23.98 fps, 23.98 tbr\n";
+        assert_eq!(parse_probe_fps(t2).as_deref(), Some("23.98"));
+        assert_eq!(parse_probe_fps("  Stream #0:0: Video: h264, 1920x1080\n"), None);
+        assert_eq!(parse_probe_fps("  Stream #0:0: Video: h264, 0.01 fps\n"), None);
     }
 
     #[test]
@@ -926,14 +1112,14 @@ mod tests {
     fn parse_probe_live_without_duration() {
         let live = "Input #0, hls, from 'http://x/live.m3u8':\n  Duration: N/A, start: 0.000000\n  Stream #0:0: Video: h264\n  Stream #0:1: Audio: aac\n";
         let (mode, is_live, dur) = parse_probe(live);
-        assert_eq!(mode, Mode::Copy);
+        assert_eq!(mode, Mode::Transcode);
         assert!(is_live);
         assert_eq!(dur, 0);
     }
 
     #[test]
     fn ffmpeg_args_put_input_options_before_i() {
-        let a = build_ffmpeg_args(Mode::Copy, "https://x/a.m3u8", "UA/1", "https://ref/");
+        let a = build_ffmpeg_args(Mode::Copy, "https://x/a.m3u8", "UA/1", "https://ref/", 0, None);
         let i = a.iter().position(|s| s == "-i").unwrap();
         let ua = a.iter().position(|s| s == "-user_agent").unwrap();
         let rf = a.iter().position(|s| s == "-referer").unwrap();
@@ -943,10 +1129,23 @@ mod tests {
         assert_eq!(a.last().map(String::as_str), Some("pipe:1"));
         assert!(a.windows(2).any(|w| w == ["-c", "copy"]));
         assert!(a.windows(2).any(|w| w == ["-flush_packets", "1"]));
-        // 本地文件不加 http 专用选项
-        let b = build_ffmpeg_args(Mode::Transcode, "C:/x/a.m3u8", "UA/1", "https://ref/");
+        // 本地文件不加 http 专用选项；转码带恒定帧率与音频时间戳归一
+        let b = build_ffmpeg_args(Mode::Transcode, "C:/x/a.m3u8", "UA/1", "https://ref/", 0, Some("25"));
         assert!(!b.iter().any(|s| s == "-user_agent" || s == "-rw_timeout"));
         assert!(b.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(b.windows(2).any(|w| w == ["-vf", "fps=25"]), "转码应按片源帧率归一：{:?}", b);
+        assert!(b.windows(2).any(|w| w == ["-af", "asetpts=N/SR/TB"]));
+        // 直拷不带滤镜；未知帧率时不加强制帧率
+        assert!(!a.iter().any(|s| s == "-vf" || s == "-af"));
+        let c0 = build_ffmpeg_args(Mode::Transcode, "C:/x/a.mp4", "", "", 0, None);
+        assert!(!c0.iter().any(|s| s == "-vf"));
+        // 带起点偏移：-ss 必须在 -i 之前（输入跳转），起点为 0 时不加 -ss
+        assert!(!a.iter().any(|s| s == "-ss"));
+        let c = build_ffmpeg_args(Mode::Copy, "https://x/a.m3u8", "", "", 12_500, None);
+        let ci = c.iter().position(|s| s == "-i").unwrap();
+        let ss = c.iter().position(|s| s == "-ss").expect("应带 -ss");
+        assert!(ss < ci, "-ss 必须在 -i 之前");
+        assert_eq!(c[ss + 1], "12.500");
     }
 
     #[test]
@@ -1012,6 +1211,10 @@ mod tests {
             }
         };
         prepare_conn(&sock);
+        assert!(
+            sock.write_timeout().unwrap().is_none(),
+            "写不应设超时：电视缓冲满时暂停读 socket 并非断线，写超时会误判断开（10060）并每隔 20 秒重连一次"
+        );
         sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let t0 = std::time::Instant::now();
         let mut b = [0u8; 16];
@@ -1057,7 +1260,7 @@ mod tests {
         assert!(relay.url().starts_with("http://"));
         assert!(relay.url().ends_with(".ts"));
         let st0 = relay.status();
-        assert_eq!(st0.mode, Some(Mode::Copy), "H.264 + AAC 应选择直拷");
+        assert_eq!(st0.mode, Some(Mode::Transcode), "HLS 分段流应重编码归一（防插播广告等中途参数跳变）");
         assert!(!st0.live);
         assert!(st0.dur_ms > 9000 && st0.dur_ms < 15000, "时长解析应约为 12s，实际 {}", st0.dur_ms);
 
@@ -1164,6 +1367,74 @@ mod tests {
         assert!(st.finished, "读完后转码应已结束");
         assert!(st.err.is_empty(), "不应有错误：{}", st.err);
         assert!(st.out_ms > 4000, "进度应接近片尾，实际 {}ms", st.out_ms);
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真实 ffmpeg 起点跳转集成测试（拖动进度条 / 快进）：`start_from` 从片源 6 秒处开始转，
+    /// 应只输出剩余约 6 秒的 TS，`start_ms` 记录起点、`out_ms` 只算本段时长。
+    #[test]
+    fn relay_starts_from_offset_with_real_ffmpeg() {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_ss_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = hidden_cmd(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+            .args(["-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "aac", "-b:a", "64k"])
+            .args(["-f", "hls", "-hls_time", "2", "-hls_list_size", "0"])
+            .arg("-hls_segment_filename")
+            .arg(dir.join("seg%d.ts"))
+            .arg(dir.join("index.m3u8"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 HLS 失败");
+        let m3u8 = dir.join("index.m3u8");
+        let relay = Relay::start_from_with_ffmpeg(
+            &ff,
+            m3u8.to_str().unwrap(),
+            "",
+            "",
+            "192.168.3.23:9197",
+            6000,
+        )
+        .unwrap();
+        let st0 = relay.status();
+        assert_eq!(st0.mode, Some(Mode::Transcode), "本地 HLS 同样走重编码归一");
+        assert_eq!(st0.start_ms, 6000, "应记录起点偏移");
+        assert!(st0.dur_ms > 9000 && st0.dur_ms < 15000, "总时长仍是片源全长，实际 {}", st0.dur_ms);
+
+        let mut sock = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        write!(sock, "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", relay.path()).unwrap();
+        let mut all: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        let sep = find_bytes(&all, b"\r\n\r\n").expect("应有 HTTP 响应头");
+        let body = &all[sep + 4..];
+        assert!(body.len() > 30_000, "从 6 秒处起应有约 6 秒的 TS（实际 {} 字节）", body.len());
+        assert_eq!(body[0], 0x47, "MPEG-TS 应以 0x47 同步字节开头");
+        let st = relay.status();
+        assert!(st.finished, "读完后转码应已结束");
+        assert!(st.err.is_empty(), "不应有错误：{}", st.err);
+        assert_eq!(st.start_ms, 6000);
+        assert!(
+            st.out_ms > 2500 && st.out_ms < 8000,
+            "本段只应转出约 6 秒（out_ms 从 0 重新计时），实际 {}ms",
+            st.out_ms
+        );
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);
     }
