@@ -810,8 +810,8 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
         PlayerBtn::Rew => seek_rel(app, -10.0),
         PlayerBtn::Fwd => seek_rel(app, 10.0),
         PlayerBtn::Episodes => ep_toggle(app),
-        PlayerBtn::MarkIntro => mark_intro(app),
-        PlayerBtn::MarkOutro => mark_outro(app),
+        PlayerBtn::MarkIntro => mark_intro(app, false),
+        PlayerBtn::MarkOutro => mark_outro(app, false),
         PlayerBtn::Source => switch_source(app),
         PlayerBtn::Reparse => next_parse(app),
         PlayerBtn::Close => close_player(app, ctx),
@@ -820,6 +820,15 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
         PlayerBtn::SeekTo(sec) => seek_abs(app, sec),
         PlayerBtn::Cast => app.cast_open(),
         PlayerBtn::Fullscreen => set_fullscreen(app, ctx, !app.fullscreen),
+    }
+}
+
+/// 播放底栏按钮的右键动作：只有「片头」「片尾」两个偏移标记按钮支持——右键清除本片已记录的偏移。
+pub fn on_btn_right(app: &mut App, btn: PlayerBtn, _ctx: &egui::Context) {
+    match btn {
+        PlayerBtn::MarkIntro => mark_intro(app, true),
+        PlayerBtn::MarkOutro => mark_outro(app, true),
+        _ => {}
     }
 }
 
@@ -1036,7 +1045,8 @@ fn fmt_mark_time(sec: f64) -> String {
     }
 }
 
-/// 由点击「片头」时的播放位置得到片头偏移：四舍五入到 0.1 秒；位置在 1 秒以内视为清除（None）。
+/// 由点击「片头」时的播放位置得到片头偏移：四舍五入到 0.1 秒；位置在开头 1 秒以内返回 None（太靠前、没有可跳的片头）。
+/// 清除改由右键完成（见 `mark_intro(app, true)`），不再靠「在开头点一下」判断。
 pub(crate) fn intro_mark_at(pos: f64) -> Option<f64> {
     if !pos.is_finite() || pos < 0.0 {
         return None;
@@ -1050,24 +1060,74 @@ pub(crate) fn intro_mark_at(pos: f64) -> Option<f64> {
 }
 
 /// 由点击「片尾」时的播放位置与总时长得到片尾偏移（距结尾秒数，四舍五入到 0.1 秒）：
-/// `None` = 总时长未知（无法记录）；`Some(None)` = 已到结尾（清除）；`Some(Some(tail))` = 记录 tail 秒。
-pub(crate) fn outro_mark_at(pos: f64, dur: f64) -> Option<Option<f64>> {
+/// 总时长未知 / 非法，或已在结尾 1 秒以内（没有可跳的片尾）返回 None。
+pub(crate) fn outro_mark_at(pos: f64, dur: f64) -> Option<f64> {
     if !pos.is_finite() || !dur.is_finite() || dur <= 0.0 {
         return None;
     }
     let tail = ((dur - pos.max(0.0)).max(0.0) * 10.0).round() / 10.0;
     if tail < 1.0 {
-        Some(None)
+        None
     } else {
-        Some(Some(tail))
+        Some(tail)
     }
 }
 
-/// 点「片头」：把当前播放进度记为本片的片头偏移（在 1 秒以内点视为清除）。
+/// 「片头」「片尾」按钮内的小字：已记录偏移时在按钮文字下面显示 mm:ss（未记录不显示）。
+pub(crate) fn btn_sub_label(btn: PlayerBtn, intro: Option<f64>, outro: Option<f64>) -> Option<String> {
+    match btn {
+        PlayerBtn::MarkIntro => intro.map(fmt_mark_time),
+        PlayerBtn::MarkOutro => outro.map(fmt_mark_time),
+        _ => None,
+    }
+}
+
+/// 清除本片指定的偏移（右键）：返回是否确实清掉了某个值；两项皆无时整条移除并落盘。
+fn clear_skip_mark(app: &mut App, key: &str, intro: bool) -> bool {
+    let mut had = false;
+    let mut empty = false;
+    if let Some(m) = app.native.skip_marks.get_mut(key) {
+        if intro {
+            had = m.intro.take().is_some();
+        } else {
+            had = m.outro.take().is_some();
+        }
+        empty = m.intro.is_none() && m.outro.is_none();
+    }
+    if empty {
+        app.native.skip_marks.remove(key);
+    }
+    if had {
+        app.save_native();
+    }
+    had
+}
+
+/// 点「片头」：左键把当前播放进度记为本片的片头偏移；右键清除本片已记录的片头偏移。
 /// 只记录、不回跳；下一次开播 / 切到下一集起生效。
-fn mark_intro(app: &mut App) {
+fn mark_intro(app: &mut App, clear: bool) {
     if app.cast.active.is_some() {
-        app.toast("投屏中无法记录片头片尾偏移（断开投屏、在本机播放时再标记）");
+        app.toast("投屏中无法记录或清除片头片尾偏移（断开投屏、在本机播放时再操作）");
+        return;
+    }
+    if clear {
+        let Some(key) = app
+            .player
+            .as_ref()
+            .filter(|p| p.kind == PlayerKind::Vod)
+            .and_then(skip_mark_key)
+        else {
+            app.toast("无法清除片头偏移（缺少影片标识）");
+            return;
+        };
+        if clear_skip_mark(app, &key, true) {
+            app.toast("已清除本片片头偏移");
+        } else {
+            app.toast("本片尚未设置片头偏移");
+        }
+        if let Some(p) = app.player.as_mut() {
+            p.skip_intro_done = true;
+        }
         return;
     }
     let ready = app
@@ -1089,16 +1149,7 @@ fn mark_intro(app: &mut App) {
     };
     match intro_mark_at(pos) {
         None => {
-            let mut empty = false;
-            if let Some(m) = app.native.skip_marks.get_mut(&key) {
-                m.intro = None;
-                empty = m.intro.is_none() && m.outro.is_none();
-            }
-            if empty {
-                app.native.skip_marks.remove(&key);
-            }
-            app.save_native();
-            app.toast("已清除本片片头偏移");
+            app.toast("当前位置太靠前，无法记录片头偏移（先拖到片头结束后再点）");
         }
         Some(sec) => {
             app.native.skip_marks.entry(key).or_default().intro = Some(sec);
@@ -1107,19 +1158,39 @@ fn mark_intro(app: &mut App) {
                 "片头偏移已记录：{}（本片每集自动跳过片头）",
                 fmt_mark_time(sec)
             ));
+            // 当前位置就是刚记录的片头点：本集不再回跳（下一集 / 下次播放生效）
+            if let Some(p) = app.player.as_mut() {
+                p.skip_intro_done = true;
+            }
         }
-    }
-    // 当前位置就是刚记录的片头点：本集不再回跳（下一集 / 下次播放生效）
-    if let Some(p) = app.player.as_mut() {
-        p.skip_intro_done = true;
     }
 }
 
-/// 点「片尾」：把当前位置距结尾的秒数记为本片的片尾偏移（已在结尾 1 秒内点视为清除）。
+/// 点「片尾」：左键把当前位置距结尾的秒数记为本片的片尾偏移；右键清除本片已记录的片尾偏移。
 /// 总时长未知时无法换算成距结尾的偏移，提示稍后再点。
-fn mark_outro(app: &mut App) {
+fn mark_outro(app: &mut App, clear: bool) {
     if app.cast.active.is_some() {
-        app.toast("投屏中无法记录片头片尾偏移（断开投屏、在本机播放时再标记）");
+        app.toast("投屏中无法记录或清除片头片尾偏移（断开投屏、在本机播放时再操作）");
+        return;
+    }
+    if clear {
+        let Some(key) = app
+            .player
+            .as_ref()
+            .filter(|p| p.kind == PlayerKind::Vod)
+            .and_then(skip_mark_key)
+        else {
+            app.toast("无法清除片尾偏移（缺少影片标识）");
+            return;
+        };
+        if clear_skip_mark(app, &key, false) {
+            app.toast("已清除本片片尾偏移");
+        } else {
+            app.toast("本片尚未设置片尾偏移");
+        }
+        if let Some(p) = app.player.as_mut() {
+            p.skip_outro_done = true;
+        }
         return;
     }
     let ready = app
@@ -1139,26 +1210,15 @@ fn mark_outro(app: &mut App) {
         app.toast("无法记录片尾偏移（缺少影片标识）");
         return;
     };
+    if !dur.is_finite() || dur <= 0.0 {
+        app.toast("总时长未知，暂时无法记录片尾偏移");
+        return;
+    }
     match outro_mark_at(pos, dur) {
         None => {
-            app.toast("总时长未知，暂时无法记录片尾偏移");
+            app.toast("当前位置在结尾 1 秒内，无法记录片尾偏移（先拖回一点再点）");
         }
-        Some(None) => {
-            let mut empty = false;
-            if let Some(m) = app.native.skip_marks.get_mut(&key) {
-                m.outro = None;
-                empty = m.intro.is_none() && m.outro.is_none();
-            }
-            if empty {
-                app.native.skip_marks.remove(&key);
-            }
-            app.save_native();
-            app.toast("已清除本片片尾偏移");
-            if let Some(p) = app.player.as_mut() {
-                p.skip_outro_done = true;
-            }
-        }
-        Some(Some(tail)) => {
+        Some(tail) => {
             app.native.skip_marks.entry(key).or_default().outro = Some(tail);
             app.save_native();
             app.toast(format!(
@@ -1826,8 +1886,9 @@ enum CastIntent {
     ToggleCompat,
 }
 
-/// 绘制全屏播放覆盖层，返回被点击的按钮。
-pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
+/// 绘制播放界面（画面 + 控制条 + 工具栏 + 浮窗），返回 (左键点击的按钮, 右键点击的按钮)。
+/// 右键只对「片头」「片尾」有意义（清除本片偏移，见 `on_btn_right`）。
+pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Option<PlayerBtn>) {
     let screen = ctx.screen_rect();
     let ppp = ctx.pixels_per_point();
     let parse_total = app.state.config().parses.len();
@@ -1882,12 +1943,12 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         btn_list: Vec<(PlayerBtn, String, bool)>,
         /// 当前线路的剧集总数（选集浮窗用）
         ep_total: usize,
-        /// 本片是否已记录片头 / 片尾偏移（「片头」「片尾」按钮显示激活态）
-        intro_marked: bool,
-        outro_marked: bool,
+        /// 本片已记录的片头 / 片尾偏移（秒）：按钮激活态 + 按钮内小字 mm:ss
+        intro_mark: Option<f64>,
+        outro_mark: Option<f64>,
     }
     let snap = {
-        let Some(p) = app.player.as_ref() else { return None };
+        let Some(p) = app.player.as_ref() else { return (None, None) };
         let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
         let mut btns = btn_list(p.kind, p.sources.len(), parse_total, ep_total);
         for b in btns.iter_mut() {
@@ -1966,8 +2027,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             cast_relay: relay_status.clone(),
             btn_list: btns,
             ep_total,
-            intro_marked: mark.intro.is_some(),
-            outro_marked: mark.outro.is_some(),
+            intro_mark: mark.intro,
+            outro_mark: mark.outro,
         }
     };
 
@@ -2111,6 +2172,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
     }
 
     let mut clicked: Option<PlayerBtn> = None;
+    let mut right_clicked: Option<PlayerBtn> = None;
     let mut ep_clicked = false;
     egui::Area::new(egui::Id::new("tvbox_player_ui"))
         .order(egui::Order::Foreground)
@@ -2167,15 +2229,18 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                     let resp = theme::hit(ui, rect, ("pbtn", i));
                     let focused = snap.btn_focus && snap.btn_idx == i;
                     let active = (*btn == PlayerBtn::Episodes && ep_open)
-                        || (*btn == PlayerBtn::MarkIntro && snap.intro_marked)
-                        || (*btn == PlayerBtn::MarkOutro && snap.outro_marked);
-                    theme::draw_button_with(
+                        || (*btn == PlayerBtn::MarkIntro && snap.intro_mark.is_some())
+                        || (*btn == PlayerBtn::MarkOutro && snap.outro_mark.is_some());
+                    // 「片头」「片尾」已记录偏移时在按钮文字下方显示小字 mm:ss（v0.3.13）
+                    let sub = btn_sub_label(*btn, snap.intro_mark, snap.outro_mark);
+                    theme::draw_button_with_sub(
                         &p,
                         &pal,
                         rect,
                         focused,
                         resp.hovered() || active,
                         label,
+                        sub.as_deref(),
                         *primary,
                     );
                     if resp.clicked() {
@@ -2184,6 +2249,10 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                         } else {
                             clicked = Some(*btn);
                         }
+                    }
+                    if resp.secondary_clicked() {
+                        // 右键：清除本片的片头 / 片尾偏移（仅「片头」「片尾」按钮响应）
+                        right_clicked = Some(*btn);
                     }
                 }
 
@@ -2496,7 +2565,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         }
     }
 
-    clicked
+    (clicked, right_clicked)
 }
 
 // ───────────────────────────── 投屏面板 ─────────────────────────────
@@ -2943,23 +3012,37 @@ mod tests {
 
     #[test]
     fn intro_and_outro_marks_from_playback_position() {
-        // 片头：在 0 秒附近点「片头」= 清除；正常位置四舍五入到 0.1 秒
+        // 片头：左键记录四舍五入到 0.1 秒；开头 1 秒内 / 非法 → None（清除归右键，不再靠「在开头点一下」判断）
         assert_eq!(intro_mark_at(0.0), None);
         assert_eq!(intro_mark_at(0.6), None);
+        assert_eq!(intro_mark_at(0.94), None);
+        assert_eq!(intro_mark_at(0.96), Some(1.0));
+        assert_eq!(intro_mark_at(1.0), Some(1.0));
+        assert_eq!(intro_mark_at(1.06), Some(1.1));
         assert_eq!(intro_mark_at(-3.0), None);
         assert_eq!(intro_mark_at(f64::NAN), None);
         assert_eq!(intro_mark_at(85.26), Some(85.3));
         assert_eq!(intro_mark_at(92.0), Some(92.0));
         // 片尾：20 秒片在 14.5 秒点「片尾」→ 距结尾 5.5 秒
-        assert_eq!(outro_mark_at(14.5, 20.0), Some(Some(5.5)));
-        assert_eq!(outro_mark_at(10.0, 600.0), Some(Some(590.0)));
-        // 已到结尾（尾巴不足 1 秒）→ 清除
-        assert_eq!(outro_mark_at(20.5, 20.0), Some(None));
-        assert_eq!(outro_mark_at(19.6, 20.0), Some(None));
-        // 总时长未知 / 非法 → 无法记录
+        assert_eq!(outro_mark_at(14.5, 20.0), Some(5.5));
+        assert_eq!(outro_mark_at(10.0, 600.0), Some(590.0));
+        assert_eq!(outro_mark_at(19.0, 20.0), Some(1.0));
+        // 已在结尾 1 秒内（没有可跳的片尾）→ 无法记录（None）
+        assert_eq!(outro_mark_at(19.06, 20.0), None);
+        assert_eq!(outro_mark_at(19.5, 20.0), None);
+        assert_eq!(outro_mark_at(20.5, 20.0), None);
+        assert_eq!(outro_mark_at(20.0, 20.0), None);
+        // 总时长未知 / 非法 → None
         assert_eq!(outro_mark_at(10.0, 0.0), None);
         assert_eq!(outro_mark_at(10.0, f64::NAN), None);
         assert_eq!(outro_mark_at(f64::NAN, 20.0), None);
+        // 按钮内小字：已记录显示 mm:ss（≥1 小时 h:mm:ss），未记录不显示，其它按钮不带小字
+        assert_eq!(btn_sub_label(PlayerBtn::MarkIntro, Some(92.5), Some(5.5)).as_deref(), Some("01:32"));
+        assert_eq!(btn_sub_label(PlayerBtn::MarkOutro, Some(92.5), Some(5.5)).as_deref(), Some("00:05"));
+        assert_eq!(btn_sub_label(PlayerBtn::MarkIntro, Some(3725.0), None).as_deref(), Some("1:02:05"));
+        assert_eq!(btn_sub_label(PlayerBtn::MarkIntro, None, Some(5.5)), None);
+        assert_eq!(btn_sub_label(PlayerBtn::MarkOutro, Some(92.5), None), None);
+        assert_eq!(btn_sub_label(PlayerBtn::Rew, Some(92.5), Some(5.5)), None);
     }
 
     #[test]
@@ -3012,7 +3095,7 @@ mod tests {
         assert_eq!(skip_action(60.0, 100.0, 90.0, false, 40.0, false, true), SkipAct::NextEp);
         // 按播放位置记录的标记示例：20 秒测试片在 3.2 秒点「片头」、14.6 秒点「片尾」（尾 5.4 秒）
         let intro = intro_mark_at(3.2).unwrap();
-        let outro = outro_mark_at(14.6, 20.0).unwrap().unwrap();
+        let outro = outro_mark_at(14.6, 20.0).unwrap();
         assert_eq!(skip_action(0.0, 20.0, intro, false, outro, false, true), SkipAct::SeekTo(3.2));
         assert_eq!(skip_action(3.2, 20.0, intro, true, outro, false, true), SkipAct::None);
         assert_eq!(skip_action(14.6, 20.0, intro, true, outro, false, true), SkipAct::NextEp);

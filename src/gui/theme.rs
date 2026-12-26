@@ -690,6 +690,21 @@ pub fn draw_button_with(
     label: &str,
     primary: bool,
 ) {
+    draw_button_with_sub(p, pal, rect, focused, hovered, label, None, primary);
+}
+
+/// 按钮（可带一行小字副标签，如「片头」下方的偏移量 `mm:ss`）。
+/// 有副标签时主文字略上移、字号略缩，副标签用半透明文字色画在下方一窄条里，不额外占宽。
+pub fn draw_button_with_sub(
+    p: &egui::Painter,
+    pal: &Palette,
+    rect: Rect,
+    focused: bool,
+    hovered: bool,
+    label: &str,
+    sub: Option<&str>,
+    primary: bool,
+) {
     let (fill, tc) = if primary {
         let f = if hovered {
             mix(pal.accent, Color32::WHITE, 0.10)
@@ -725,13 +740,40 @@ pub fn draw_button_with(
             Stroke::new(3.0, pal.ring_strong),
         );
     }
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(15.0),
-        tc,
-    );
+    match sub {
+        None => {
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(15.0),
+                tc,
+            );
+        }
+        Some(s) => {
+            // 矮按钮（全屏控制条 34px）/ 窗口控制条 42px：主文字上移 + 小字贴下
+            let compact = rect.height() < 38.0;
+            let (main_size, main_dy, sub_size, sub_dy) = if compact {
+                (13.5, -5.5, 9.0, 8.5)
+            } else {
+                (14.5, -7.0, 10.0, 10.0)
+            };
+            p.text(
+                rect.center() + Vec2::new(0.0, main_dy),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(main_size),
+                tc,
+            );
+            p.text(
+                rect.center() + Vec2::new(0.0, sub_dy),
+                Align2::CENTER_CENTER,
+                s,
+                FontId::proportional(sub_size),
+                mix(tc, fill, 0.45),
+            );
+        }
+    }
 }
 
 // ───────────────────────────── 矢量小图标 ─────────────────────────────

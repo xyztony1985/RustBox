@@ -2536,8 +2536,12 @@ impl eframe::App for App {
         }
 
         if self.player.is_some() {
-            if let Some(btn) = player::draw_player(self, ctx) {
+            let (btn, rbtn) = player::draw_player(self, ctx);
+            if let Some(btn) = btn {
                 player::on_btn(self, btn, ctx);
+            }
+            if let Some(btn) = rbtn {
+                player::on_btn_right(self, btn, ctx);
             }
         } else if self.video_visible {
             player::hide_video(self);
