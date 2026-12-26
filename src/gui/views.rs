@@ -25,82 +25,6 @@ fn chip_w(label: &str, size: f32, pad: f32, min: f32, max: f32) -> f32 {
     (text_w(label, size) + pad).clamp(min, max)
 }
 
-/// 设置页「跳过片头 / 片尾」一行：标签 + `-` 按钮 + 当前值 + `+` 按钮 + 常用预设芯片（v0.3.11）。
-/// 返回本帧被点击的 `Act`（由调用方写入 `pending`）。
-fn skip_row(
-    ui: &mut Ui,
-    p: &egui::Painter,
-    focus: &mut theme::Focus,
-    pal: &Palette,
-    x0: f32,
-    y: f32,
-    label: &str,
-    value: u32,
-    make: &dyn Fn(u32) -> Act,
-) -> Option<Act> {
-    let mut out = None;
-    p.text(
-        Pos2::new(x0, y + 15.0),
-        Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.5),
-        pal.text,
-    );
-    let minus_x = x0 + 46.0;
-    let val_x = minus_x + 40.0;
-    let plus_x = val_x + 94.0;
-    let preset_x = plus_x + 48.0;
-
-    // − 5 秒
-    let r_minus = Rect::from_min_size(Pos2::new(minus_x, y), Vec2::new(34.0, 30.0));
-    let a_minus = make(value.saturating_sub(5));
-    let resp = theme::hit(ui, r_minus, ("skip_minus", label));
-    let focused = focus.push(r_minus, a_minus.clone());
-    theme::draw_button(p, r_minus, focused, resp.hovered(), "-", false);
-    theme::ensure_visible(ui, r_minus, focused, focus.moved);
-    if resp.clicked() {
-        out = Some(a_minus);
-    }
-
-    // 当前值（不是控件，只展示）
-    let r_val = Rect::from_min_size(Pos2::new(val_x, y), Vec2::new(88.0, 30.0));
-    p.rect_filled(r_val, Rounding::same(theme::R_CHIP), pal.input_bg);
-    p.rect_stroke(r_val, Rounding::same(theme::R_CHIP), Stroke::new(1.0, pal.line));
-    let vt = if value == 0 { "关闭".to_string() } else { format!("{} 秒", value) };
-    p.text(
-        r_val.center(),
-        Align2::CENTER_CENTER,
-        vt,
-        egui::FontId::proportional(13.5),
-        if value == 0 { pal.dim } else { pal.text },
-    );
-
-    // + 5 秒
-    let r_plus = Rect::from_min_size(Pos2::new(plus_x, y), Vec2::new(34.0, 30.0));
-    let a_plus = make((value + 5).min(crate::gui::MAX_SKIP_SECS));
-    let resp = theme::hit(ui, r_plus, ("skip_plus", label));
-    let focused = focus.push(r_plus, a_plus.clone());
-    theme::draw_button(p, r_plus, focused, resp.hovered(), "+", false);
-    theme::ensure_visible(ui, r_plus, focused, focus.moved);
-    if resp.clicked() {
-        out = Some(a_plus);
-    }
-
-    // 常用预设：30 / 60 / 90 / 120 秒
-    for (i, preset) in [30u32, 60, 90, 120].into_iter().enumerate() {
-        let rr = Rect::from_min_size(Pos2::new(preset_x + i as f32 * 70.0, y), Vec2::new(62.0, 30.0));
-        let act = make(preset);
-        let resp = theme::hit(ui, rr, ("skip_preset", label, preset));
-        let focused = focus.push(rr, act.clone());
-        theme::draw_chip(p, rr, focused, resp.hovered(), &format!("{} 秒", preset), value == preset, 13.0);
-        theme::ensure_visible(ui, rr, focused, focus.moved);
-        if resp.clicked() {
-            out = Some(act);
-        }
-    }
-    out
-}
-
 fn measure_wrapped(ui: &Ui, text: &str, size: f32, width: f32, max_lines: usize) -> f32 {
     if text.trim().is_empty() || width < 8.0 {
         return 0.0;
@@ -1869,50 +1793,7 @@ impl App {
                     }
                     y = c_app.bottom() + 12.0;
 
-                    // 3. 跳过片头片尾（v0.3.11）
-                    let c_skip = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 150.0));
-                    theme::soft_shadow(&p, c_skip, r);
-                    theme::panel_box(&p, c_skip, pal.panel, false, r);
-                    p.rect_stroke(c_skip, Rounding::same(r), Stroke::new(1.0, pal.line));
-                    theme::section_head(&p, c_skip.min + Vec2::new(18.0, 14.0), "播放 · 自动跳过片头片尾", 15.0);
-                    theme::text(
-                        &p,
-                        c_skip.min + Vec2::new(18.0, 43.0),
-                        "点播每集开始自动跳到片头之后，播到片尾前自动切下一集（需有下一集）。0 = 关闭，步进 5 秒；仅本机播放生效，投屏时不跳。",
-                        12.5,
-                        pal.dim,
-                    );
-                    let intro_v = self.native.skip_intro;
-                    if let Some(act) = skip_row(
-                        ui,
-                        &p,
-                        &mut self.focus,
-                        &pal,
-                        c_skip.min.x + 18.0,
-                        c_skip.min.y + 70.0,
-                        "片头",
-                        intro_v,
-                        &|v| Act::SetSkipIntro(v),
-                    ) {
-                        self.pending = Some(act);
-                    }
-                    let outro_v = self.native.skip_outro;
-                    if let Some(act) = skip_row(
-                        ui,
-                        &p,
-                        &mut self.focus,
-                        &pal,
-                        c_skip.min.x + 18.0,
-                        c_skip.min.y + 106.0,
-                        "片尾",
-                        outro_v,
-                        &|v| Act::SetSkipOutro(v),
-                    ) {
-                        self.pending = Some(act);
-                    }
-                    y = c_skip.bottom() + 12.0;
-
-                    // 4. 加载配置
+                    // 3. 加载配置
                     let c2 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 160.0));
                     theme::soft_shadow(&p, c2, r);
                     theme::panel_box(&p, c2, pal.panel, false, r);

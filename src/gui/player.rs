@@ -34,6 +34,10 @@ pub enum PlayerBtn {
     Fwd,
     /// 选集入口：悬停展开剧集浮窗，点击固定 / 收起（VOD 且剧集数 > 1 时出现）
     Episodes,
+    /// 片头偏移标记（v0.3.12）：点一下把当前播放进度记为本片的片头偏移；在 0 秒处点则清除
+    MarkIntro,
+    /// 片尾偏移标记（v0.3.12）：点一下把当前位置距结尾的秒数记为本片的片尾偏移；在结尾处点则清除
+    MarkOutro,
     Source,
     Reparse,
     Close,
@@ -806,6 +810,8 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
         PlayerBtn::Rew => seek_rel(app, -10.0),
         PlayerBtn::Fwd => seek_rel(app, 10.0),
         PlayerBtn::Episodes => ep_toggle(app),
+        PlayerBtn::MarkIntro => mark_intro(app),
+        PlayerBtn::MarkOutro => mark_outro(app),
         PlayerBtn::Source => switch_source(app),
         PlayerBtn::Reparse => next_parse(app),
         PlayerBtn::Close => close_player(app, ctx),
@@ -1001,7 +1007,7 @@ pub fn poll_player(app: &mut App) {
     apply_auto_skip(app);
 }
 
-// ───────────────────────────── 自动跳过片头片尾（v0.3.11） ─────────────────────────────
+// ───────────────────────────── 片头片尾偏移与自动跳过（v0.3.12） ─────────────────────────────
 
 /// 自动跳过片头 / 片尾的判定结果。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1013,9 +1019,163 @@ pub(crate) enum SkipAct {
     NextEp,
 }
 
+/// 片头 / 片尾偏移的键：与观看历史同键（`site|id`），每部片单独记录；没有影片标识时为 None。
+fn skip_mark_key(p: &PlayerState) -> Option<String> {
+    if p.detail_id.trim().is_empty() {
+        return None;
+    }
+    Some(format!("{}|{}", p.site_key, p.detail_id))
+}
+
+fn fmt_mark_time(sec: f64) -> String {
+    let s = sec.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// 由点击「片头」时的播放位置得到片头偏移：四舍五入到 0.1 秒；位置在 1 秒以内视为清除（None）。
+pub(crate) fn intro_mark_at(pos: f64) -> Option<f64> {
+    if !pos.is_finite() || pos < 0.0 {
+        return None;
+    }
+    let p = (pos * 10.0).round() / 10.0;
+    if p < 1.0 {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+/// 由点击「片尾」时的播放位置与总时长得到片尾偏移（距结尾秒数，四舍五入到 0.1 秒）：
+/// `None` = 总时长未知（无法记录）；`Some(None)` = 已到结尾（清除）；`Some(Some(tail))` = 记录 tail 秒。
+pub(crate) fn outro_mark_at(pos: f64, dur: f64) -> Option<Option<f64>> {
+    if !pos.is_finite() || !dur.is_finite() || dur <= 0.0 {
+        return None;
+    }
+    let tail = ((dur - pos.max(0.0)).max(0.0) * 10.0).round() / 10.0;
+    if tail < 1.0 {
+        Some(None)
+    } else {
+        Some(Some(tail))
+    }
+}
+
+/// 点「片头」：把当前播放进度记为本片的片头偏移（在 1 秒以内点视为清除）。
+/// 只记录、不回跳；下一次开播 / 切到下一集起生效。
+fn mark_intro(app: &mut App) {
+    if app.cast.active.is_some() {
+        app.toast("投屏中无法记录片头片尾偏移（断开投屏、在本机播放时再标记）");
+        return;
+    }
+    let ready = app
+        .player
+        .as_ref()
+        .map(|p| p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing))
+        .unwrap_or(false);
+    if !ready {
+        app.toast("开始播放后才能记录片头偏移");
+        return;
+    }
+    let Some((key, pos)) = app
+        .player
+        .as_ref()
+        .and_then(|p| skip_mark_key(p).map(|k| (k, p.time)))
+    else {
+        app.toast("无法记录片头偏移（缺少影片标识）");
+        return;
+    };
+    match intro_mark_at(pos) {
+        None => {
+            let mut empty = false;
+            if let Some(m) = app.native.skip_marks.get_mut(&key) {
+                m.intro = None;
+                empty = m.intro.is_none() && m.outro.is_none();
+            }
+            if empty {
+                app.native.skip_marks.remove(&key);
+            }
+            app.save_native();
+            app.toast("已清除本片片头偏移");
+        }
+        Some(sec) => {
+            app.native.skip_marks.entry(key).or_default().intro = Some(sec);
+            app.save_native();
+            app.toast(format!(
+                "片头偏移已记录：{}（本片每集自动跳过片头）",
+                fmt_mark_time(sec)
+            ));
+        }
+    }
+    // 当前位置就是刚记录的片头点：本集不再回跳（下一集 / 下次播放生效）
+    if let Some(p) = app.player.as_mut() {
+        p.skip_intro_done = true;
+    }
+}
+
+/// 点「片尾」：把当前位置距结尾的秒数记为本片的片尾偏移（已在结尾 1 秒内点视为清除）。
+/// 总时长未知时无法换算成距结尾的偏移，提示稍后再点。
+fn mark_outro(app: &mut App) {
+    if app.cast.active.is_some() {
+        app.toast("投屏中无法记录片头片尾偏移（断开投屏、在本机播放时再标记）");
+        return;
+    }
+    let ready = app
+        .player
+        .as_ref()
+        .map(|p| p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing))
+        .unwrap_or(false);
+    if !ready {
+        app.toast("开始播放后才能记录片尾偏移");
+        return;
+    }
+    let Some((key, pos, dur)) = app
+        .player
+        .as_ref()
+        .and_then(|p| skip_mark_key(p).map(|k| (k, p.time, p.dur)))
+    else {
+        app.toast("无法记录片尾偏移（缺少影片标识）");
+        return;
+    };
+    match outro_mark_at(pos, dur) {
+        None => {
+            app.toast("总时长未知，暂时无法记录片尾偏移");
+        }
+        Some(None) => {
+            let mut empty = false;
+            if let Some(m) = app.native.skip_marks.get_mut(&key) {
+                m.outro = None;
+                empty = m.intro.is_none() && m.outro.is_none();
+            }
+            if empty {
+                app.native.skip_marks.remove(&key);
+            }
+            app.save_native();
+            app.toast("已清除本片片尾偏移");
+            if let Some(p) = app.player.as_mut() {
+                p.skip_outro_done = true;
+            }
+        }
+        Some(Some(tail)) => {
+            app.native.skip_marks.entry(key).or_default().outro = Some(tail);
+            app.save_native();
+            app.toast(format!(
+                "片尾偏移已记录：距结尾 {}（本片每集自动跳过片尾）",
+                fmt_mark_time(tail)
+            ));
+            // 当前位置就是新的片尾点：若已满足切集条件，下一次判定即自动切下一集
+            if let Some(p) = app.player.as_mut() {
+                p.skip_outro_done = false;
+            }
+        }
+    }
+}
+
 /// 自动跳过片头 / 片尾判定（纯函数，便于单测）。
 /// - `pos` / `dur`：当前播放位置与总时长（秒）
-/// - `intro` / `outro`：设置的片头 / 片尾秒数（0 = 关闭）
+/// - `intro` / `outro`：本片记录的片头 / 片尾偏移（秒，<= 0 视为未设置）
 /// - `intro_done` / `outro_done`：本集是否已自动跳过（每集只自动触发一次；手动拖回片头不重复跳）
 /// - `has_next`：当前线路是否还有下一集（最后一集不跳片尾，让它自然播完）
 /// 守卫：跳过片头后至少还剩 5 秒正片、跳过片尾时同样要求总时长比片尾长 5 秒以上，
@@ -1023,17 +1183,15 @@ pub(crate) enum SkipAct {
 pub(crate) fn skip_action(
     pos: f64,
     dur: f64,
-    intro: u32,
+    intro: f64,
     intro_done: bool,
-    outro: u32,
+    outro: f64,
     outro_done: bool,
     has_next: bool,
 ) -> SkipAct {
     if !pos.is_finite() || !dur.is_finite() || pos < 0.0 || dur <= 0.0 {
         return SkipAct::None;
     }
-    let intro = intro as f64;
-    let outro = outro as f64;
     // 片尾优先：只在还有下一集、且总时长足够长时才自动切下一集
     if !outro_done && outro > 0.0 && has_next && dur > outro + 5.0 && pos >= dur - outro {
         return SkipAct::NextEp;
@@ -1045,19 +1203,21 @@ pub(crate) fn skip_action(
     SkipAct::None
 }
 
-/// 按当前设置与播放位置执行一次自动跳过（每帧轮询时间后调用；投屏中由电视播放，不干预）。
+/// 按本片的片头 / 片尾偏移与当前播放位置执行一次自动跳过（每帧轮询时间后调用；投屏中由电视播放，不干预）。
 fn apply_auto_skip(app: &mut App) {
     if app.cast.active.is_some() {
         return;
     }
-    let intro = app.native.skip_intro.min(crate::gui::MAX_SKIP_SECS);
-    let outro = app.native.skip_outro.min(crate::gui::MAX_SKIP_SECS);
-    if intro == 0 && outro == 0 {
-        return;
-    }
-    let act = {
+    let Some((act, _intro, outro)) = ({
         let Some(p) = app.player.as_ref() else { return };
         if p.kind != PlayerKind::Vod || !matches!(p.status, PlayStatus::Playing) {
+            return;
+        }
+        let Some(key) = skip_mark_key(p) else { return };
+        let Some(mark) = app.native.skip_marks.get(&key) else { return };
+        let intro = mark.intro.unwrap_or(0.0);
+        let outro = mark.outro.unwrap_or(0.0);
+        if intro <= 0.0 && outro <= 0.0 {
             return;
         }
         let has_next = p
@@ -1065,7 +1225,7 @@ fn apply_auto_skip(app: &mut App) {
             .get(p.src_idx)
             .map(|s| p.ep_idx + 1 < s.episodes.len())
             .unwrap_or(false);
-        skip_action(
+        let act = skip_action(
             p.time,
             p.dur,
             intro,
@@ -1073,7 +1233,10 @@ fn apply_auto_skip(app: &mut App) {
             outro,
             p.skip_outro_done,
             has_next,
-        )
+        );
+        Some((act, intro, outro))
+    }) else {
+        return;
     };
     match act {
         SkipAct::None => {}
@@ -1082,14 +1245,14 @@ fn apply_auto_skip(app: &mut App) {
                 p.skip_intro_done = true;
             }
             seek_abs(app, sec);
-            app.toast(format!("已自动跳过片头 {} 秒", intro));
+            app.toast(format!("已自动跳过片头 {}", fmt_mark_time(sec)));
         }
         SkipAct::NextEp => {
             if let Some(p) = app.player.as_mut() {
                 p.skip_outro_done = true;
             }
             if advance_next_episode(app) {
-                app.toast(format!("已自动跳过片尾 {} 秒，播放下一集", outro));
+                app.toast(format!("已自动跳过片尾 {}，播放下一集", fmt_mark_time(outro)));
             }
         }
     }
@@ -1142,6 +1305,9 @@ fn btn_list(
             if ep_total > 1 {
                 v.push((PlayerBtn::Episodes, ep_btn_label(0, ep_total), false));
             }
+            // 片头 / 片尾偏移标记（v0.3.12）：点击把当前播放进度记为本片的片头 / 片尾偏移
+            v.push((PlayerBtn::MarkIntro, "片头".to_string(), false));
+            v.push((PlayerBtn::MarkOutro, "片尾".to_string(), false));
             if src_total > 1 {
                 v.push((PlayerBtn::Source, "换线路".to_string(), false));
             }
@@ -1716,6 +1882,9 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         btn_list: Vec<(PlayerBtn, String, bool)>,
         /// 当前线路的剧集总数（选集浮窗用）
         ep_total: usize,
+        /// 本片是否已记录片头 / 片尾偏移（「片头」「片尾」按钮显示激活态）
+        intro_marked: bool,
+        outro_marked: bool,
     }
     let snap = {
         let Some(p) = app.player.as_ref() else { return None };
@@ -1775,6 +1944,10 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
         if let Some(cn) = &cast_name {
             sub.push_str(&format!(" · 投屏中：{}", cn));
         }
+        // 本片是否已记录片头 / 片尾偏移（按钮激活态用）
+        let mark = skip_mark_key(p)
+            .and_then(|k| app.native.skip_marks.get(&k).copied())
+            .unwrap_or_default();
         Snap {
             kind: p.kind,
             title: p.title.clone(),
@@ -1793,6 +1966,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
             cast_relay: relay_status.clone(),
             btn_list: btns,
             ep_total,
+            intro_marked: mark.intro.is_some(),
+            outro_marked: mark.outro.is_some(),
         }
     };
 
@@ -1991,7 +2166,9 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> Option<PlayerBtn> {
                     let Some(rect) = btn_rects.get(i).copied() else { continue };
                     let resp = theme::hit(ui, rect, ("pbtn", i));
                     let focused = snap.btn_focus && snap.btn_idx == i;
-                    let active = *btn == PlayerBtn::Episodes && ep_open;
+                    let active = (*btn == PlayerBtn::Episodes && ep_open)
+                        || (*btn == PlayerBtn::MarkIntro && snap.intro_marked)
+                        || (*btn == PlayerBtn::MarkOutro && snap.outro_marked);
                     theme::draw_button_with(
                         &p,
                         &pal,
@@ -2746,61 +2923,98 @@ mod tests {
                 PlayerBtn::Episodes
             ]
         );
-        // 单集电影：不出现「选集」
+        // 单集电影：不出现「选集」，但仍有「片头」「片尾」偏移标记按钮
         let single = btn_list(PlayerKind::Vod, 1, 0, 1);
         assert!(!kinds(&single).contains(&PlayerBtn::Episodes));
-        // 直播列表不变
+        assert!(kinds(&single).contains(&PlayerBtn::MarkIntro));
+        assert!(kinds(&single).contains(&PlayerBtn::MarkOutro));
+        // 「片头」「片尾」紧跟在「选集」之后、换线路之前（多集）
+        let ep_i = btns.iter().position(|b| *b == PlayerBtn::Episodes).unwrap();
+        assert_eq!(btns[ep_i + 1], PlayerBtn::MarkIntro);
+        assert_eq!(btns[ep_i + 2], PlayerBtn::MarkOutro);
+        assert_eq!(v[ep_i + 1].1, "片头");
+        assert_eq!(v[ep_i + 2].1, "片尾");
+        // 直播列表不变（没有片头 / 片尾标记）
         let live = btn_list(PlayerKind::Live, 0, 0, 0);
         assert!(kinds(&live).contains(&PlayerBtn::NextCh));
+        assert!(!kinds(&live).contains(&PlayerBtn::MarkIntro));
+        assert!(!kinds(&live).contains(&PlayerBtn::MarkOutro));
+    }
+
+    #[test]
+    fn intro_and_outro_marks_from_playback_position() {
+        // 片头：在 0 秒附近点「片头」= 清除；正常位置四舍五入到 0.1 秒
+        assert_eq!(intro_mark_at(0.0), None);
+        assert_eq!(intro_mark_at(0.6), None);
+        assert_eq!(intro_mark_at(-3.0), None);
+        assert_eq!(intro_mark_at(f64::NAN), None);
+        assert_eq!(intro_mark_at(85.26), Some(85.3));
+        assert_eq!(intro_mark_at(92.0), Some(92.0));
+        // 片尾：20 秒片在 14.5 秒点「片尾」→ 距结尾 5.5 秒
+        assert_eq!(outro_mark_at(14.5, 20.0), Some(Some(5.5)));
+        assert_eq!(outro_mark_at(10.0, 600.0), Some(Some(590.0)));
+        // 已到结尾（尾巴不足 1 秒）→ 清除
+        assert_eq!(outro_mark_at(20.5, 20.0), Some(None));
+        assert_eq!(outro_mark_at(19.6, 20.0), Some(None));
+        // 总时长未知 / 非法 → 无法记录
+        assert_eq!(outro_mark_at(10.0, 0.0), None);
+        assert_eq!(outro_mark_at(10.0, f64::NAN), None);
+        assert_eq!(outro_mark_at(f64::NAN, 20.0), None);
     }
 
     #[test]
     fn skip_action_skips_intro_only_once_per_episode() {
         // 正常：位置还在片头内 → 跳到片头之后
-        assert_eq!(skip_action(0.0, 1200.0, 90, false, 0, false, true), SkipAct::SeekTo(90.0));
-        assert_eq!(skip_action(12.5, 1200.0, 90, false, 0, false, true), SkipAct::SeekTo(90.0));
+        assert_eq!(skip_action(0.0, 1200.0, 90.0, false, 0.0, false, true), SkipAct::SeekTo(90.0));
+        assert_eq!(skip_action(12.5, 1200.0, 90.0, false, 0.0, false, true), SkipAct::SeekTo(90.0));
         // 已经自动跳过（或用户手动拖回片头）→ 不再重复跳
-        assert_eq!(skip_action(5.0, 1200.0, 90, true, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(5.0, 1200.0, 90.0, true, 0.0, false, true), SkipAct::None);
         // 已在片头之后、且关闭片尾 → 不动作
-        assert_eq!(skip_action(200.0, 1200.0, 90, false, 0, false, true), SkipAct::None);
-        // 片头关闭（0）→ 不动作
-        assert_eq!(skip_action(0.0, 1200.0, 0, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(200.0, 1200.0, 90.0, false, 0.0, false, true), SkipAct::None);
+        // 片头未记录（0）→ 不动作
+        assert_eq!(skip_action(0.0, 1200.0, 0.0, false, 0.0, false, true), SkipAct::None);
         // 守卫：总时长不够（跳过片头后剩不到 5 秒正片）→ 不跳，避免短片段被整段跳掉
-        assert_eq!(skip_action(0.0, 90.0, 90, false, 0, false, true), SkipAct::None);
-        assert_eq!(skip_action(0.0, 95.0, 90, false, 0, false, true), SkipAct::None);
-        assert_eq!(skip_action(0.0, 96.0, 90, false, 0, false, true), SkipAct::SeekTo(90.0));
+        assert_eq!(skip_action(0.0, 90.0, 90.0, false, 0.0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, 95.0, 90.0, false, 0.0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, 96.0, 90.0, false, 0.0, false, true), SkipAct::SeekTo(90.0));
         // 时长未知 / 非法 → 不动作
-        assert_eq!(skip_action(0.0, 0.0, 90, false, 0, false, true), SkipAct::None);
-        assert_eq!(skip_action(0.0, f64::NAN, 90, false, 0, false, true), SkipAct::None);
-        assert_eq!(skip_action(-1.0, 1200.0, 90, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, 0.0, 90.0, false, 0.0, false, true), SkipAct::None);
+        assert_eq!(skip_action(0.0, f64::NAN, 90.0, false, 0.0, false, true), SkipAct::None);
+        assert_eq!(skip_action(-1.0, 1200.0, 90.0, false, 0.0, false, true), SkipAct::None);
     }
 
     #[test]
     fn skip_action_jumps_outro_only_with_next_episode() {
         // 到「总时长 - 片尾」→ 自动切下一集
-        assert_eq!(skip_action(1120.0, 1200.0, 0, false, 80, false, true), SkipAct::NextEp);
-        assert_eq!(skip_action(1199.5, 1200.0, 0, false, 80, false, true), SkipAct::NextEp);
+        assert_eq!(skip_action(1120.0, 1200.0, 0.0, false, 80.0, false, true), SkipAct::NextEp);
+        assert_eq!(skip_action(1199.5, 1200.0, 0.0, false, 80.0, false, true), SkipAct::NextEp);
         // 还没到片尾
-        assert_eq!(skip_action(1119.9, 1200.0, 0, false, 80, false, true), SkipAct::None);
+        assert_eq!(skip_action(1119.9, 1200.0, 0.0, false, 80.0, false, true), SkipAct::None);
         // 最后一集 / 单集电影（没有下一集）→ 不跳，自然播完
-        assert_eq!(skip_action(1150.0, 1200.0, 0, false, 80, false, false), SkipAct::None);
+        assert_eq!(skip_action(1150.0, 1200.0, 0.0, false, 80.0, false, false), SkipAct::None);
         // 已触发过 → 不重复
-        assert_eq!(skip_action(1150.0, 1200.0, 0, false, 80, true, true), SkipAct::None);
-        // 片尾关闭（0）→ 不动作
-        assert_eq!(skip_action(1190.0, 1200.0, 0, false, 0, false, true), SkipAct::None);
+        assert_eq!(skip_action(1150.0, 1200.0, 0.0, false, 80.0, true, true), SkipAct::None);
+        // 片尾未记录（0）→ 不动作
+        assert_eq!(skip_action(1190.0, 1200.0, 0.0, false, 0.0, false, true), SkipAct::None);
         // 总时长比片尾长不到 5 秒 → 不跳
-        assert_eq!(skip_action(50.0, 84.0, 0, false, 80, false, true), SkipAct::None);
-        assert_eq!(skip_action(15.0, 86.0, 0, false, 80, false, true), SkipAct::NextEp);
+        assert_eq!(skip_action(50.0, 84.0, 0.0, false, 80.0, false, true), SkipAct::None);
+        assert_eq!(skip_action(15.0, 86.0, 0.0, false, 80.0, false, true), SkipAct::NextEp);
     }
 
     #[test]
     fn skip_action_handles_intro_and_outro_together() {
-        // 同时开启片头 60 秒 + 片尾 80 秒（总长 1200）
-        assert_eq!(skip_action(0.0, 1200.0, 60, false, 80, false, true), SkipAct::SeekTo(60.0));
-        assert_eq!(skip_action(60.0, 1200.0, 60, true, 80, false, true), SkipAct::None);
-        assert_eq!(skip_action(1120.0, 1200.0, 60, true, 80, false, true), SkipAct::NextEp);
+        // 同一部片同时记录片头 60 秒 + 片尾 80 秒（总长 1200）
+        assert_eq!(skip_action(0.0, 1200.0, 60.0, false, 80.0, false, true), SkipAct::SeekTo(60.0));
+        assert_eq!(skip_action(60.0, 1200.0, 60.0, true, 80.0, false, true), SkipAct::None);
+        assert_eq!(skip_action(1120.0, 1200.0, 60.0, true, 80.0, false, true), SkipAct::NextEp);
         // 片尾区间早于片头结束时也不会误跳片头（片尾条件先判）
-        assert_eq!(skip_action(0.0, 100.0, 90, false, 40, false, true), SkipAct::SeekTo(90.0));
-        assert_eq!(skip_action(60.0, 100.0, 90, false, 40, false, true), SkipAct::NextEp);
+        assert_eq!(skip_action(0.0, 100.0, 90.0, false, 40.0, false, true), SkipAct::SeekTo(90.0));
+        assert_eq!(skip_action(60.0, 100.0, 90.0, false, 40.0, false, true), SkipAct::NextEp);
+        // 按播放位置记录的标记示例：20 秒测试片在 3.2 秒点「片头」、14.6 秒点「片尾」（尾 5.4 秒）
+        let intro = intro_mark_at(3.2).unwrap();
+        let outro = outro_mark_at(14.6, 20.0).unwrap().unwrap();
+        assert_eq!(skip_action(0.0, 20.0, intro, false, outro, false, true), SkipAct::SeekTo(3.2));
+        assert_eq!(skip_action(3.2, 20.0, intro, true, outro, false, true), SkipAct::None);
+        assert_eq!(skip_action(14.6, 20.0, intro, true, outro, false, true), SkipAct::NextEp);
     }
 }

@@ -209,10 +209,6 @@ pub enum Act {
     UseSearchHistory(String),
     /// 切换外观偏好
     SetTheme(ThemePref),
-    /// 设置自动跳过片头的秒数（0 = 关闭；v0.3.11）
-    SetSkipIntro(u32),
-    /// 设置自动跳过片尾的秒数（0 = 关闭；v0.3.11）
-    SetSkipOutro(u32),
     /// 右上角外观按钮：在浅色 / 深色之间切换（写死为显式偏好）
     ToggleTheme,
     /// 删除一条观看历史

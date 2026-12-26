@@ -1,0 +1,797 @@
+# RustBox 设计文档 v3.12（v0.3.12）
+
+> **文档约定（v0.3.2 起）**：**本文正文只记录「截至当前版本的最新设计要求」**——v3 / v3.1 / v3.2 / v3.3 / v3.4 / v3.5 / v3.6 / v3.7 / v3.8 / v3.9 / v3.10 / v3.11 / v3.12 的全部有效设计已合并进正文，
+> 不再在正文里标注「某版本改了什么」；中间过程的需求变更统一按版本记录在文末 **§14 变更记录**。
+> 以后每次迭代：直接修订正文 + 在 §14 追加一行。
+>
+> 前序文档保留不覆盖：[`DESIGN.md`](DESIGN.md)（v1：HTTP 服务 + 浏览器播放器）、[`DESIGN_V2.md`](DESIGN_V2.md)（v2：原生 egui 窗口 + libmpv 嵌入）、
+> [`DESIGN_V3.md`](DESIGN_V3.md)（v0.3.0：RustBox 更名 + 三入口顶栏 + 双栏点播 + 浅深主题）、[`DESIGN_V3_1.md`](DESIGN_V3_1.md)（v0.3.1：滚动 / 进度条修复）、
+> [`DESIGN_V3_2.md`](DESIGN_V3_2.md)（v0.3.2：全屏 / 投屏 / 外观按钮 / 历史删除 / 精致化）、[`DESIGN_V3_3.md`](DESIGN_V3_3.md)（v0.3.3：投屏发现算法修复）、
+> [`DESIGN_V3_4.md`](DESIGN_V3_4.md)（v0.3.4：老设备兼容本机转码投屏 + 断流 / 拖动修复）、[`DESIGN_V3_5.md`](DESIGN_V3_5.md)（v0.3.5：进度条悬停时间点 / GUI 子系统 / exe 图标 / 投屏列表点选）、
+> [`DESIGN_V3_6.md`](DESIGN_V3_6.md)（v0.3.6：投屏点击即时反馈 / 连接准备全异步）、> [`DESIGN_V3_7.md`](DESIGN_V3_7.md)（v0.3.7：窗口 / 任务栏图标与 exe 同源 + README 现状化）、[`DESIGN_V3_8.md`](DESIGN_V3_8.md)（v0.3.8：投屏列表最近投屏置顶 + 老设备兼容默认不勾选并记住）、[`DESIGN_V3_9.md`](DESIGN_V3_9.md)（v0.3.9：原生标题栏跟随主题与播放界面 + 顶栏搜索 / 设置页表单控件融合）、[`DESIGN_V3_10.md`](DESIGN_V3_10.md)（v0.3.10：播放界面选集入口 + 悬停浮窗 + 上一集 / 下一集快捷按钮）、[`DESIGN_V3_11.md`](DESIGN_V3_11.md)（v0.3.11：自动跳过片头片尾（设置页全局秒数；v0.3.12 改为播放界面按片标记））。
+> v1 / v2 的内核（配置解析、CMS 适配、解析器、代理、缓存、`--web` 模式）不变，本文不再重复，只描述 v3 起的界面与播放层设计。
+
+## 0. 一句话
+
+**RustBox 是纯原生 Rust 桌面客户端（egui 自绘界面 + libmpv 嵌入播放，release 版为 Windows GUI 子系统、双击不弹黑窗，exe 带黄色播放图标，窗口标题栏左上角与任务栏 / Alt-Tab 图标与 exe 图标同源一致；**原生标题栏跟随外观（浅色 / 深色与顶栏同色，进入固定暗色的播放界面时标题栏也变暗色），顶栏搜索与设置页表单融合为统一的圆角输入条**）。当前界面的基线是：顶栏「点播 / 直播 / 设置 + 常驻搜索框 + 右上角深浅色切换按钮」，
+点播页「左侧频道栏（筛选 / 标签 / 响应时间排序 / 测速）+ 右侧内容」双栏，浅色 / 深色主题（默认跟随系统）；
+播放器支持进度条点击拖动（鼠标悬停实时显示所在位置时间点）、**选集（底栏把上一集 / 下一集合并为一个「选集 X/N」入口，鼠标移到即展开剧集浮窗，浮窗头部带上一集 / 下一集两个快捷按钮，`PgUp` / `PgDn` 直接切换上下集）、**自动跳过片头片尾（每部片单独记录：点播播放底栏「片头」「片尾」两个按钮，点一下就把当前播放进度记为本片的片头偏移 / 距结尾的片尾偏移；每集开播自动跳到片头之后，播到片尾前自动切下一集）**、全屏播放与 DLNA/UPnP 投屏（按本机每个 IPv4 网卡接口逐接口 SSDP 搜索，多网卡机器也能发现局域网电视；**投屏设备列表把最近投屏过的设备排在最前**；点哪台就立刻选中哪台并连接，连接准备全部在后台进行、界面不卡；「老设备兼容」默认不勾选、记住上一次勾选状态，可选由本机 ffmpeg 分块转码成 MPEG-TS 边转边播，旧电视也能投屏，该模式下进度条可拖动 / `←/→` 跳转、电视断开会自动续播）；「继续观看」可单条删除 / 清空。**
+
+## 1. 需求（用户原文要点，全部有效）
+
+**v0.3.12 新增需求（对 v0.3.11 的纠正）**
+
+- 「片头片尾的偏移时长放在设置里面是不对的，因为每部片的偏移量不同，要放在播放界面，增加两个按钮叫“片头”和“片尾”，点击按钮的时候，把当前播放进度记录为偏移量」→ 删除设置页的「播放 · 自动跳过片头片尾」卡片与全局 `skip_intro / skip_outro`；改为**每部片单独记录**：点播播放底栏新增「片头」「片尾」两个按钮，点击时把当前播放进度记为该影片的片头偏移（从片头起跳到此处）/ 片尾偏移（距结尾多少秒切下一集），存 `native.json` 的 `skip_marks`（键 `站点键|影片 id`），已记录时按钮显示激活态并 toast 提示；在开头 1 秒内点「片头」、结尾 1 秒内点「片尾」视为清除该偏移。记录只改偏移、当前集不回跳，下一集开播 / 下次播放按新偏移自动跳过。
+
+**v0.3.11 新增需求**
+
+- 「增加自动跳片头片尾」→ 设置页新增「播放 · 自动跳过片头片尾」卡片：片头 / 片尾秒数（0 = 关闭；步进 5 秒，预设 30/60/90/120 秒，最大 600 秒，持久化到 `native.json` 的 `skip_intro / skip_outro`）。点播本机播放时：每集开播若播放位置在片头内自动跳到「片头秒数」之后（toast 提示；每集只自动跳一次，手动拖回片头不重复跳）；播到「总时长 - 片尾秒数」时自动切到下一集（仅当前线路还有下一集；最后一集 / 单集电影不跳片尾，让其自然播完）。投屏 / 直播不生效。
+
+**v0.3.10 新增需求**
+
+- 「播放界面增加选集，我的想法是把上一集和下一集都融合为一个入口，叫选集，鼠标移到选集入口时，以浮窗的形式列出选集列表，同时增加“上一集”和“下一集”两个快捷入口。如果你有更好的实现方式，可以用你的。」→ 点播底栏把原来的「上一集」「下一集」两个独立按钮合并为一个「选集 X/N」入口（仅当当前线路剧集数 > 1 时出现，单集电影不出现）；鼠标移到「选集」按钮即以浮窗列出全部剧集（6 列网格，可滚轮滚动，当前集橙色高亮，支持键盘光标环），浮窗头部提供「上一集」「下一集」两个快捷按钮；点剧集即切换并收起浮窗；点按钮固定 / 收起，点空白或 `Esc` 收起；`PgUp / PgDn` 任何模式下直接切换上一集 / 下一集，全屏下同样可用。
+
+**v0.3.9 新增需求**
+
+- 「标题栏改成和整体风格是一样的，比如切换成深色时也一起深色，比如切换到播放界面时，因为播放界面都是深色的，现在标题栏是浅色的，显得非常突兀。标题栏改成整体风格一致时，有些按钮、布局或表单也可以考虑融合一下」→ ① Windows 原生标题栏跟随应用外观：浅色主题 = 浅色标题栏、深色主题 = 深色标题栏，且标题栏底色与 egui 顶栏（`panel`）完全同色，视觉上连成一体；进入播放界面（无论当前主题，播放层固定暗色）标题栏立即变暗色（纯黑，与视频黑边无缝），退出播放界面恢复当前主题对应的标题栏。② 与标题栏一起融合控件：顶栏搜索框 +「搜索」按钮、设置页「加载新配置」输入框 +「加载」按钮各自合并为一条圆角输入条（图标 / 输入 / 按钮同处一个底框，整体聚焦描边），输入框底色改为清晰的淡冷灰填充（深色为更深的填充），使按钮、布局、表单与整体风格一致。
+
+**v0.3.8 新增需求**
+
+- 「投屏列表，最近投屏的排在前面。」→ 投屏设备列表按「最近投屏」排序：最近一次投屏成功的设备排第一，其次按最近顺序依次靠前，其余设备保持扫描顺序（按名称）；该顺序持久化（`native.json` 的 `cast_recent`），重启后仍生效；面板每次打开、每次重新扫描后都按最新记录重排，选中项跟随原来那台设备。
+- 「老设备兼容，默认不勾选，同时记住上一次勾选的状态」→ 「老设备兼容」开关默认不勾选（配置文件缺省 / 无记录时为 `false`）；用户切换后立即写入 `native.json` 的 `cast_compat`，下次启动沿用上一次的勾选状态（选中或取消都记住）。清掉旧数据里遗留的勾选值后，首次打开应为未勾选。
+
+**v0.3.7 新增需求**
+
+- 「任务栏的图标以及窗口左上角的图标，和exe的图标保持一致」→ 窗口标题栏左上角小图标与任务栏 / Alt-Tab 大图标必须与资源管理器里 `rustbox.exe` 显示的图标一致（黄底白色播放三角），不得出现系统默认图标或由 256px 预览图缩糊的版本；窗口图标从 exe 自身内嵌的图标资源按系统尺寸取档，首帧即有、运行期间不被覆盖。
+- 「Readme文件的内容明显滞后了，要更新为最新的情况描述，中间的变更就不必提了」→ `README` 改为**最新情况的完整现状说明**（功能总览、用法、构建、实测、FAQ、限制），不再保留按版本罗列的「新变化 / 变更流水」；历史版本快照仅以旧文件（`README_V3_x.md`）形式保留。
+
+**v0.3.6 新增需求**
+
+- 「投屏的列表点击之后没有马上把点击项选中，给人感觉就是卡顿的状态」→ 投屏设备列表单击某台后**立刻**把选中态（高亮描边 +「连接中…」+ 底部按钮状态）画出来，不等连接准备；连接准备（片源探测、中继启动、预热、向电视下发）全部在后台线程进行，界面期间保持可操作（可继续悬停 / 关闭面板 / 断开），不得冻结窗口。
+- 同类卡顿一并消除：老设备兼容模式下拖动 / 点击进度条、投屏中换集 / 换线路、电视断线自动续播，都不得在界面线程同步探测片源。
+
+**v0.3.5 需求**
+
+- 「播放进度条，鼠标移到上面时可以显示所在位置的时间点」→ 鼠标悬停在进度条上时，在光标所在比例处显示该位置的时间点气泡（不限于拖动时）；进度条右侧时间标签同步预览。
+- 「编译后的 rustbox.exe 文件为什么双击时会先固定弹出一个命令行窗口，而不是直接打开主界面？」→ 双击 exe 直接打开主界面、不再出现命令行黑窗；同时保留命令行用法（`--version` / `--web` / probe 等从终端启动时输出仍可见），启动失败有可见提示。
+- 「另外，这个 exe 文件要加图标，比如黄色的播放图标」→ `rustbox.exe` 内嵌 Windows 图标资源（黄色圆角方块 + 白色播放三角），资源管理器 / 任务栏 / 窗口均显示该图标，多分辨率不糊。
+- 「投屏的列表，似乎总是默认选中第一个点，选第二个时没有界面效果」→ 投屏设备列表点哪台就选中哪台：高亮描边与「连接中…」立即跟到被点击的那一行，不再固定停在第一行；连接目标与选中项一致。
+
+**v0.3.4 需求**
+
+- 「接下来测试投屏到这台设备：`[TV] UA65JU6800`。这台设备是旧电视，可能不支持 HLS。考虑在投屏时增加一个老设备的专用选项，借助本机对播放的视频进行转换。注意，转换时不要将整个大文件一次性转完再投放，这样播放体验很不好，最好能够分块转换，分块无缝播放。」
+  → 投屏面板增加「老设备兼容」选项：开启后投屏不由电视直接拉原始片源，而是由本机边转换边通过本地 HTTP 喂给电视（分段/分块输出、连续无缝播放），不整片转完再投；必须能在真实旧电视上成功播放。
+- 「我现在播的视频，播到快6分钟的时候就断了，没有再继续转，这是问题一。问题二，这种模式下，我没办法拖动播放条的进度。」
+  → ① 老设备兼容投屏长片（真实片源 4:58 起插播一段分辨率 / 帧率 / 时间戳都不同的广告，5 处 `#EXT-X-DISCONTINUITY`）不得在数分钟处断流、转码停滞，须持续播完整片；② 该模式下进度条可点击 / 拖动，`←/→` 与 ±10 秒可跳转，电视从目标位置继续播放，界面时间显示真实播放位置。
+
+**v0.3.3 需求**
+
+- 投屏找不到电视：「投屏没有找到电视，正常应该要有的，检查一下算法吧」→ 投屏的**设备发现算法**必须能发现同一局域网内的真实电视；本机有多张网卡（Wi-Fi / 有线 / 虚拟机 / WSL / VPN 虚拟网卡）时，不能只在默认网卡上发 SSDP 请求。
+
+**v0.3.2 需求**
+
+1. 播放器增加**全屏播放**，增加**投屏**功能。
+2. 首页右上角的显示时间去掉，把切换深浅颜色放在右上角。
+3. 「继续观看」的历史记录要支持删除。
+4. 界面整体要更加精致一些。
+5. 设计文档正文永远记录最新的设计要求；中间过程的变更要求，统一在文档末尾增加一节「变更记录」。
+
+**基线需求（v0.3 / v0.2 起）**
+
+6. 软件名称 **RustBox**；原生 Rust 界面 + libmpv（不走浏览器，`--web` 仅作保留模式）。
+7. 界面布局优化：合理分区、充分利用空间，操作尽可能简化、减少点击次数。
+   - 顶部只留「点播」「直播」「设置」三个入口，搜索用顶栏常驻搜索框完成；
+   - 点播页：(a) 左侧直接显示多个频道；(b) 频道支持筛选；(c) 优质频道排在前面（显示每个频道的响应时间，并由短到长排序）。
+8. 浅色 / 深色主题，默认跟随系统。
+9. 点播频道列表滚动不能「滚了又弹回」；播放器进度条可点击 / 拖动；其余影响体验的问题应主动发现并修复。
+
+## 2. 命名、版本与交付物
+
+| 位置 | 值 |
+| --- | --- |
+| 窗口标题 / 任务栏 / `--web` 页面标题 | `RustBox` |
+| 顶栏品牌 | 圆角播放标记 + `Rust`（`text`）+ `Box`（`accent`） |
+| Cargo 包 / 二进制 | `rustbox` / `rustbox.exe`（与 `libmpv-2.dll` 同目录） |
+| 设置页脚注 | `RustBox v0.3.12` |
+| mpv `user-data` / `title` | `RustBox` |
+| Windows 子系统（release） | **GUI 子系统（subsystem=2）**：双击 `rustbox.exe` 直接打开主界面、不弹黑窗；debug / test 构建保留控制台便于调试。从终端（cmd / PowerShell / Git Bash）启动时 `attach_parent_console()` 接管父控制台，`--version` / `--web` / 启动日志仍可见；GUI 启动失败弹 `MessageBoxW` 错误框而不是静默退出 |
+| exe 图标 | 内嵌资源 `assets/rustbox.ico`（黄底白色播放三角，9 档尺寸 16–256px）；由 `build.rs` 解析 ICO → 手写 `.rsrc` COFF 对象（`RT_ICON` ×N + `RT_GROUP_ICON` ×1，`IMAGE_REL_AMD64_ADDR32NB` 重定位）经 `cargo:rustc-link-arg` 链接进 exe，不依赖 `rc.exe` / `windres`；图标源文件由 `scripts/make_icon.py` 生成 |
+| 窗口 / 任务栏图标 | 与 exe 同一图标资源（§7.4）：建窗时 `ViewportBuilder::with_icon(app_icon())`（`assets/rustbox_preview.png` → `egui::IconData` RGBA）保证首帧即有图标；`win::ensure_window_icon(hwnd)` 在 `bind_native` 及 `App::update` 每帧经 `WM_GETICON` 校验，不一致即用 `LoadImageW(GetModuleHandleW(null), MAKEINTRESOURCEW(1), IMAGE_ICON, SM_CXSMICON / SM_CXICON, LR_DEFAULTCOLOR)` 从 exe 自身的 `RT_GROUP_ICON` id 1 取系统尺寸档并 `WM_SETICON`（`ICON_SMALL` / `ICON_BIG`）+ `SetClassLongPtrW(GCLP_HICONSM / GCLP_HICON)`，64px 大图标与 exe 同尺寸参考逐像素一致 |
+| 窗口标题栏 | 跟随应用外观（§7.5）：`win::ensure_titlebar(hwnd, dark, caption, text, border)` 每帧在 `App::update` 调用（状态变化才调 DWM）——`DwmSetWindowAttribute` 设置 `DWMWA_USE_IMMERSIVE_DARK_MODE`(20，旧版回退 19) + `DWMWA_CAPTION_COLOR`(35) + `DWMWA_TEXT_COLOR`(36) + `DWMWA_BORDER_COLOR`(34)；普通页面用当前调色板的 `panel / text / line`，播放界面固定 `dark=true` + 纯黑标题栏 + `PLAYER_PAL.text` |
+| 播放底栏 · 选集（v0.3.10） | 点播底栏把上一集 / 下一集合并为「选集 X/N」入口（`ep_btn_label`，仅当前线路剧集数 > 1 时出现；单集电影不出现）；悬停 / 点击展开选集浮窗（§8.6）：6 列剧集网格 + 头部「上一集」「下一集」快捷按钮 + `PgUp / PgDn` 与方向键 / Enter 键盘操作；浮窗展开时视频子窗口临时隐藏 |
+| 播放底栏 · 片头 / 片尾偏移标记（v0.3.12） | 点播底栏「片头」「片尾」两个按钮（`MarkIntro / MarkOutro`，紧跟「选集」之后，单集电影也有、直播没有、全屏同样显示）：点一下把当前播放进度记为本片的片头偏移 / 距结尾的片尾偏移 → `native.json` 的 `skip_marks`（键 `site|id`）；已记录时按钮激活态；开头 / 结尾 1 秒内再点 = 清除；点播本机播放时每集开播自动跳到片头之后、播到片尾前自动切下一集（§8.7） |
+| 数据模型 | 完全兼容 TVBox 订阅格式与旧 `data/native.json`（新增字段全部带默认值；v0.3.4 新增 `cast_compat`；v0.3.8 新增 `cast_recent`；v0.3.12 新增 `skip_marks`（每部片的片头 / 片尾偏移；v0.3.11 的全局 `skip_intro / skip_outro` 已移除）） |
+| 外部依赖（可选） | `ffmpeg.exe`（仅「老设备兼容」投屏使用；不入库，由用户放在 `rustbox.exe` 同目录 / PATH / `RUSTBOX_FFMPEG`） |
+| 文档 | `DESIGN_V3_12.md`（本文）/ `README_V3_12.md`（最新情况现状说明，不含变更流水）；旧版本文档与 `bin/rustbox_v0.3.0_old.exe` `bin/rustbox_v0.3.1_old.exe` `bin/rustbox_v0.3.2_old.exe` `bin/rustbox_v0.3.3_old.exe` `bin/rustbox_v0.3.4_old.exe`（初版 v0.3.4：未含断流 / 拖动修复）`bin/rustbox_v0.3.4_fix_old.exe`（v0.3.4 修订版：断流 / 拖动修复）`bin/rustbox_v0.3.5_old.exe`（v0.3.5：悬停时间点 / GUI 子系统 / 图标 / 列表点选，但点设备行仍同步探测而卡界面）`bin/rustbox_v0.3.6_old.exe`（v0.3.6：投屏点击即时反馈 / 异步准备；窗口图标尚未与 exe 同源）`bin/rustbox_v0.3.7_old.exe`（v0.3.7：窗口 / 任务栏图标与 exe 同源；投屏列表未按最近投屏排序）`bin/rustbox_v0.3.8_old.exe`（v0.3.8：投屏最近置顶 / 老设备兼容默认不勾选并记住；标题栏未跟随主题）`bin/rustbox_v0.3.9_old.exe`（v0.3.9：标题栏跟随主题 + 控件融合；播放底栏仍是上一集 / 下一集两个独立按钮，无选集入口）`bin/rustbox_v0.3.10_old.exe`（v0.3.10：播放界面选集入口 + 悬停浮窗 + 上一集 / 下一集快捷按钮；无自动跳过片头片尾）`bin/rustbox_v0.3.11_old.exe`（v0.3.11：设置页全局片头 / 片尾秒数自动跳过；偏移是全局设置而非每部片单独记录，播放底栏无「片头」「片尾」按钮）保留不动 |
+
+## 3. 信息架构与路由
+
+```
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│ ▷ RustBox   [点播] [直播] [设置]                  [ 🔍 搜索片名，回车搜索   ][ 搜索 ] ☾ │ ← 顶栏 58px
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│ 左侧频道栏 272px                    │  右侧内容区                                       │
+│ ┌─────────────────────────────────┐ │  ┌───────────────────────────────────────────┐  │
+│ │ ▍点播频道               350 个  │ │  │ ▍点播频道 20px          #标签 · 响应 4ms [刷新]│  │
+│ │ [筛选频道（名称 / 标签）       ] │ │  └───────────────────────────────────────────┘  │
+│ │ [全部][我的][直播][apple]…      │ │  ▍继续观看                              [清空]  │
+│ │ [排序：响应时间 ↑] 测速完成 2 可用│ │  ┌───────────────┐┌───────────────┐             │
+│ │ ★ 收藏夹                  3 部  │ │  │▣ 标题        ×││▣ 标题        ×│             │
+│ │ ●4ms  索尼资源        #我的     │ │  │  看到第 2 集… ││  看到第 1 集… │             │
+│ │ ●1ms  影视•360        #vv       │ │  └───────────────┘└───────────────┘             │
+│ │ 不可用 某失效站                 │ │  ▍分类  [电影][剧集][动漫]…                        │
+│ └─────────────────────────────────┘ │  ▍推荐  ┌─────┐┌─────┐┌─────┐┌─────┐          │
+│                                     │         │     ││     ││     ││     │          │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Route | 形态 | 说明 |
+| --- | --- | --- |
+| `Home` | 顶栏「点播」根页 | 左侧频道栏 + 右侧当前频道首页（继续观看 / 分类 / 推荐） |
+| `Fav` | 点播子视图 | 左侧频道栏保留（选中「★ 收藏夹」）+ 右侧收藏网格；`Delete` 移除焦点项 |
+| `List` | 点播子页 | 分类列表 + 分页 |
+| `Detail` | 点播子页 | 详情 / 线路 / 剧集 / 立即播放 / 收藏 |
+| `Search` | 搜索结果页 | 顶栏搜索框触发（回车或「搜索」）；可返回 |
+| `Live` | 顶栏「直播」 | 左侧分组面板 + 右侧频道芯片 |
+| `Settings` | 顶栏「设置」 | 当前配置 / 外观 / 加载新配置 / 频道列表 / 页脚（版本、数据目录、快捷键） |
+
+- 顶栏「点播」在 `Home / Fav / List / Detail / Search` 下均高亮；点「点播」回到 `Home`（不重复入栈）。
+- 返回栈：`Go / OpenDetail / DoSearch` 入栈；`Esc / Backspace / ‹ 返回` 出栈；顶部三页之间切换同样入栈。
+- 焦点以 `Act` 语义锚定（列表重排后回到同一个 `Act`，不按行号）；每页 `focus_key` 变化时焦点归零并触发落地定位（`apply_landing`）。
+
+## 4. 顶栏（`draw_topbar`）
+
+- 高度 `TOP_H = 58`，底色 `panel`，底部 1px `line`。**不显示时钟**（右上角位置让给外观按钮）。
+- 左：品牌标记 `28×28` 圆角 8 的 `accent` 方块 + 居中 `icon_play`（`accent_text`）；右侧 `Rust` + `Box`（22px，位于 `left+20` 起）。
+- 中左：三个标签「点播 / 直播 / 设置」，`78×34`，从 `left+176` 起、步进 86，纵向居中。
+  - 激活：`accent_deep` 填充圆角 `R_BTN(10)` + `accent_soft` 文字；悬停 / 焦点：`card_hi` 填充；焦点：`accent` 2.5px 描边环（`expand(1.5)`）。
+  - 焦点项 `Act::Go(Route)`。
+- 右上角：**外观按钮**（`36×34`，id `top_theme_btn`，位于 `right-18-36`，纵向居中）。
+  - 当前深色 → 画 `icon_moon` 月牙（以按钮底色为镂空色）；当前浅色 → 画 `icon_sun` 太阳（`accent` 描边与射线）。
+  - 悬停 / 焦点：`card_hi` 圆角 `R_BTN` 底；焦点 2.5px `accent` 环。悬停提示：`切换为浅色主题（右键恢复跟随系统）` / `切换为深色主题（右键恢复跟随系统）`。
+  - **左键** → `Act::ToggleTheme`：把偏好写成显式的 `Light` / `Dark` 并保存（`native.json` 的 `theme`），立即整窗重绘；**不再保留「跟随系统」状态**，需要时右键恢复。
+  - **右键**（当前偏好不是 `System` 时）→ `Act::SetTheme(System)` + toast「外观已设为跟随系统」。
+  - 焦点项 `Act::ToggleTheme`。
+- 搜索条（在外观按钮左侧，v0.3.9 融合式）：`search_right = tbtn.left() - 12`；整条为**一个圆角输入条**（高 38，宽 = `clamp(0.30 × 宽, 190, 320)` + 按钮 60 + 6，圆角 `R_BTN`，底色 `pal.input_bg` + 1px `pal.line` 描边，由 `theme::draw_field_group` 绘制）；内部左侧放大镜图标（`icon_search`，14px）+ 透明背景的 `TextEdit`（`frame(false)`，左侧 34px 内边距，占位「搜索片名，回车搜索」），右侧内嵌主按钮「搜索」（`accent` 底，60×32，四边内缩 3px）——输入区与按钮同处一张底框，视觉上连成一个整体；聚焦（输入中或键盘焦点在输入框）时在整条外画 `accent` 2.0px（输入态）/ 2.5px（焦点态）描边。
+- 搜索交互：
+  - 任意非设置页**直接敲字**（或按 `/`）→ 自动聚焦搜索框并输入，首字符不丢；设置页敲字则聚焦设置输入框。
+  - 输入态 `Enter` → 聚合搜索并进入 `Search`；`Esc` 放弃输入（保留文字）。
+  - 键盘导航选中搜索框按 `Enter`（`Act::FocusTopSearch`）进入输入态。
+  - 空关键词回车 → toast「请先输入要搜索的片名」。
+- 焦点：顶栏内 `←/→` 只在顶栏内按几何顺序移动（点播 → 直播 → 设置 → 搜索框 → 搜索 → 外观按钮），不跳到下方内容（`bar_lr` 约束）。
+
+## 5. 点播页（Home / Fav）
+
+区域：`area = content.shrink2(16, 10)`；`side_layout`：左栏宽 272（窗口宽 < 900 时 230），间距 12，其余为 `main`。
+
+### 5.1 左栏 `draw_channel_side`
+
+整块为一张面板卡（`panel` 底、圆角 `R_PANEL`、1px `line` 描边、`soft_shadow`），从上到下：
+
+1. **标题行**：`section_head` 竖条 + `点播频道`（15.5px）+ 右侧计数 `N 个`；筛选生效时显示 `匹配 / 总数 个`。
+2. **筛选输入框**（`TextEdit`，id `rb_site_filter`，高 34）：按子串（不区分大小写）实时匹配 显示名 / 标签 / 原始站名；获得焦点 2px `accent` 描边。
+   框内 `Enter`：结束输入并把焦点落到第一条结果频道（再 `Enter` 即切台）。任意位置按 `Tab` 一键聚焦筛选框（**Tab → 输入 → Enter → Enter** 完成筛选并切台）。
+3. **标签筛选行**：水平滚动（`ScrollArea::horizontal`，id `rb_site_tags`，高 26）的芯片：`全部` + 标签（按出现次数降序、同次数按首次出现）。
+   URL 形式的标签清洗为域名展示并归并计数；与文本筛选为「与」关系。焦点芯片被横向滚出时 `ensure_visible` 滚回。
+4. **排序 + 测速状态行**：排序芯片 `排序：响应时间 ↑`（激活 `accent_deep`）或 `排序：默认顺序`（`Act::ToggleSiteSort`，持久化）；
+   右侧小字 `测速中 d/t` 或 `测速完成 N 可用`。
+5. **频道列表**（`ScrollArea::vertical`，id `("rb_site_list", 筛选词, 标签, 排序)`——条件变化即换新滚动状态、回到顶部）：
+   - 首行（无文本 / 标签筛选时）：`★ 收藏夹  N 部`（`Act::Go(Route::Fav)`；`Fav` 路由下高亮，左侧 3px `accent` 竖条）。
+   - 频道行（高 46，圆角 `R_CHIP`）：状态圆点（颜色同延迟档位）+ 徽标（`≤300ms` `ok` / `≤900ms` `warn` / `>900ms` `bad` / 测速中 `faint`「测速中」/ 失败 `bad`「不可用」）；
+     第一行显示名（14px），第二行 `#标签`（11px `dim`）。当前频道：`accent_deep` 底 + `accent_soft` 字 + 左竖条；焦点：`card_hi` + 2.5px `accent` 环。
+   - 列表滚动只由「显式焦点变化」驱动（ADR #29）：`ensure_visible` 仅在 `focused && focus.moved && !clip.contains(rect)` 时最小滚动到可见；滚轮 / 滚动条滚走后不会被拉回。
+   - 空结果：`没有匹配的频道` + `清空筛选条件` 按钮（`Act::ClearSiteFilter`，同时清空文本与标签筛选；可点击或键盘回车）。
+6. **站名解析**：`[80ms|我的] 索尼资源` → `name = 索尼资源`、`tag = 我的`；自报延迟不作为排序依据。
+
+### 5.2 右栏 — Home
+
+- **频道头**（高 44）：`section_head` 竖条 + 显示名（20px）+ 右侧 `#标签 · 响应 4ms`（或 `测速中…` / `响应超时`）+ 最右「刷新」按钮（`Act::ReloadHome`）。
+- **滚动区**（`ScrollArea`，id `("home_scroll", site_idx)`）：
+  - `Loading/Idle` → `draw_loading_or_err`：动态点「正在加载…」；`Err` → 错误文案 + 「重试」按钮（`Act::Retry`）。
+  - **继续观看**（≤10 条，`native.history` 顺序）：标题行由 `section_title_action` 绘制——左侧竖条 + 「继续观看」+ 右端「清空」小按钮（id `hist_clear`，`Act::ClearHistory`）。
+    - 卡片 `246×106`（`focus_cell`，`Act::OpenDetail{site, id}`）：`R_CARD` 圆角 + `soft_shadow`（焦点态不画阴影，改画环）；底色 `card`，悬停 / 焦点 `card_hi`；非焦点时 1px 描边（悬停用 `mix(line, accent, 0.5)` 过渡）。
+    - 内容：左侧 `58×86` 封面（`draw_poster`：细描边 + 占位圆角边框）位于 `(left+8, top+10)`；标题（14.5px）与副标题 `看到第 N 集 · 点击继续`（12px `dim`）；文字宽度避让右上角删除按钮。
+    - **删除按钮**：卡片右上角 `22×22` 命中区（`rect.right()-28, rect.top()+7`，id `("hist_del", site, id)`），圆直径 11 的圆形底：平时 `mix(card, text, 0.10)` + `dim` 的 `icon_close`，悬停整圆变 `pal.bad` + 白叉；悬停提示「删除这条观看记录（选中卡片按 Delete 也可删除）」。
+    - **删除行为**：`Act::RemoveHistory{site,id}` / `Act::ClearHistory` 统一走 `App::drop_history`（纯函数按 `(site, id)` 同时匹配删除，返回是否删除）并 `save_native()`；toast「已删除该观看记录」/「已清空观看历史」。删除只影响历史，不影响收藏与正在播放。
+    - **键盘**：`Route::Home` 下按 `Delete`：优先删「鼠标悬停的那张历史卡片」（`App::hover_hist`，每帧由 `view_home` 重新统计），否则删「焦点所在且 `Act::OpenDetail` 命中 history 的项」。
+  - **分类**：`section_title("分类")` + 流式换行的分类芯片（高 40，`Act::PickCategory`）。
+  - **推荐**：`section_title("推荐")` + `item_grid`（自适应列数：`cols = (可用宽 + 12) / (168 + 12)`；海报宽高比 1:1.6136；卡片 = 海报 + 52 副标题区；`soft_shadow`、悬停 `card_hi`、封面细描边、角标 `tag`；点击进详情）。
+  - 分类与推荐皆空 → `这个站点没有返回任何内容，试试左侧其他频道`。
+- 无可用站点：居中卡片「当前配置里没有可用的点播频道」+ 说明 + 「去设置加载配置」按钮。
+
+### 5.3 右栏 — Fav
+
+- 频道头 `我的收藏（N）`，右侧提示 `选中后按 Delete 可移除`；空态卡片说明如何收藏；非空用 `hit_grid`（卡片带站点角标）。
+- 左侧频道栏保留：收藏页点击 / 回车某频道 = 切到该频道的点播首页（`PickSite` 在 `Fav` 下 `go(Home)`）；`Esc` 退回收藏页。
+
+### 5.4 List / Detail / Search / Live
+
+- `List`：`‹ 返回` + 标题 + `item_grid` + 分页按钮（不可用时灰底灰字 `draw_disabled_btn`）。
+- `Detail`：`‹ 返回`；封面 `196×286`（带 `soft_shadow`）；标题 26px；`类型 · 年份 · 地区 · 备注`；简介最多 5 行；`draw_label` 竖条小标题分「线路」「剧集」两段（芯片高 38）；按钮行：`▶ 立即播放`（primary）/ `☆ 收藏` / `★ 已收藏`（`accent_deep` 底）。
+  - 落地：焦点放「立即播放」但不自动滚动（长剧集页停在顶部，直接回车即可播）。
+- `Search`：`‹ 返回` + `搜索「关键词」` + 右侧状态（搜索中 `正在搜索 x/y 个站点 · 已找到 n 条`；结束 `共找到 n 条结果（来自 m 个站点）`）；
+  - 逐站流式：`Msg::SearchOne` 到达即用 `hit_grid` 显示（先到先看），`Msg::SearchDone` 收尾；`SearchState.seq` 递增，过期序号的结果一律丢弃。
+  - 未搜索时显示「最近搜索」历史芯片（≤8 条，`search_hist`）与首次引导；无结果给出错误 / 空态。
+- `Live`：左侧分组面板卡（宽 212，列出直播源分组与数量），右侧频道芯片（`178×40`，选中 `accent_deep`；无地址频道用 `overlay` 底并标注「（无地址）」）；点播即进入播放器 Live 模式（上下换台）。
+
+### 5.5 Settings
+
+卡片式（每张卡 `panel` 底 + `R_PANEL` 圆角 + `soft_shadow` + 1px `line`，标题用 `section_head`）：
+
+1. **当前配置**：来源（文件路径 / URL / 内置）+ 摘要 `频道 N 个（受支持 x，实测可用 y 个） · 直播源 a 个 · 解析器 b 个`。
+2. **外观**：说明文案（默认跟随系统；右上角按钮一键切换深浅；右键恢复跟随系统；播放画面始终暗色）+ 三档芯片 `跟随系统 / 浅色 / 深色`（`Act::SetTheme`）。
+3. **加载新配置**（v0.3.9 融合式表单）：整行一条圆角输入条（高 44，宽 `w - 36`，`theme::draw_field_group`）：左侧透明 `TextEdit`（`frame(false)`，提示「粘贴配置地址，回车或点右侧「加载」」，支持 TVBox 订阅地址、本地 JSON 路径、内联 JSON、裸 CMS 地址）+ 右端内嵌 92×36「加载」主按钮（`cfg_load_btn`）；输入聚焦时整条画 `accent` 2.0px 描边；成功自动保存并下次沿用，远程失败回退上次成功缓存。
+4. **频道列表**：每行状态标记（绿 = 可用，红 = 不支持）+ 站点名（拆分为名称与 `#标签`）+ 地址（`dim`）+ 右对齐实测响应时间徽标；超过 120 个时标题注明「此处仅列出前 120 个」。
+5. 页脚：`RustBox v0.3.12 原生客户端 · 数据目录 …` + 快捷键一行：`方向键移动 · Enter 确认 · Esc/Backspace 返回 · Tab 筛选频道 · 直接输入或按 / 搜索 · F 全屏 · 播放中按 ↑ 选中控制条按钮（进度条可点/拖、全屏、投屏）· 首页历史卡片悬停或选中后按 Delete 删除记录`。
+
+## 6. 频道测速与排序（ADR #19 / #20 / #21）
+
+- **定义**：对每个受支持站点计时调用 `cms::home(&http, &site)`，墙钟耗时记为 `ms`；外层 `tokio::time::timeout(5s)` 超时记「不可用」。
+- **并发与流式**：`buffer_unordered(28)`，结果逐条 `Msg::Probe{epoch, key, out}` 回传；当前站点排最前；刷新配置递增 `epoch` 丢弃旧批次。350 个受支持站全量约 14s，首屏 2s 内已有结果。
+- **缓存**：测速到的 `ListPage` 存入 `probe_home[key]`，切频道瞬间显示；刷新 / 加载新配置时失效。
+- **排序**（`SortMode::Latency` 默认）：`Ok(ms)` 升序 → 未测 → 失败，稳定排序；`Default` 保持配置顺序；两种模式都先应用筛选。
+- **重绘频率**：测速进行中 / 播放中 / 投屏面板打开或扫描中 → 80ms；空闲 400ms。**老设备兼容投屏中（中继未结束或已有电视连上）**：`poll_cast_relay` 额外 `request_repaint_after(300ms)`，保证转码进度 / 连接状态刷新（即使本机播放器已停）。
+
+## 7. 主题与视觉规范
+
+### 7.1 主题状态
+
+- `ThemePref`：`System`（默认）/ `Light` / `Dark`，持久化在 `native.json.theme`。
+- 系统主题由 egui 0.29 + egui-winit 托管（`WM_SETTINGCHANGE` / `ThemeChanged` 自动跟随）；每帧 `theme::set_dark(ctx.theme() == Theme::Dark)` 同步自绘调色板。
+- `Act::SetTheme` / `Act::ToggleTheme` 写偏好 → `save_native()` → `ctx.set_theme(..)` → 下一帧整窗重绘，不重启、不丢页面与播放状态。
+- `apply_visuals` 用 `set_visuals_of(Dark/Light, …)` 双写 egui 控件配色；控件圆角取 `R_CHIP`，可交互控件悬停描边用 `pal.accent` 混合并带 open 态。
+- 播放层固定暗色：`theme::PLAYER_PAL = DARK_PAL`（观影环境不随浅色主题变亮）。
+
+### 7.2 调色板（`Palette`，深色 / 浅色）
+
+| 语义 | 深色 | 浅色 |
+| --- | --- | --- |
+| `bg` / `panel` / `card` / `card_hi` | `#080A10` / `#0E121C` / `#141A28` / `#1F283C` | `#F1F3F8` / `#FDFEFF` / `#FFFFFF` / `#E8EEFB` |
+| `line` / `input_bg` | `#262F42` / `#0B0F18` | `#DFE4EE` / `#FFFFFF` |
+| `text` / `card_title` / `content` | `#EAEEF6` / `#E0E6F1` / `#C6CEDD` | `#191F2D` / `#262E3E` / `#404A5C` |
+| `dim` / `faint` | `#8E9AAF` / `#5E6A80` | `#606C81` / `#8A95A7` |
+| `accent` / `accent_deep` / `accent_soft` / `accent_text` | `#FFC640` / `#5C4412` / `#FFE29C` / `#1A1306` | `#DE8206` / `#FFECC4` / `#7C4800` / `#241804` |
+| `ring_strong` | `#FFF2CE` | `#965A00` |
+| `ok` / `warn` / `bad` | `#5ED694` / `#FFC640` / `#F36A6A` | `#14945A` / `#BC7000` / `#CE3232` |
+| `poster_bg` / `poster_fg` / `toast_bg` | `#1A2132` / `#4C5C7A` / `#222A3C` | `#E5EAF4` / `#9EABBE` / `#FFFFFF` |
+| `overlay` / `tag_bg`（半透明） | `rgba(4,5,8,140)` / `rgba(0,0,0,175)` | `rgba(228,231,238,195)` / `rgba(12,16,24,175)` |
+| `sel_bg` / `sel_fg` | `#5C4412` / `#FFE29C` | `#FFE2A0` / `#482E00` |
+
+### 7.3 形状与层次
+
+- 圆角常量：`R_PANEL = 14`（面板卡 / 引导卡）、`R_CARD = 12`（历史卡 / 内容卡）、`R_BTN = 10`（按钮 / 输入框 / 标签页 / 芯片按钮）、`R_CHIP = 8`（频道行 / 列表内小元素）；海报角标 `6`。
+- 阴影 `soft_shadow(painter, rect, radius)`：3 层黑色低透明度圆角矩形向下递增偏移，模拟柔和投影；仅用于卡片态（焦点态改用焦点环，避免「阴影 + 环」发糊）。
+- `mix(a, b, t)`：颜色线性插值，用于悬停 / 选中过渡（按钮与芯片的悬停底色、边框、文字色）。
+- 组件规范：
+  - `draw_button / draw_button_with`：`hovered` 参数参与过渡——普通按钮 `card` → 悬停 / 焦点 `card_hi`，描边 `line` → `mix(line, accent, 0.5)`，焦点再叠 2.5px `accent` 环（`expand(1.5)`）；主按钮 `accent` → 悬停 `mix(accent, white, 0.10)`，焦点用 3px `ring_strong` 环（`expand(2.0)`）；禁用态灰底灰字。
+  - `draw_chip / draw_chip_with`：圆角 `R_CHIP`，非激活 1px `line` 描边（浅色主题下白底不「消失」），悬停底色插值，激活 `accent_deep` + `accent_soft`；`tag / tag_left`（海报角标）圆角 6、`tag_bg` 底 + `tag_fg` 字。
+  - `section_head / section_title / section_title_action`：左侧 3px `accent` 竖条 + 标题（15.5–16px，500 字重视觉）、可选右侧动作（如「清空」）。
+  - `panel_box`：统一面板卡绘制（填充 + 焦点环），配合 `soft_shadow`。
+  - `draw_poster`：封面按 1:1.6136 比例绘制；有图 → 圆角裁切 + 1px 半透明描边；无图 / 加载中 → `poster_bg` 圆角块 + 细边框 + 首字母 / 占位。
+  - `draw_loading_or_err`：加载中「正在加载…（动态省略号）」；错误红字 +「重试」按钮。
+- 矢量图标（`theme::icon_*`，全部自绘 `Shape`，无外部资源）：`icon_search / icon_sun / icon_moon / icon_close / icon_play / icon_cast`。
+- 滚动条：`spacing.scroll.floating = true`、`floating_width = 7`、`bar_width = 9`、`bar_inner_margin = 4`、`bar_outer_margin = 2`（细、悬浮、不抢视觉）。
+- 手型光标：所有可点击控件经 `theme::hit` / `theme::focus_cell` 统一设置 `CursorIcon::PointingHand`。
+- toast：居中浮层，`toast_bg` 底 + `accent` 描边 + `R_BTN` 圆角，2.6s 自动消失；**播放器打开时**：窗口模式位于 `bottom - 76`（压在控制条上沿、可读），全屏模式位于 `bottom - 35`（控制条内，且 toast 显示期间强制保持控制条可见，见 §8.4）。
+
+### 7.4 窗口 / 任务栏图标（v0.3.7）
+
+- **要求**：标题栏左上角小图标（`ICON_SMALL`）、任务栏与 Alt-Tab 大图标（`ICON_BIG`）与资源管理器里 `rustbox.exe` 的图标一致（黄底白色播放三角），且 Windows DPI 下按系统尺寸档取图不缩糊。
+- **根因**：eframe / winit 建窗时未传 `.with_icon(...)` → 窗口无图标，标题栏 / 任务栏落回系统默认或由 exe 资源兜底；且 winit 在首帧后可能再次 `WM_SETICON` 覆盖为缩放过的预览图。
+- **实现（双层）**：
+  1. `gui/mod.rs::app_icon()`：`image::load_from_memory(include_bytes!("../../assets/rustbox_preview.png"))` → `to_rgba8()` → `egui::IconData { rgba, width, height }`（未预乘 RGBA）；`run()` 的 `ViewportBuilder::default()...with_icon(app_icon())`，首帧即有图标。
+  2. `win.rs::ensure_window_icon(hwnd)`：`static WINDOW_ICONS: OnceLock<(isize, isize)>` 缓存一次 `LoadImageW(GetModuleHandleW(null), 1 as *const u16 /* MAKEINTRESOURCEW(1) RT_GROUP_ICON id=1 */, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON / SM_CYSMICON), LR_DEFAULTCOLOR)` 与 `SM_CXICON / SM_CYICON` 两个系统尺寸的 `HICON`（本机 `SM_CXSMICON=32`、`SM_CXICON=64`）；`SendMessageW(hwnd, WM_GETICON, ICON_SMALL / ICON_BIG, 0)` 与缓存句柄比对，不一致才 `SendMessageW(hwnd, WM_SETICON, ICON_SMALL / ICON_BIG, h)` 并 `SetClassLongPtrW(hwnd, GCLP_HICONSM(-34) / GCLP_HICON(-14), h)`（同步窗口类句柄，模态框 / 后续窗口一致）；一致时只做只读查询（开销可忽略）。
+  3. 调用点：`gui/player.rs::bind_native` 拿到 `main_hwnd` 后先调一次；`App::update` 每帧 `#[cfg(windows)] if let Some(h) = self.main_hwnd { crate::win::ensure_window_icon(h as HWND) }`，覆盖 winit 后续的任何覆盖。
+- **实测**：见 §11 v0.3.7；`WM_GETICON` small / big 与 `GCLP_HICONSM / GCLP_HICON` 三个句柄相同；64px 大图标渲染与 `LoadImageW(0, exe, IMAGE_ICON, 64, 64, LR_LOADFROMFILE)` 逐像素一致（diff 0）；32px 小图标与从 exe 文件按 32px 加载的参考渲染存在细微像素差，但并排放大目检视觉一致。标题栏左上角与任务栏截图均为黄底白播放图标。
+
+### 7.5 标题栏主题与控件融合（v0.3.9）
+
+- **要求**：原生标题栏不再与界面割裂——切换深色主题时标题栏一起变深；进入播放界面（无论当前主题，播放层固定暗色）标题栏也变暗色；同时把顶栏搜索、设置页表单等控件融合成统一风格。
+- **标题栏（`src/win.rs::ensure_titlebar`）**：
+  - 每帧在 `App::update` 里（与 `ensure_window_icon` 同一处、拿到 `main_hwnd` 后）调用；`static LAST: Mutex<Option<(dark, cap, txt, brd)>>` 缓存上次状态，状态不变时只做一次比较、不调 DWM。
+  - 用 `DwmSetWindowAttribute`（`windows-sys` 的 `Win32_Graphics_Dwm`）设置：`DWMWA_USE_IMMERSIVE_DARK_MODE`(20；返回失败时回退旧编号 19，兼容 Win10 1809–1909) + `DWMWA_CAPTION_COLOR`(35) + `DWMWA_TEXT_COLOR`(36) + `DWMWA_BORDER_COLOR`(34)。颜色为 `COLORREF`（`0x00BBGGRR`，即 `r | g<<8 | b<<16`）。
+  - **配色**：普通页面（`self.player.is_none()`）`dark = theme::is_dark()`（「跟随系统」已由 egui 解析完毕），`caption = pal.panel`（与 egui 顶栏完全同色 → 原生标题栏 + 顶栏连成一整块，中间没有色差）、`text = pal.text`、`border = pal.line`；**播放界面**（`self.player.is_some()`）固定 `dark = true`、`caption = (0,0,0)`（与视频黑边 / 播放层纯黑底无缝）、`text = PLAYER_PAL.text`、`border = (22,27,40)`。退出播放器后下一帧自动恢复当前主题对应的标题栏；全屏时标题栏本来就不显示，调用无副作用。
+  - 三项颜色属性需要 Win11 22H2（build 22621+）；旧系统上 `DwmSetWindowAttribute` 返回错误被忽略，仍保留沉浸式深色模式开关（标题栏至少能随深浅变深 / 浅，只是底色用系统色）。
+- **控件融合**：
+  - `theme::draw_field_group(p, rect, focused)`：圆角 `R_BTN` 的输入条底框（`pal.input_bg` 填充 + 1px `pal.line` 描边，聚焦时 2px `pal.accent`）；顶栏搜索条（§4）与设置页「加载新配置」（§5.5）都用它 + `TextEdit::frame(false)` + 内嵌主按钮，按钮不再单独散落在输入框旁边。
+  - `LIGHT_PAL.input_bg` 由纯白 `255,255,255` 改为淡冷灰 `242,245,250`（深色保持 `11,15,24`）：输入条、侧栏筛选框、输入框在白色顶栏 / 卡片 / 面板上都有清晰但柔和的填充，不再出现白底白框。
+- **实测**：见 §11 v0.3.9（窗口截图采样：浅色标题栏 = 253,254,255 与顶栏同色；深色标题栏 = 14,18,28；播放界面标题栏 = 0,0,0）。
+
+## 8. 播放器
+
+`player.rs` 负责：解析（直链 / 解析器并发）→ libmpv 嵌入子窗口播放 → 进度轮询 → 换集 / 换线路 / 换解析 / 全屏 / 投屏。视频画面是独立 mpv 子 HWND（D3D11，`vo=gpu`，`hwdec=auto-safe`），**永远盖在 egui 画布之上**——所有需要盖在视频区之上的 egui 内容（全屏控制条、投屏面板、选集浮窗、toast）都必须先让视频子窗口让出对应区域或隐藏子窗口。
+
+### 8.1 控制条（窗口模式，高 92px）
+
+- 底栏底色 `rgb(7,9,15)` + 顶部 1px `line`；左侧信息区宽 `clamp(0.30 × 宽, 240, 400)`：标题（18px）+ 副标题（12.5px `dim`）：
+  - 点播：`第 k / N 集 · 剧集名 · 站点名 · 线路（via）`（手动换解析后追加 `· 解析#k`）；
+  - 直播：`直播 · 第 k / N 台 · 频道列表来自当前直播源`；
+  - 投屏中追加 `· 投屏中：设备名`。
+- 按钮（窗口：高 42、中心 `bar.top + 44`、字号 15、间隙 10、宽 `clamp(文字宽 + 30, 56, 132)`；全屏：高 34、中心 `bar.top + 46`、间隙 8、宽 `clamp(文字宽 + 22, 48, 118)`；总宽超出时等比缩放；全部按钮矩形由 `layout_player_buttons(screen, fullscreen, bar_top, list)` 统一计算，绘制与「选集」按钮悬停判定共用同一份）：
+  - 点播（v0.3.12）：`« 10秒 · 暂停/播放 · 10秒 » · 选集 X/N† · 片头 · 片尾 · 换线路* · 换解析* · 投屏/投屏中 · 全屏/退出全屏 · 退出`（`†` 仅当前线路剧集数 > 1 时出现，单集电影不出现「选集」；`X/N` = 当前第 X 集 / 共 N 集，`ep_btn_label`，>999 集只显示「选集」；`*` 仅当线路数 > 1 / 解析器数 > 0 才出现；**「片头」「片尾」始终出现**——单集电影、全屏控制条同样有，直播没有；点击把当前播放进度记为本片的片头 / 片尾偏移，已记录时显示激活态，见 §8.7）；「选集」按钮在悬停或浮窗打开时显示激活态（`hovered || ep_open`）；
+  - 直播：`上一频道 · 暂停/播放* · 下一频道 · 投屏/投屏中 · 全屏/退出全屏 · 退出`（直播暂停仅本地有效，投屏中不可用并 toast 提示）。
+- 右侧时间标签：点播 `mm:ss / mm:ss`（右上角，`bar.top + 46`），直播显示「直播」。
+- 键盘：`↑` 进入按钮条（默认焦点在播放 / 暂停按钮 `btn_idx = 1`，焦点环 2.5px），`←/→` 移动，`Enter / Space` 触发；`↓` 回到画面；`Esc` 关闭（全屏时先退全屏；选集浮窗打开时先只收起浮窗，见 §8.6）；`F` 切换全屏；点播 `←/→`（未进入按钮条时）为 ±10s；`Space` 播放 / 暂停；`PgUp / PgDn` 上一集 / 下一集（点播任何模式均可用）。
+
+### 8.2 进度条（点击 / 拖动，ADR #30）
+
+- 命中区：点播且已取到时长且 `Playing`（暂停时 `PlayStatus` 仍为 `Playing`，暂停也可拖）；轨道 `x = 22 .. right-22`、`cy = bottom - 13`，可见高 4px（悬停 / 拖动 6px）；命中区高 ~28px、左右各外扩 10px，`click_and_drag` + 手型光标，不与按钮条重叠。
+- **悬停预览（v0.3.5）**：鼠标移到进度条命中区（`hovered && can_seek`）即可预览——按 `ui.input(|i| i.pointer.hover_pos())` 算 `hover_frac = clamp((pos.x - track.left()) / track.width(), 0, 1)`；可见进度轨道随悬停变粗 4 → 6px、拖柄 5.5 → 7.5px 并出现手型光标；窗口模式在 `track.left() + track.width() * pf`（夹在 `left+32 .. right-32`）上方 `cy - 25` 画 64×24 时间气泡（`accent` 1.5px 描边 + 深底，文字 `fmt_time(pf × dur)`），与拖动共用同一个气泡；右侧时间标签 `preview_frac = drag_frac.or(hover_frac)` 同步预览 `fmt_time(f × dur) / 总时长`（全屏模式不画气泡，只靠该标签预览）。鼠标离开后预览消失、恢复当前播放时间。
+- 按下 / 拖动：`f = clamp((x - left) / w, 0, 1)`，时间标签与已播轨道即时跟随（`drag_frac`），拖柄 5.5 → 7.5px，拖柄上方 64×24 目标时间气泡（在控制条内，`cy - 25`，随拖柄移动）；松手 / 单击才发 `PlayerBtn::SeekTo(f × dur)`。即 `preview_frac = if dragging { Some(frac) } else { hover_frac }`，同一时刻只有一个预览来源（拖动优先）。
+- `seek_abs`：仅点播、`dur > 0`、`Playing`；目标夹在 `[0, dur - 0.3]`；先更新 `p.time` 再 `seek <秒> absolute`，随后由 `time-pos` 校正。
+- **老设备兼容投屏中**（`cast.active.is_some() && cast.compat && cast.relay.is_some()`）：进度条点击 / 拖动、`←/→`、`±10 秒` 不走 mpv，统一走 `cast_seek_to(app, sec)` → `App::cast_seek(sec)`：以目标位置为片源起点重建本机中继，电视从该位置重新播放（见 §8.5）。命中与拖动逻辑同上；`can_seek` 放宽为 `!casting || cast_seekable`（`cast_seekable = casting && compat && relay_status.is_some()`）。普通投屏（非兼容）仍不可拖动；`cast_seek` 返回 false（中继不在）时退回本地 mpv 绝对跳转。
+
+### 8.3 全屏播放
+
+- **状态**：`App.fullscreen: bool` + `ViewportCommand::Fullscreen(on)`；`set_fullscreen(app, ctx, on)` 统一切换并刷新 `fs_last_activity`、清 `fs_cursor`。
+- **进入 / 退出**：
+  - 播放器内：点「全屏」按钮（`PlayerBtn::Fullscreen`）或按 `F`；全屏时按钮文字变 `退出全屏`；
+  - `Esc`：全屏下**第一次只退出全屏**，再按一次才关闭播放器（`handle_keys`：`if fullscreen { set_fullscreen(false) } else { close_player }`）；
+  - 关闭播放器（`close_player`）时若在全屏，先退回窗口模式；
+  - 主界面（无播放器）按 `F` 同样切换窗口全屏；之后打开播放器沿用该全屏状态。
+- **窗口模式**：布局与 §8.1 完全一致（控制条 92px 常驻，视频区为上方剩余区域）。
+- **全屏模式**：画面铺满整屏，控制条改为 **70px 高**，并且只在「有操作」时显示：
+  - 显示条件 `show_ctrl = !playing || cast.open || ep_open || toast_visible || btn_focus || pointer_down || near_bottom || fs_last_activity < 2.8s`（`ep_open` = 选集浮窗展开中，v0.3.10；浮窗开着时控制条不自动隐藏）：
+    - `playing` = `Playing && !paused && !casting`（暂停 / 缓冲 / 出错 / 投屏中时控制条常驻）；
+    - `near_bottom`：光标位于屏幕底部 120px 内；
+    - `fs_last_activity`：最近一次「有操作」（任意按键 / 鼠标按下 / 光标位置变化）的时刻，2.8s 内视为活跃。
+  - **光标位置轮询**：全屏时鼠标可能停在 mpv 子窗口上（父窗口收不到移动事件），因此在 `draw_player` 每帧用 `win::client_cursor_pos(main_hwnd)`（`GetCursorPos` + `ScreenToClient`，物理像素）轮询，与 `fs_cursor` 不同即刷新 `fs_last_activity`。
+  - **让出 70px**：`show_ctrl` 为真时 `bar_h = 70`、视频子窗口高 = 屏高 − 70（控制条可读可点，进度条在 `bar.top + 14`、命中区 `bar.top+1 .. bar.top+30`，按钮中心 `bar.top + 46`）；为假时 `bar_h = 0`，画面恢复整屏。
+  - 全屏控制条：左侧标题（15.5px，投屏中显示 `片名 · 投屏中：设备`），右侧按钮（`h 34`，宽 `clamp(48, 118)`，间隙 8），最右时间标签 `mm:ss / mm:ss` 位于 `RIGHT_CENTER @ btns_cy`（全屏下不画拖动气泡，改由该时间标签实时显示目标时间）；底部进度条横贯全宽（`x = 24 .. right-24`）。
+- **投屏中的全屏**：视频子窗口不可见（由电视播放），全屏画面区显示居中的投屏图标 + 「正在投屏到 X」+ 提示（点「投屏中」可切换设备或断开）；控制条按 `!playing`（casting 时）常驻。
+
+### 8.4 投屏（DLNA / UPnP AVTransport）
+
+新模块 `src/dlna.rs`，只用 `std` 网络 + `regex` + `url` + `html_escape`（不新增依赖；同步阻塞 IO，放在独立线程跑，不占界面线程）。
+
+#### 协议流程
+
+1. **网卡枚举** `local_ipv4s()`（Windows：`GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER)`；返回 `ERROR_BUFFER_OVERFLOW`(111) 时按返回大小扩容重试至多 4 次）：
+   只保留 `OperStatus == 1`（已连接）且 `IfType` 非 24（回环）/ 131（隧道）的适配器，取其 IPv4 单播地址，跳过 `127.0.0.0/8` 回环与 `169.254.0.0/16` 链路本地（APIPA：蓝牙 / 未接线网卡），去重。
+   非 Windows 或枚举失败返回空 → 回退单个 `0.0.0.0:0` socket（兜底）。实测本机（Wi-Fi + VirtualBox Host-Only + WSL + VPN）枚举到 `172.16.234.21 / 172.25.0.1 / 192.168.56.1 / 192.168.3.24`，其中只有 `192.168.3.24`（Wi-Fi）能到达电视。
+2. **逐接口 SSDP 发现** `discover(timeout)`（界面用 **2600ms**）：
+   - `scan_sockets()`：为每个接口地址各建一个 `UdpSocket::bind((ip, 0))`，并在 Windows 上 `setsockopt(IPPROTO_IP, IP_MULTICAST_IF, ip)` 把**组播出口固定到该接口**（只 bind 不设出口时，Windows 仍可能按路由表把组播从虚拟网卡发出——这正是 v0.3.2 搜不到电视的根因），再 `set_nonblocking(true)`；
+   - 对**每个 socket** 各发两种 `ST` 的 `M-SEARCH`：`urn:schemas-upnp-org:device:MediaRenderer:1` 与 `upnp:rootdevice`（部分电视 / 盒子只应答其中一种），发往 `239.255.255.250:1900`，`MX: 1`、`MAN: "ssdp:discover"`、`USER-AGENT: Windows/10 UPnP/1.0 RustBox/1.0 DLNADOC/1.50`；
+   - 约 `timeout / 3` 后对全部 socket 再补发一次（防 UDP 丢包、电视应答慢）；非阻塞轮询所有 socket（每次 drain 到 `WouldBlock` + sleep 20ms）直到 deadline；
+   - 解析 `HTTP/1.x 200` 响应的 `LOCATION`（键名大小写不敏感，值仅接受 `http://`），去重后最多保留 24 个地址。
+3. **设备描述** `probe_device(location)` → `GET location`（要求 200）→ `parse_device_desc(xml, location)`：
+   - 各 `LOCATION` **并行**探测（`std::thread::scope`，单台慢不串联累加总耗时）；扫描阶段用短超时（连接 0.9s、读写 1.5s），避免个别慢设备拖长整次扫描；
+   - `device.friendlyName` → 名称、`modelName` → 型号、`UDN` → 唯一标识（均支持命名空间前缀，取首个匹配标签）；
+   - 遍历 `<service>`：取 `serviceType` 含 `AVTransport` 的服务的 `controlURL`，相对路径用 `url::Url::join` 按描述地址解析为绝对地址；
+   - 找不到 AVTransport 服务 → 该设备不作为投屏目标（例如三星电视的 RCR / dialreceiver、路由器 IGD 描述会被筛掉）；
+   - 结果按 `udn` 或 `control_url` 去重，按名称排序。
+4. **SOAP 控制** `soap_action(dev, action, args)`：`POST control_url`，头 `Content-Type: text/xml; charset="utf-8"`、`SOAPACTION: "<service>#<action>"`，
+   Body 为标准 `s:Envelope` + `u:<action>`；非 2xx 时取响应 XML 的 `errorCode / errorDescription` 拼成「设备拒绝（code desc）」。
+   - `play(dev, url, title)`（v0.3.4 起容错重写，ADR #52）：① `Stop` 清掉上一轮 `TRANSITIONING` / `PLAYING` 状态（失败忽略）→ ② `SetAVTransportURI`（失败等 250ms 重试一次）→ ③ 轮询 `GetTransportInfo` 的 `CurrentTransportState`（`transport_state`，读不到返回空串），直到状态不是 `TRANSITIONING` 或 1.2s 超时（每 120ms 查一次）→ ④ `Play`（`Speed=1`），对含 `701` / `705` 的「状态未就绪」类错误最多重试 3 次（间隔 300、550、800ms）。原因：真实三星电视 `[TV] UA65JU6800` 在旧流程（SetURI → 150ms → Play）下会停在 STOPPED 并返回 `701 Transition not available`，加 Stop / 等状态就绪后稳定成功。
+   - `transport_state(dev)`：`GetTransportInfo` 取 `CurrentTransportState`，失败或解析不到返回空串（调用方视为「未知，可继续」）。
+   - `stop(dev)`：`Stop`（`InstanceID=0`）。
+   - `didl_meta(title, url)`：`DIDL-Lite` 的 `item`，`dc:title`、`upnp:class = object.item.videoItem`、`res protocolInfo="http-get:*:<mime>:*"`；
+     `mime_of(url)` 按后缀猜：`.m3u8` → `application/vnd.apple.mpegurl`、`.flv` → `video/x-flv`、`.ts` → `video/mp2t`、`.mkv` → `video/x-matroska`，其他 `video/mp4`。
+   - `http_request_t(url, method, headers, body, connect_to, io_to)`：自实现的最小 HTTP/1.1（`Connection: close`，`Transfer-Encoding: chunked` 解码、截断的不完整块丢弃）。
+     响应**读到「头里写明的 `Content-Length` 字节」或 chunked 结束块（`0\r\n\r\n`）即收尾**，不依赖设备主动断开（不少电视的描述 / 控制响应保持 keep-alive，等断开会白等到读超时）；读超时 / 出错时用已读到的数据。
+     SOAP 控制（`http_request` 包装）用连接 1800ms、读写 3500ms；扫描阶段描述探测用连接 900ms、读写 1500ms。
+
+#### 状态机（`CastState`，`gui/mod.rs`）
+
+```
+cast: CastState {
+  open: bool, scanning: bool, devices: Vec<CastDevice>, sel: usize,
+  active: Option<CastDevice>, busy: bool, err: String,
+  scan_seq: u64, req_seq: u64,
+  // v0.3.4 老设备兼容
+  compat: bool, relay: Option<Arc<castrelay::Relay>>, relay_err: String, relay_warned: bool,
+  // v0.3.4 进度 / 自动续播
+  pos_base_ms: i64, pos_t0: Option<Instant>, relay_client: bool,
+  resume_tries: u32, resume_since: Option<Instant>, resume_at: Option<Instant>, resume_failed: bool,
+}
+```
+
+- 打开 `cast_open()`：`open = true`，清错误；`devices` 为空且未在扫描 → `cast_scan()`（后台 `discover(2600ms)` → `Msg::CastScan{seq, res}`）。
+- 结果：`CastScan` 序号不匹配丢弃；成功写 `devices` 并把 `sel` 夹在范围内。
+- **老设备兼容开关（默认不勾选 + 记住上次选择，v0.3.8）**：`compat` 初值来自 `native.cast_compat`（`NativeData`，持久化于 `native.json`；字段缺省 / 旧文件无此字段时为 `false` = 不勾选）；面板复选框点击（非 busy / 非扫描）→ `cast_toggle_compat()`：取反并写回 `native.cast_compat` + `save_native()`，所以选中与取消都会被记住、下次启动沿用上一次勾选状态。开启时投屏走下面的「§8.5 本机转码中继」。
+- **中继句柄与释放 `drop_relay()`**：`relay` 用 `Arc<Relay>` 保存（后台预热线程也克隆一份），因此不能只把 `Option` 置 `None`——必须先 `old.stop()`（停 ffmpeg、`shutdown` 在途连接、停监听）再丢弃。`reset_cast_session`、`spawn_cast_relay`、`cast_stop`、`cast_forget`、`CastRelayReady` 失败 / 过期分支、`CastPlayed` 失败分支都经 `drop_relay()` 或 `Relay` 的 Drop 释放。
+- **会话重置与异步准备（v0.3.6）**：`reset_cast_session()` 停旧中继并清 `relay_err / relay_warned / pos_base_ms / pos_t0 / relay_client`；`spawn_cast_relay(dev, title, src, ua, referer, start_ms)`（`cast_connect` 兼容模式 / `cast_play_at` / `cast_seek` / `try_resume_cast` 共用）：先 `reset_cast_session()`，`req_seq += 1`、`busy = true`，后台线程 `cast-prepare` 调 `castrelay::Relay::start_from(src, ua, referer, dev.addr, start_ms)`（内部 `ffmpeg -i` 探测最长 6 秒，**不得在界面线程调用**），成功后回 `Msg::CastRelayReady { seq, dev, title, start_ms, res: Ok(Arc<Relay>) }`，失败回 `Err(原因)`。`handle_msg` 收包：`seq != req_seq` 丢弃（Drop 停 ffmpeg）；`Ok` → `cast.relay = Some(relay)`、`pos_base_ms = start_ms.max(0)`、清 `pos_t0 / relay_client / relay_err / relay_warned`、`cast.err.clear()` → `spawn_cast_play(dev, relay.url(), title, "cast-play")`（再次 `req_seq += 1` 保持 busy）；`Err` → `busy = false`、`cast.err = "本机转码启动失败：…"` + toast（自动续播途中 `resume_tries > 0 && !resume_failed` 改排 `resume_at = now + 1.5s` 重试、不 toast）。普通投屏（`!compat`）不经探测：`cast_connect` 直接 `reset_cast_session()` + `spawn_cast_play(dev, src, title, "cast-play")`。
+- **预热再播** `spawn_cast_play(dev, target, title, name)`（`cast_connect` / `cast_play_at` / `cast_seek` / `try_resume_cast` / `CastRelayReady Ok` 共用）：`req_seq += 1`、`busy = true`，后台线程：若 `relay` 存在先 `wait_ready(1_200_000 字节, 3500ms 媒体, 25s 超时)`（拖动 / 快进 / 续播时 ffmpeg 要定位起转 5–9 秒才有首字节，电视若过早连上又收不到数据会主动断开 10053）；返回后若 `r.is_stopped()`（已被新跳转 / 断开取代）直接放弃不下发；出错回 `Err(st.err)`；否则 `dlna::play(&dev, &target, &title)`；回 `Msg::CastPlayed{seq, dev, res}`。各路径记调试日志 `wait_ready ok=.. stop=.. ms=.. produced=.. out_ms=.. err=..`。
+- 连接 `cast_connect(dev)`（**调用立即返回，不阻塞界面**）：`busy` 时忽略；取 `player.resolved`，为空 → toast「片源地址尚未解析完成，请稍候再投屏」；重置续播计数（`resume_*` 清零）、清 `err`；`compat == false` → `reset_cast_session()` + `spawn_cast_play(dev, url, title, "cast-play")`；`compat == true` → `spawn_cast_relay(dev, title, url, ua, referer, 0)`（`busy` 立刻为真，设备行显示「连接中…」；`live` / 探测 / 中继启动都在后台，完成后按上条继续）。
+  - `CastPlayed Ok` 且**不是**当前已投屏设备（首次投屏 / 换设备）：`active = Some(dev)`、关面板、`mpv.stop()`；兼容模式保留中继时长 `dur` 并把 `time = pos_base_ms/1000`（随后由 `poll_cast_relay` 持续更新为真实位置），普通模式 `time = dur = 0`；toast「已投屏到 设备名」；界面切到「投屏中」（视频子窗口隐藏、画面区投屏图标 + 提示、副标题追加 `· 投屏中：X`、按钮变「投屏中」）。
+  - `CastPlayed Ok` 且是同一设备（换集 / 换线路 / 换台同步 / 拖动 / 续播）：静默成功；兼容模式下若电视还没连上本会话（`!relay.status().client`）设 12 秒看门狗 `resume_at = now + 12s`（拖动后电视起播偏慢时重试）。
+  - `CastPlayed Err`：`drop_relay()`；若在自动续播途中（`resume_tries > 0 && !resume_failed`）不打扰用户，记 `auto_resume play_err=…` 并 1.5 秒后重试（次数用尽统一提示）；否则按旧规则写 `err`（面板开着）或 `err + toast`「投屏失败：原因」（面板已关）。
+- **投屏中操作**：
+  - 换集 / 换线路 / 换解析 / 换台 / 自动连播：`start_current`（Live 分支）与 `on_resolved` 不再本机 `load_media`，改为 `p.status = Playing` + `cast_play_remote(url, title)`（重置续播计数 → `cast_play_at(url, title, 0)`）：兼容模式 `p.time = 0` + `spawn_cast_relay(..., 0)` 后台重建中继（旧中继被 `stop` 杀旧 ffmpeg、关端口），就绪后再把新中继 URL 推给电视；普通模式 `reset_cast_session()` + `spawn_cast_play`。
+  - 暂停 / 继续：toast「投屏中由电视控制播放；在「投屏」面板可断开投屏」。
+  - **拖动进度 / 跳转**（老设备兼容模式可用；普通投屏不可拖）：进度条点击 / 拖动、`←/→`、`±10 秒` → `cast_seek(sec) -> bool`：要求 `compat && relay.is_some()` 且 `active` 存在；`start_ms = clamp(round(sec*1000), 0, dur_ms - 1000)`（`dur_ms` 取中继总时长，否则 `p.dur`）；记 `cast_seek from=.. to=..`；重置续播计数；`p.time = start_ms/1000`（界面立刻跳到位）；`spawn_cast_relay(..., start_ms)` 后台重建中继（旧中继被 `stop`，在途预热被 `is_stopped` 拦截，新端口新 token；过期的准备回包按 `req_seq` 丢弃），就绪后 `spawn_cast_play(..., "cast-play")` 预热再 `dlna::play` 新 URL（电视从目标位置起播）。返回 false 时（普通投屏 / 中继不在）调用方退回旧逻辑。
+  - 点「投屏中」：打开面板（`devices` 已缓存时不重新扫描），显示绿色状态「已投屏到：X」、该设备行高亮 + 右侧「已投屏」，底部出现「断开投屏」按钮。
+- **中继轮询** `poll_cast_relay(ctx)`（每帧 `update` 中在 `poll_player` 之后调用）：
+  - 读 `cast.relay.status()`：`err` 变化 → toast「本机转码出错：…」；`active && !client && !relay_warned && !had_client && elapsed_ms >= 10_000 && resume_tries == 0` → toast「电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」」并置 `relay_warned`（每次会话一次）。
+  - **界面时间**（`active && compat`）：`p.dur = dur_ms/1000`（`dur_ms > 0` 时）；非直播时 `p.time = clamp((start_ms + out_ms)/1000, 0, dur)`——即「本会话起点 + 已转出媒体时间」（片源真实位置）。
+  - **连接状态与自动续播**：`st.client` 上升沿（电视连上本会话）→ `relay_client = true`、`pos_t0 = Some(now)`，清零 `resume_tries / resume_since / resume_at / resume_failed`；下降沿（连上后断开）且 `active && !finished && err 为空 && had_client` → `resume_at = now + 1200ms`（`resume_since` 首次置 now）。`pos_t0` 保留到 `try_resume_cast` 算完位置（由 `reset_cast_session` 清）。
+  - 到期且 `active && !resume_failed && !busy` → `try_resume_cast()`：`target = clamp(pos_base_ms + (pos_t0.elapsed() - 300ms).max(0), pos_base_ms, min(start_ms + out_ms, dur_ms - 1000))`；`resume_tries += 1`，超过 6 次 → `resume_failed = true` + toast「投屏连接反复断开，自动重连已停止：请点「投屏中」重新连接」；否则记 `auto_resume try=.. from=.. to=..`、`p.time = target/1000`，兼容模式 `spawn_cast_relay(..., target)` 后台重建中继（失败由 `CastRelayReady Err` 按 1.5s 退避重试），普通模式 `reset_cast_session()` + `spawn_cast_play(dev, url, title, "cast-resume")`。
+  - `alive || resume_at.is_some() || busy || active` 时 `request_repaint_after(300ms)`。
+- 断开 `cast_stop()`：`active.take()` → `drop_relay()`、清 `relay_err / relay_warned / pos_base_ms / pos_t0 / relay_client / resume_*` → 后台 `dlna::stop(dev)` → `Msg::CastStopped`；toast「已断开投屏」；若播放器仍在 → `start_current` 本机从头续播当前集 / 频道。
+- 关闭播放器 `cast_forget()`（由 `close_player` 调用）：关面板、清 busy / scanning / err、`drop_relay()`、清 `relay_* / pos_* / resume_*`、递增 `scan_seq` 与 `req_seq`（作废在途回包）、若有 `active` 则后台 `Stop`。
+
+#### 投屏面板 `draw_cast_modal`
+
+- 独立前景层 `Area("rb_cast_modal")`（Foreground，居中）；**打开时隐藏视频子窗口**（mpv 子 HWND 会盖住 egui 面板），所以面板可见。
+- 整屏 `from_black_alpha(150)` 压暗遮罩，点空白处关闭。
+- 卡片：宽 `min(566, 屏宽-40)`、高 `201 + list_h`（`list_h = max(行数,1) × 48 - 4`，最多显示 6 行；v0.3.4 比 v0.3.3 多出下方 30px 的「老设备兼容」开关行，`toggle_y = list_top + list_h + 8`，按钮行 `btn_y = toggle_y + 30 + 10`），圆角 16，底 `rgb(18,22,33)`、1px 描边 + 底部 6px 投影。
+- 内容：
+  - 标题「投屏到电视 / 盒子」（18px）+ 右上角 30×30 的 × 关闭按钮（悬停显示圆形底）；
+  - 状态行：错误（`bad` 红；`cast.relay` 的 `err` 非空时优先显示「本机转码出错：…」）/ 已投屏（`ok` 绿「已投屏到：X」；中继运行中追加 ` · 本机转码 00:12 / 45:10`，见 `relay_progress`）/ 搜索中（「正在搜索局域网里的投屏设备. . .」+ 右侧「搜索中…」胶囊）/ 无设备（「未发现投屏设备，可点击「重新搜索」」）/ 发现 N 台（「发现 N 台设备，点击设备或按 Enter 连接」）；
+  - 设备列表（每行高 44、步进 48，圆角 10）：左侧 `icon_cast`（20px，`accent`）；名称（14.5px）+ `addr · model`（12px `dim`）；右侧标签：已投屏（绿色字 + 绿色描边 + 绿底）/ 连接中…（`busy`）/ 选中行（`sel`）**`accent` 2.0px 描边 + `rgb(32,43,68)` 填充**（未选中 `rgb(42,50,68)` 描边 1px；悬停未选中行描边 `rgb(62,76,108)`）；
+  - **点哪台选中哪台 + 立即反馈（v0.3.5 / v0.3.6）**：单击任意设备行 → `CastIntent::Connect(i)` 处理时**先 `app.cast.sel = i`** 再 `app.cast_connect(dev)`，处理完意图立即 `ctx.request_repaint()` 再画一帧——选中高亮、该行右侧「连接中…」与底部灰显的「连接中…」按钮**下一帧（毫秒级）就出现**。`cast_connect` 自身**不阻塞**：只更新状态并启动后台准备（见 §8.5「异步中继准备」），因此从点击到出高亮不会等片源探测。连接失败后选中项仍停在用户点的那台，可直接重试；重开面板时 `sel` 保持上次点击的设备而非归零（「连接所选」按钮与 `Enter` 也作用于同一台）。`cast_connect` 在 `busy` 时忽略新连接，但 `sel` 仍会更新为最后点击的行。
+  - **老设备兼容开关**（列表下方一行，高 30，id `("cast_compat")`，`Sense::click`）：`18×18` 方框——选中 `accent` 底 + 白色对勾，未选深底灰描边；文案「老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）」，悬停提示说明原理；点击（`!busy`）→ `CastIntent::ToggleCompat`（不改键盘焦点，键盘仍只在设备行间移动）；
+  - 底部按钮行：`重新搜索`、`断开投屏`（仅已投屏时出现，红色描边）、`连接所选`（primary，无设备 / 扫描中 / busy 时禁用）、`关闭`；
+  - 底部提示（随开关切换）：关闭 →「电视与电脑需在同一局域网，且电视能直接访问片源地址（部分有防盗链的片源无法投屏）。旧电视不支持 HLS 可勾选上方「老设备兼容」。」；开启 →「已开启老设备兼容：本机转码为 MPEG-TS 边转边播（支持 HLS / 防盗链片源）；首次使用请在 Windows 防火墙弹窗点「允许访问」。」（超出宽度截断）。
+- 键盘（面板打开时 `handle_keys` 最优先处理）：`↑/↓` 移动选中设备，`Enter` 连接所选（`!busy && !scanning`），`Esc` 关闭面板。
+
+#### 最近投屏优先与设备键（v0.3.8）
+
+- **目标**：投屏设备列表把最近投屏过的设备排在最前；开关「老设备兼容」默认不勾选并记住上一次勾选状态（后者见上条）。
+- **设备键 `cast_dev_key(dev)`**：优先 `udn:` + 小写 UDN（设备唯一标识，电视 IP 变化不影响识别）；UDN 为空时退回 `url:` + `control_url`；再为空用 `name:名称@地址`。
+- **记录 `note_cast_recent(&mut native.cast_recent, key, CAST_RECENT_CAP)`**：去重后插到最前、截断到 `CAST_RECENT_CAP = 8` 条；`cast_connect` 在确认可投屏（片源地址已解析）后调用并立即 `save_native()` 落盘，因此「发起投屏的那台」就是最近投屏设备。
+- **排序 `order_cast_devices(&mut devices, &native.cast_recent)`**：`sort_by_key` 稳定排序——在 `cast_recent` 里的设备按记录顺序（最近的在前）排前，其余设备保持扫描顺序（`dlna::discover` 先按名称排序）。在 `Msg::CastScan` 收到扫描结果后调用，也在 `cast_open` 面板再次打开时调用（上次投屏成功后设备列表还在内存中，重开即按最新记录重排）；两处都先记下当前选中设备的 `cast_dev_key`，重排后让 `sel` 跟回同一台设备（不在列表里则选第 0 个，即最近投屏的那台）。
+- **面板显示**：设备行按 `cast.devices` 的新顺序绘制；被点 / 被选中的行仍按 `sel` 下标高亮，`CastIntent::Connect(i)` 的 `i` 与重排后的列表一致；已投屏设备行的绿色「已投屏」标记随设备对象一起移动。
+- **实测**：见 §11 v0.3.8。
+
+#### 连接 / 拖动 / 续播的异步准备（v0.3.6）
+
+- **问题**：v0.3.5 及之前 `cast_target_url` 在**界面线程同步**调用 `Relay::start_from`，其内部 `probe_source` 运行 `ffmpeg -i <片源>`（最长 6 秒；本机真实 HLS 片源实测 4.3–5.6 秒）并额外起转。期间 egui 事件循环被阻塞：点设备行后 `sel` / `busy` 虽已改，但下一帧画不出来，高亮与「连接中…」迟迟不出现、鼠标悬停无反应，用户感知就是「点了没选中 + 卡顿」。同根因还影响兼容模式拖进度条（`cast_seek`）、投屏中换集（`cast_play_at`）、断线自动续播（`try_resume_cast`）。
+- **拆分**：`App` 用 `reset_cast_session()`（停旧中继 + 清 `pos_base_ms / pos_t0 / relay_client / relay_err / relay_warned`）与 `spawn_cast_relay(dev, title, src, ua, referer, start_ms)` 取代原 `cast_target_url`。`spawn_cast_relay`：`req_seq += 1`、`busy = true`，起后台线程 `cast-prepare` 执行 `Relay::start_from(...)`，结果经 `Msg::CastRelayReady { seq, dev, title, start_ms, res: Result<Arc<Relay>, String> }` 回传。
+- **回包处理**（`handle_msg`）：
+  - `seq != req_seq` → 丢弃（已被新请求 / 断开 / 关闭取代；`Relay` 的 Drop 会停掉 ffmpeg）；
+  - `Ok(relay)` → 写入 `cast.relay`、`pos_base_ms = start_ms.max(0)`、清 `pos_t0 / relay_client / relay_err / relay_warned`，随后 `spawn_cast_play(dev, relay.url(), title, "cast-play")`（后台 `wait_ready` + `dlna::play`，再递增 `req_seq` 并保持 `busy`）；
+  - `Err(e)` → `busy = false`、`cast.err = "本机转码启动失败：{e}"` + toast；若处于自动续播途中（`resume_tries > 0 && !resume_failed`）不 toast，改排 `resume_at = now + 1.5s` 退避重试（与 `CastPlayed` 失败一致，用尽 6 次统一提示）。
+- **四条路径统一**：`cast_connect`（兼容模式走 `spawn_cast_relay`；普通投屏无需探测，直接 `reset_cast_session` + `spawn_cast_play`）、`cast_play_at`（投屏中换集 / 换线）、`try_resume_cast`（断线自动续播）、`cast_seek`（兼容模式拖动 / `←/→` / ±10 秒）。`p.time` 在发起时即更新为目标位置，UI 立刻跳到位。
+- **取消与去重**：`cast_stop`（断开投屏）、`cast_forget`（关闭播放器）、新的投屏 / 拖动都会递增 `req_seq`，过期准备结果被丢弃并停掉对应 ffmpeg（拖动时多次点击只保留最后一次有效）；`busy` 期间设备行点击被忽略、底部按钮显示「连接中…」。
+- **量化**：本机真实片源（「广州风云」第 10 集）点击设备行后 **0.9 秒内**截图已见被点行黄框 +「连接中…」+ 底部灰显，且播放器时间继续走（`00:33 → 00:34`）；后台 `relay_start … start_ms=0` 在点击后 5.6 秒才出现（修复前这 5.6 秒窗口完全冻结）。兼容模式点进度条约 54.8% 处后 0.9 秒内界面时间已跳到 `25:19 / 46:10`，后台 4.3 秒后 `relay_start … start_ms=1519801`。
+
+### 8.5 老设备兼容：本机转码中继（`src/castrelay.rs`，v0.3.4）
+
+旧电视 / 盒子不支持 HLS（m3u8）、或片源带防盗链 / 只能由本机代理访问时，投屏面板勾选「老设备兼容」后，
+由本机调用 `ffmpeg.exe` 把片源**边转边封装成一段连续的 MPEG-TS 流**，再经本机 HTTP 服务分块喂给电视：
+电视的 `GET` 一连上就从第一块开始播，后续块转好即无缝接上——**不落临时文件、不整片转完再投**。
+只用标准库 + 外部 `ffmpeg.exe`（`bin/ffmpeg.exe` 由 `.gitignore` 排除，不入库）。
+
+#### 启动与策略选择（`Relay::start`）
+
+1. **找 ffmpeg** `find_ffmpeg()`：环境变量 `RUSTBOX_FFMPEG`（是文件即用）→ `rustbox.exe` 同目录 `ffmpeg.exe` / `ffmpeg\ffmpeg.exe` / `ffmpeg\bin\ffmpeg.exe` → 开发构建向上两级 `bin/ffmpeg.exe` → Windows `where ffmpeg.exe` 首个结果。找不到 → 报错「未找到 ffmpeg：请把 ffmpeg.exe 放到 rustbox.exe 同目录（bin\ffmpeg.exe），或加入 PATH 后重试」。
+2. **探测片源** `probe_source(...) -> Result<(Mode, bool, i64, Option<String>), String>`：`ffmpeg -nostdin -hide_banner -i <src>`（HTTP 源在 `-i` 前加 UA / Referer / `-rw_timeout 15000000`），最多 6 秒；`parse_probe(stderr)` 解析：
+   - 视频编码取首个非 `mjpeg` / `png` 的 Video 流；音频取首个 Audio 流；
+   - **分段流一律转码**：`Input #0, hls` / `Input #0, dash`（HLS / DASH 切片流）即使视频是 h264、音频是 aac / mp3 也走 `Mode::Transcode`。原因：切片列表中间可能插播广告（分辨率 / 帧率 / PTS 突变，带 `#EXT-X-DISCONTINUITY`），直拷原样拼接会让旧电视在广告边界处解码卡死断流（用户片源 4:58 插 1080p30 广告，实测电视 ~5 分钟断）；
+   - **直拷 `Mode::Copy`**：单一文件源（mp4 / flv / ts 等，非 hls / dash）且 h264 + aac / mp3 / 无音频（只换封装，几乎不占 CPU）；
+   - **转码 `Mode::Transcode`**：其余情况（分段流、HEVC / MPEG-4 / VC-1 视频、AC3 / DTS 音频等）；
+   - `parse_probe_fps(stderr)`：取含 `Video:` 行的 `<N> fps`（5..=120 才采用，如 `"25"`）存入 `Shared.fps`；
+   - 时长取 `Duration:`，`N/A` 或解析不到 → `live = true`、`dur_ms = 0`；探测失败 / 超时兜底 `(Transcode, true, 0, None)`。
+3. **ffmpeg 输出参数** `build_ffmpeg_args(mode, src, ua, referer, start_ms, fps)`：
+   - 公共：`-nostdin -hide_banner -loglevel error -progress pipe:2 -nostats`；输入选项（`-user_agent` / `-referer` / `-rw_timeout 15000000`，仅 http(s) 源）必须在 `-i <src>` 之前；`start_ms > 0` 时也在 `-i` 之前加 `-ss <秒.毫秒>`（拖动 / 续播从该处起转，对 HLS 输入同样生效）；结尾 `-f mpegts -muxdelay 0 -muxpreload 0 -flush_packets 1 pipe:1`（每写完一个包即吐出，边转边发；`-progress pipe:2` 的 `out_time_us/ms` 行解析为已转出媒体时间，其他 stderr 行记为 `last_log`，失败时作错误文案）；
+   - 直拷：`-c copy`；
+   - 转码：`-c:v libx264 -preset veryfast -crf 23 -maxrate 5M -bufsize 10M -pix_fmt yuv420p -profile:v high -level 4.0`；有 `fps` 时加 `-vf fps=<fps>`（恒定帧率：把插播广告的 30fps 归一为与正片一致的 25fps）；`-af asetpts=N/SR/TB`（音频按采样点重新计时，消除不连续点造成的非单调 DTS）；`-c:a aac -b:a 128k -ac 2 -ar 44100`。
+4. **中继地址**：`TcpListener::bind("0.0.0.0:0")` 取随机端口；`pick_local_ip(dev_addr)` 选电视能访问的本机 IPv4：`dlna::local_ipv4s()`（v0.3.4 改为 `pub(crate)`）中优先与电视同 `/24` 的 → 到电视的 UDP 路由出口 → 第一个非回环；URL 为 `http://<ip>:<port>/cast/<token>.ts`（token 16 位十六进制）。`status().mode` 在探测完成前为 `None`。
+
+#### 分块 / 流式与背压（无缝播放的关键）
+
+- ffmpeg 的 stdout 由读线程 `pump_output` 以 32KB 为单位持续读出、追加进共享缓冲 `st.buf`，并累加 `produced`；**不等文件转完**，第一个 `flush_packets` 出来的 TS 包即可被电视读到。
+- **双水位背压**（`Condvar` 唤醒）：无客户端时缓冲上限 `PREBUF_MAX = 2MB`（启动即预转一小段，电视 GET 一到就有数据）；有客户端时 `produced - sent ≤ AHEAD_MAX = 8MB`——电视播到哪、转码就转到哪，内存有界、也不会因转得太超前占满内存或磁盘（全程不写盘）。读线程在 `produced >= sent + limit` 时 `wait_timeout(200ms)` 等待。
+- **HTTP 服务**：`accept_loop` 非阻塞 accept，每连接独立线程 `serve_client`；请求头读到 `\r\n\r\n` 或 8KB；`parse_request_line` 取方法 + 去 query 的路径：
+  - 路径不等于 `/cast/<token>.ts` → `404`；`HEAD` → 只回头（200，`Content-Type: video/mp2t`、`transferMode.dlna.org: Streaming`、`Accept-Ranges: none`、`Cache-Control: no-cache`、`Connection: close`）；非 `GET` → `405`；
+  - `GET` → 写同一响应头后循环：`mem::take(&mut st.buf)` → `write_all` → `sent += 写出字节` → `notify_all`；转码结束且缓冲写空即收尾关闭。`set_nodelay(true)`，读超时 5s（只用于读请求头）。
+- **连接模式修复** `prepare_conn(sock)`：`set_nonblocking(false)` + `set_nodelay(true)` + 读超时 5s + **写超时不设（None）**。原因：
+  - Windows 上从非阻塞监听套接字 accept 出来的连接会继承非阻塞模式，不切回阻塞时写缓冲满会直接报 `WSAEWOULDBLOCK (10035)` 断流——真实电视表现为「连上 1 秒即断、反复重连、界面一直等待电视连接」（见测试 `nonblocking_listener_conn_is_blocking`）。
+  - 写超时不能设：电视播放器缓冲满（约 20–40 秒数据）后会**暂停读 socket**（TCP 窗口归零），这并非断线；若设了写超时，Windows 写满超时报 `10060`（且连接不可再用），中继误判电视断开——初版 v0.3.4 实测每约 30 秒写超时一次、触发重连重启，播放闪断。现在写为阻塞写，电视恢复读取即续写；需要退出阻塞写时由 `shutdown_clients` 叫醒（见下）。
+- **在途连接登记与叫醒**：客户端 `GET` 写完响应头后把克隆句柄登记进 `Shared.clients`（`(peer, TcpStream)`）；`begin_session`（换会话）与 `Relay::stop` / `Drop` 调 `shutdown_clients()` 对所有已登记连接 `shutdown(Both)`，阻塞在写上的连接线程立即返回错误退出（日志 `write_err … superseded=… stopped=true`）；连接线程退出时注销自己。`write_err` 日志现附带 `superseded=… stopped=…`，用于区分「电视真断开（10054）」与「被新会话 / 停止叫醒」。
+- **会话与世代号 `gen`**：启动时 `begin_session(shared, fresh=true, has_client=false)` 预缓冲并 `gen=1`；**首个 `GET`** 发现 `fresh && !has_client && !finished` → 接管当前缓冲（`fresh=false, has_client=true, peer=…`），电视从第一块开始收，几乎零等待；若电视中途断开（写失败）→ 置 `has_client=false, fresh=false`，后续 `GET` 走 `begin_session(shared, false, true, peer)`：`gen+1`、`shutdown` 旧连接、清空缓冲与统计、杀掉旧 ffmpeg、重新 `spawn_ffmpeg` 从头转码；旧连接线程与旧读 / 进度线程发现 `st.gen != gen` 即自行退出 / 丢弃数据（世代号保证旧线程不会污染新会话）。
+- **预热再播** `Relay::wait_ready(min_bytes, min_out_ms, timeout) -> bool`：等 `produced >= min_bytes || out_ms >= min_out_ms || finished || err 非空 || stop`（每 100ms 醒来检查 stop）；已停止返回 false。GUI 的 `spawn_cast_play` 用 `(1_200_000 字节, 3500ms 媒体, 25s)` 预热后才 `dlna::play`；返回后 `is_stopped()` 为真则放弃下发（被新的拖动 / 断开取代）。实测 `-ss` 起播首字节延迟：0s→4.9s、288s→5.9s、600s→7.4s、1385s→8.5s。
+- **拖动进度（从 `start_ms` 起转）**：`Relay::start_from(src, ua, referer, dev_addr, start_ms)` 把起点夹在 `[0, dur_ms - 1000]`（直播忽略）并写入 `Shared.start_ms`；`build_ffmpeg_args` 在 `-i` 前加 `-ss`；`status().start_ms` 回传 GUI 用来把 `out_ms` 换算成片源绝对位置。每次拖动都新建中继（新端口 / 新 token / 新 ffmpeg），旧中继 `stop`。
+- **运行状态 `Relay::status() -> Status`**：`url / mode / out_ms / dur_ms / produced / sent / client / had_client / start_ms / peer / finished / live / err / elapsed_ms`。`Relay` 被 Drop 或 `stop()`：置停止标志、`shutdown_clients`、`kill_child`（`Child::kill` + `wait`，Windows 用 `CREATE_NO_WINDOW 0x0800_0000` 不弹黑窗）、`notify_all`；进程退出不残留 ffmpeg。
+- **调试日志**：环境变量 `RUSTBOX_CAST_LOG=<文件路径>` 时，`dbg_log` 追加记录中继连接详情（请求行与主要请求头、接管 / 重开会话、`relay_start … start_ms=… fps=…`、`cast_seek from=… to=…`、`wait_ready ok=…`、`auto_resume try=… from=… to=…`、写失败错误码与已写字节、结束原因），排障用；不设置则无任何输出。
+
+#### 界面显示（`gui/player.rs` / `gui/mod.rs`）
+
+- 投屏中画面覆盖层（`relay_overlay_text`）：投屏图标 + 「正在投屏到 X」下方 14px 一行「本机封装 / 本机转码 <位置> / <总时长> · 状态」（不再重复模式词），状态依次为 `已全部发送` / `电视已连接，边转边播`（`client`）/ `转码完成，等待电视连接…` / `电视连接中断，正在自动续播…`（`had_client && !client && !finished`）/ `等待电视连接…`；出错红字「本机转码出错：…」。再下一行 12.5px `dim` 提示：正常为「老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」」；断线续播中改为「电视连接中断：正在按当前位置自动续播，请稍候…（若长时间无反应，点「投屏中」重新连接）」。非老设备兼容时保持原提示。
+- `relay_progress(r)`：直播 / 时长未知 → `<直拷|转码> · 已转 mm:ss`（绝对位置）；否则 `<直拷|转码> <位置> / <总时长>`（`fmt_ms`；位置 = `start_ms + out_ms`）。
+- 控制条副标题追加 ` · 本机<进度>`；投屏面板状态行同（见 §8.4 面板）；进度条时间（`p.time`）与总时长（`p.dur`）由 `poll_cast_relay` 按 `start_ms + out_ms` / `dur_ms` 每帧同步（拖动后立刻显示目标位置）。
+- `poll_cast_relay` 两处 toast：`err` 变化 →「本机转码出错：…」；10 秒仍无电视连上 →「电视还没连上本机转码服务：若弹出 Windows 防火墙提示请选择「允许访问」」（每次会话一次）。防火墙实测：Win11 的 `rustbox.exe` 规则仅对 Public 阻止，WLAN 为 Private 时入站默认允许，本机实测电视可直接连上中继端口；其他机器若为 Public 网络需在弹窗点允许或放行 `rustbox.exe`。
+
+### 8.6 选集浮窗（v0.3.10）
+
+- **入口**：点播底栏原来的「上一集」「下一集」两个按钮合并为一个 `PlayerBtn::Episodes` 按钮（文案 `选集 X/N`，`ep_btn_label`；`btn_list(kind, src_total, parse_total, ep_total)` 仅在 `ep_total > 1` 时放入，单集电影不出现；`PlayerBtn` 枚举删除 `PrevEp / NextEp`）。
+- **打开 / 关闭状态机**（`PlayerState` 新增 `ep_pinned / ep_hover_until / ep_hover_off / ep_reveal / ep_scroll / ep_cursor / ep_kbd`，`ep_open = ep_pinned || ep_hover_until.is_some()`）：
+  - **悬停展开**：鼠标停在「选集」按钮上、或停在已展开的浮窗上，每帧把 `ep_hover_until` 续期到 `now + EP_HOVER_GRACE`（280ms）；指针离开按钮与浮窗超过 280ms 自动收起。刚从悬停展开时 `ep_cursor = ep_idx`、`ep_reveal = true`（滚到当前集）、`ep_kbd = false`。
+  - **悬停判定用系统光标轮询**：`over_btn / over_panel` 取 `app.fs_cursor`（`win::client_cursor_pos` 每帧轮询并经 `ppp` 换算逻辑像素），**不用** `ctx.input(|i| i.pointer.latest_pos())`——画面区被 mpv 子 HWND 盖住时鼠标在视频上移动，主窗口收不到移动消息，egui 指针坐标停在旧位置，会把「已离开按钮」误判为「仍在按钮上」，导致收起后指针移开再回来无法重新展开。
+  - **点击固定 / 收起**（`ep_toggle`）：点「选集」按钮（或键盘焦点在按钮上回车）——未固定 → `ep_pinned = true`、`ep_reveal = true`、`ep_cursor = ep_idx`（悬停展开中点击则转为固定）；已固定 → 收起（清 `ep_pinned / ep_hover_until`）并置 `ep_hover_off = true` 抑制「指针仍在按钮上被悬停立刻重开」，指针离开按钮即解除抑制。
+  - **点空白关闭**：浮窗打开期间 `pointer.any_pressed()` 的按下点不在浮窗与「选集」按钮内 → `ep_close`。
+  - **Esc**：浮窗打开时 `Esc` 只收起浮窗（`ep_close`），不退出播放；再按才按原优先级（全屏先退全屏 / 关闭播放器）。
+- **浮窗几何**（纯函数 `ep_panel_geom(screen, bar_top, anchor, ep_total) -> EpPanelGeom`，单测覆盖）：宽 `min(560, 屏宽 - 32)`；水平中心对齐「选集」按钮并夹在 `[screen.left + 16, screen.right - 16 - 宽]`；底边在控制条上方 10px（`bar_top - 10`）；高 = 头部 66（`EP_HEAD_H`）+ 底部提示 40（`EP_FOOT_H`）+ 网格高（可见行数 = `min(总行数, EP_MAX_ROWS=7, 可用高度能容纳的行数)`，每行 36 + 行间 8，可用高度 `bar_top - 10 - screen.top() - 16` 且至少 200——矮窗口自动减少可见行）；网格 6 列（`EP_COLS`），chip 宽 `(网格宽 - 8×5) / 6`；`max_scroll = max(0, 全部内容高 - 可见网格高)`；`chip_rect(idx, scroll)` 给出每集 chip 矩形；`scroll_to_row(row)` 把某行滚到视野中央（夹在合法滚动范围）。测试辅助函数 `ep_move_cursor(cur, n, dx, dy, 6)`：网格内方向键移动光标（上下整行 ±6、左右 ±1，贴边夹住、末行不满贴末格）。
+- **浮窗绘制**（`draw_ep_panel`，egui `Area` id `rb_ep_panel`，`Order::Foreground`，`fixed_pos(g.panel.min)`，`movable(false)`，`set_clip_rect(screen)`，配色 `theme::PLAYER_PAL` 暗色）：
+  - 卡片：`soft_shadow(panel, 16)` + 填充 `rgb(18,22,33)` 圆角 14 + 1px 描边 `rgb(54,64,86)`。
+  - 头部：左侧标题「选集」（16px）+ `第 X / N 集`（12.5px `dim`）+ 副标题「正在播放：集名」（无集名显示「共 N 集」，按可用宽截断）；右侧两个 80×30 小按钮「上一集」「下一集」（`ep_quick_btn`：可用态 `rgb(28,34,50)` 填充 / `rgb(58,69,94)` 描边 / `pal.text`，悬停 `pal.card_hi` + `pal.accent` 描边，禁用态 `rgb(22,26,38)` / `rgb(38,45,62)` / `pal.faint`——第一集禁用「上一集」、最后一集禁用「下一集」）；头部下方 1px 分隔线 `rgb(36,43,60)`。
+  - 剧集网格：每集 chip 高 36、圆角 8、13px 居中截断；空集名显示 `第N集`；普通 `rgb(24,29,44)` 填充 / `pal.btn_text` / `rgb(42,50,68)` 描边；悬停 `pal.card_hi` + `accent` 混合描边；**当前集** `accent_deep` 填充 / `accent_soft` 字（悬停混入 0.16 `accent`）；键盘光标环（`ep_kbd` 时）2px `pal.accent`（光标停当前集时描边为 `pal.accent`）；只绘制可见行内的 chip 并用网格裁剪。
+  - 滚动条：仅 `max_scroll > 0` 时画在网格右侧（track `rgb(30,36,52)` 宽 4、thumb `rgb(86,100,136)`，高按 `grid_h² / content_h` 夹在 `[28, grid_h]`）。
+  - 底部提示：`滚轮滚动列表 · 点击剧集切换 · PgUp / PgDn 上一集 / 下一集`（不可滚动时省去「滚轮滚动列表 · 」）。
+- **交互**：
+  - 悬停：指针在网格上时滚轮（`smooth_scroll_delta.y`）上下滚动列表；点某集 chip → `EpIntent::Pick(idx)` → `ep_pick`：更新 `ep_idx / ep_cursor`、`app.detail.ep_idx`，**收起浮窗**（`ep_pinned=false`、`ep_hover_until=None`、`ep_hover_off=true`、`ep_kbd=false`）；`idx != 原 ep_idx` 才 `start_current`（点当前集只收起不重播）。
+  - 头部「上一集 / 下一集」→ `EpIntent::Prev / Next` → `ep_step(app, ±1)`（复用 `step_ep`，切集后 `ep_cursor = ep_idx`、`ep_reveal = true`；到头分别 toast「已经是第一集」「已经是最后一集」）；切集后浮窗保持展开。
+  - **键盘**：浮窗打开时（VOD 且 `ep_open`）`handle_keys` 优先处理——方向键在网格移动 `ep_cursor`（`ep_move_cursor`），置 `ep_kbd = true`（显示光标环）与 `ep_reveal = true`；`Enter` → `ep_pick(app, cur)`；`Esc` → `ep_close`；鼠标悬停到某个 chip 后 `ep_kbd` 复位（回鼠标模式）。
+  - **全局快捷键**：点播下 `PgUp / PgDn` 任何模式（浮窗开或关、全屏与否）都是上一集 / 下一集（`ep_step(app, ∓1)`）；浮窗打开时按 `PgUp / PgDn` 仍走此路径并同步 `ep_cursor / ep_reveal`。
+  - 键盘焦点移到「选集」按钮后 `Enter` 也走 `ep_toggle`（先固定展开，光标回到当前集并滚到可见）。
+  - 自动连播切集（`auto_next`）与换线路（`switch_source`）同样同步 `ep_cursor / ep_reveal`，浮窗开着时当前集与滚动跟随。
+- **与视频子窗口的关系**：浮窗展开期间视频子窗口临时隐藏（`want_visible` 加 `!ep_open`），因为 mpv 子 HWND 永远盖在 egui 之上；收起后下一帧恢复显示，播放与声音不中断。全屏时浮窗展开期间控制条不自动隐藏（`show_ctrl` 加 `ep_open`）。
+- **实测**：见 §11 v0.3.10。
+
+### 8.7 片头 / 片尾偏移标记与自动跳过（v0.3.12）
+
+> v0.3.11 曾把「片头 / 片尾秒数」作为**全局设置**放在设置页（`skip_intro / skip_outro: u32`、`views.rs::skip_row`、`Act::SetSkipIntro / SetSkipOutro`、`MAX_SKIP_SECS`）。用户指出「每部片的偏移量不同，放在设置里面不对，要放在播放界面」→ v0.3.12 把上述全局设置全部移除，改为**每部片单独记录的偏移** + 播放底栏「片头」「片尾」两个按钮：点击按钮即把当前播放进度记为偏移。
+
+- **数据**（§9）：`NativeData.skip_marks: HashMap<String, SkipMark>`，`SkipMark { intro: Option<f64>, outro: Option<f64> }`（秒，四舍五入到 0.1 秒；`skip_serializing_if = "Option::is_none"`，两项皆无时整条移除）。键 `skip_mark_key(p)` = `format!("{}|{}", p.site_key, p.detail_id)`（与观看历史同键；`detail_id` 为空则无键、不能标记）。
+- **按钮**（§8.1）：`PlayerBtn::MarkIntro`（文案「片头」）/ `PlayerBtn::MarkOutro`（文案「片尾」），`btn_list` 点播分支在「选集」之后插入（单集电影同样有）；直播没有；全屏控制条同样显示。已记录本片对应偏移时按钮显示激活态（`Snap.intro_marked / outro_marked`，与「选集」浮窗打开时同款激活色）。
+- **记录**（点按钮 → `on_btn` → `mark_intro(app)` / `mark_outro(app)`）：
+  - 守卫：投屏中（`cast.active`）→ toast「投屏中无法记录片头片尾偏移（断开投屏、在本机播放时再标记）」；非点播或非 `PlayStatus::Playing` → toast「开始播放后才能记录片头偏移 / 片尾偏移」；缺影片标识 → toast「无法记录片头偏移 / 片尾偏移（缺少影片标识）」。
+  - **片头**：`intro_mark_at(pos) -> Option<f64>`：非法 / 负数 → `None`；四舍五入到 0.1 秒，`< 1.0` 秒 → `None`（视为清除），否则 `Some(sec)`。`Some(sec)` → 写 `skip_marks[key].intro` + `save_native()` + toast「片头偏移已记录：mm:ss（本片每集自动跳过片头）」+ 置 `skip_intro_done = true`（当前位置就是片头点，本集不再回跳；只记录、不回跳，下一集 / 下次播放起生效）。`None` → 清 `intro`（两项皆空则删整条）+ `save_native()` + toast「已清除本片片头偏移」。
+  - **片尾**：`outro_mark_at(pos, dur) -> Option<Option<f64>>`：非法或 `dur <= 0`（总时长未知）→ `None`（toast「总时长未知，暂时无法记录片尾偏移」）；`tail = round((dur - max(pos, 0)).max(0) × 10) / 10`；`tail < 1.0` → `Some(None)`（已在结尾 1 秒内 = 清除）；否则 `Some(Some(tail))`。记录的是**距结尾的秒数**（各集时长不同也能用）。`Some(Some(tail))` → 写 `skip_marks[key].outro` + `save_native()` + toast「片尾偏移已记录：距结尾 mm:ss（本片每集自动跳过片尾）」+ 置 `skip_outro_done = false`（当前位置就是新的片尾点，下一次判定满足条件即自动切下一集）；`Some(None)` → 清 `outro`（两项皆空删整条）+ `save_native()` + toast「已清除本片片尾偏移」+ `skip_outro_done = true`。
+  - `fmt_mark_time(sec)`：`mm:ss`（≥1 小时 `h:mm:ss`）。
+- **判定**（纯函数 `player.rs::skip_action(pos, dur, intro: f64, intro_done, outro: f64, outro_done, has_next) -> SkipAct`，单测覆盖；v0.3.12 参数由 u32 改为 f64）：
+  - 非法输入（`dur <= 0` / `pos < 0` / NaN）→ `SkipAct::None`；
+  - **片尾优先**：`outro > 0 && !outro_done && has_next && dur > outro + 5 && pos >= dur - outro` → `SkipAct::NextEp`（最后一集 / 单集电影 `has_next = false` 不跳片尾，让其自然播完；总时长比片尾长不到 5 秒的短片也不跳）；
+  - **片头**：`intro > 0 && !intro_done && dur > intro + 5 && pos < intro` → `SkipAct::SeekTo(intro)`（跳过片头后至少还剩 5 秒正片，避免短片段被整段跳掉）。
+- **执行**（`apply_auto_skip(app)` 在 `poll_player` 每帧轮询 `time-pos / duration` 之后调用；仅在点播、`PlayStatus::Playing`、**未投屏**（`app.cast.active.is_none()`）时生效；按当前影片 `skip_mark_key` 取 `native.skip_marks` 中的 `intro / outro`（缺省 0；两项皆无则直接返回））：
+  - `SeekTo(sec)` → 置 `skip_intro_done = true` → `seek_abs(app, sec)`（复用进度条跳转路径：本机 mpv `seek absolute`）→ toast「已自动跳过片头 mm:ss」；
+  - `NextEp` → 置 `skip_outro_done = true` → `advance_next_episode(app)`（`ep_idx + 1`、同步 `detail.ep_idx` / `ep_cursor` / `ep_reveal` 后 `start_current`；与 `EndFile` 自然播完自动连播共用同一函数，历史随之更新）+ toast「已自动跳过片尾 mm:ss，播放下一集」。
+- **每集一次**：`PlayerState` 的 `skip_intro_done / skip_outro_done` 在 `start_current`（新一集 / 换线路 / 重新解析加载）复位。因此用户手动把进度条拖回片头区间不会再次被跳走（只有切集 / 重新加载才复位）；刚跳过片头时 mpv 的 `time-pos` 可能短暂仍回报旧值，`skip_intro_done` 保证不会重复 seek。
+- **实测**：见 §11 v0.3.12。
+
+## 9. 数据模型与持久化
+
+`data/native.json`（`NativeData`，全部字段带默认值，旧文件可直接读）：
+
+```jsonc
+{
+  "last_site": "cms_demo",
+  "favs": [ /* {site, id, name, pic, ...} */ ],
+  "history": [ /* {site, id, name, pic, ep_idx, src_idx, ts}，≤30，按最近观看排序 */ ],
+  "volume": 100.0,
+  "theme": "system",          // "system" | "light" | "dark"
+  "sort_latency": true,       // 是否按响应时间排序
+  "search_hist": ["长夜"],    // 最近搜索，≤8
+  "cast_compat": false,       // v0.3.4：老设备兼容（投屏时本机转码）开关，默认不勾选；每次切换立即写回，记住上一次勾选状态
+  "cast_recent": [            // v0.3.8：最近投屏过的设备键（最新在前，≤8）；投屏面板按它把最近投屏的设备排在最前
+    "udn:uuid:mock-tv-0001"
+  ],
+  "skip_marks": {             // v0.3.12：每部片单独的片头 / 片尾偏移（键 "站点键|影片 id"，与观看历史同键；没记录过的片无条目）
+    "cms_demo|12345": { "intro": 92.5, "outro": 65.0 }
+  }
+}
+```
+
+- 内存态（不落盘）：`site_probe`、`probe_home`、`probe_epoch`、`site_filter`、`site_tag`、`site_sort`、`site_labels`、`last_open`、`hover_hist`、`cast: CastState`（含 `relay` 中继句柄）、`fullscreen / fs_cursor / fs_last_activity`。
+- 历史维护：播放起播与换集时更新（同一 `(site, id)` 去重并置顶）；删除 / 清空经 `drop_history` / `Drop` 后立即 `save_native()`。
+- 最近投屏维护（v0.3.8）：`cast_connect` 记录 `cast_recent`（见 §8.4「最近投屏优先与设备键」）；`cast_compat` 由 `cast_toggle_compat` 每次勾选 / 取消立即写回。两者缺省均为空 / `false`，旧 `native.json` 可直接读。
+- 片头 / 片尾偏移（v0.3.12）：`skip_marks` 缺省为空 map（旧 `native.json` 可直接读；v0.3.11 写入的 `skip_intro / skip_outro` 字段不再识别，读取时被忽略、下次保存即丢弃）。由播放底栏「片头」「片尾」按钮经 `mark_intro / mark_outro` 写入并立即 `save_native()`：`intro` = 从片头起跳到该秒数（开播跳到此处），`outro` = 距结尾多少秒（播到「总时长 - outro」自动切下一集）；两项均为 `Option<f64>`（0.1 秒精度），为 `None` 时序列化省略，两项皆无则整条移除。
+
+## 10. 关键决策记录（ADR #19 – #69，续 v2 的 #11 – #18）
+
+- **#19 频道 = 站点，测速直接测首页**：以 `cms::home` 成功耗时作为响应时间，并发 28、单站 5s 超时，`Ok(升序) → 未测 → 失败`。
+- **#20 测速顺带缓存首页**：同一次请求复用为切频道数据；「刷新」按钮显式失效。
+- **#21 解析 `[延迟|标签] 名称` 站名**：显示名与标签分离，标签用于筛选；自报延迟不参与排序；URL 标签只展示域名。
+- **#22 主题由 egui 托管、调色板由 `Palette` 提供**：自绘颜色统一走 `theme::palette()`，egui 控件 `set_visuals_of` 双写。
+- **#23 播放器不随主题变浅**：播放层固定 `PLAYER_PAL = DARK_PAL`。
+- **#24 搜索框常驻顶栏**：取消独立搜索入口；`Route::Search` 为可返回的结果页；任意页面敲字即可开搜。
+- **#25 焦点按 `Act` 锚定**：列表重排后把焦点移回同一 `Act`（`Focus::reanchor`），且不触发滚动。
+- **#26 聚合搜索逐站流式**：`buffer_unordered(24)` + 单站 8s 超时，`SearchOne` 逐站回传、`SearchDone` 收尾。
+- **#27 测速并发 28 / 超时 5s**：350 站约 14s；未测站点排在已测之后，不阻塞先选站。
+- **#28 键盘一键直达筛选**：`Tab` 聚焦筛选框、框内 `Enter` 焦点交给第一条结果。
+- **#29 滚动只由「显式焦点变化」触发**：`Focus::reveal_next`；`reanchor` 不置滚动标志；`ensure_visible` 只在 `focused && moved && !contains` 时最小滚动。
+- **#30 进度条点击 / 拖动 = 绝对跳转**：`PlayerBtn::SeekTo` + `seek_abs`；拖动只更新 UI，松手才 seek；兼容暂停态。
+- **#31 列表滚动状态随筛选条件重置**：`id_salt` 含 `(筛选词, 标签, 排序)`。
+- **#32 搜索按序号丢弃旧回包**：`SearchState.seq` 随 `SearchOne / SearchDone` 回传，不匹配即丢。
+- **#33 投屏用 DLNA/UPnP AVTransport 自实现（零新依赖）**：`dlna.rs` 只依赖 `std` 网络 + 已有 crate（regex / url / html_escape），同步阻塞 IO 跑在独立线程，经 `Msg` 回主线程；不引入异步 UPnP 框架。
+  理由：投屏只需「发现 → SetAVTransportURI → Play → Stop」四个动作，实现约 490 行；避免为局域网控制链路引入整套 UPnP 栈。
+- **#34 投屏发现 = SSDP M-SEARCH + 描述解析取 AVTransport 控制地址**：只认 `MediaRenderer:1`；描述里找 `serviceType` 含 `AVTransport` 的 `controlURL` 并按描述地址解析相对路径；去重后按名称排序。
+- **#35 投屏的「片源地址」就是本机已解析出的播放地址**：`player.resolved` 直接交给电视（电视需能访问该地址）；因此仅在已解析出地址后可投；解析器得到的地址若非电视可达（如带本机代理 / 防盗链）则投屏失败由设备或播放端暴露。
+- **#36 投屏中本机停止解码、界面进入「投屏中」态**：`mpv.stop()` + 隐藏视频子窗口 + 居中投屏提示；换集 / 换台通过 `cast_play_remote` 同步到电视；暂停由电视控制并 toast 说明；断开 / 关闭播放器时发 `Stop`。
+- **#37 投屏面板用 egui 前景层 + 临时隐藏视频子窗口**：mpv 子 HWND 永远盖在 egui 之上，面板打开期间 `want_visible` 为假，画面区露出 egui 层（被遮罩压暗），面板得以可见；关闭面板后子窗口恢复。
+- **#38 全屏 = ViewportCommand::Fullscreen + 自绘控制条**：`App.fullscreen` 同时驱动窗口全屏与播放器布局；`close_player` 自动退全屏；`Esc` 在全屏时只退全屏。
+- **#39 全屏控制条自动隐藏 + 底部 120px 感应区 + 2.8s 活跃窗口**：全屏时画面为第一优先，控制条只在「有操作」时出现；鼠标可能停在 mpv 子窗口上（父窗口收不到移动），所以用 `GetCursorPos + ScreenToClient` 轮询光标变化作为「有操作」信号。
+- **#40 全屏控制条不能盖住视频子窗口，必须让出 70px**：子 HWND 的 Z 序问题无法靠 egui 层序解决；`show_ctrl` 时视频区高度 = 屏高 − 70，隐藏时 = 屏高（画面整屏）。同理全屏 toast 画在控制条内并强制保持控制条可见。
+- **#41 顶栏去掉时钟，右上角放外观按钮（左键切换 / 右键跟随系统）**：时钟信息价值低；深浅切换是高频需求，一键完成；左键写显式偏好（可预期），右键恢复 System 保留「跟随系统」能力，提示文案写清。
+- **#42 历史记录删除的三种入口共用一条纯函数路径**：卡片 ×（`RemoveHistory`）、清空（`ClearHistory`）、`Delete` 键（悬停卡片优先，否则焦点卡片）都走 `drop_history(site, id)` 并立即持久化。
+- **#43 精致化 = 统一圆角 / 柔和阴影 / 悬停过渡 / 矢量图标 / 调色板微调**：新增 `R_PANEL/R_CARD/R_BTN/R_CHIP` 四档圆角、`soft_shadow` 三层阴影、`mix` 悬停过渡、`section_head` 竖条标题与 6 个矢量图标；卡片用阴影、焦点用环，二者不叠加；滚动条改悬浮细条。
+- **#44 文档约定：正文永远是最新设计要求，变更过程统一进「变更记录」**：本文正文不保留「v0.3.x 改了什么」的痕迹；每轮迭代修订正文 + 末尾追加一行变更记录；旧版本文档只增不改（新版本另起 `DESIGN_V3_x.md`）。
+- **#45 投屏发现必须「逐网卡接口」发 SSDP，不能只用一个默认 socket**：多网卡机器上 `0.0.0.0:0` 的组播出口由路由表决定——实测本机（Wi-Fi 192.168.3.24 + VirtualBox + WSL + VPN）只从 VPN 虚拟网卡发出，只收到 VPN 段 1 台设备，局域网里的三星电视完全收不到。改为 `GetAdaptersAddresses` 枚举已连接的非回环 / 非隧道 IPv4 接口，每接口 `bind((ip,0))` + `IP_MULTICAST_IF` 固定组播出口、各发 M-SEARCH，收到结果合并去重；枚举为空才回退 `0.0.0.0`。
+- **#46 扫描限定在 2.6s：双 ST + 1/3 超时补发 + 并行短超时探测 + 按长度收尾**：每个 socket 发 `MediaRenderer` 与 `upnp:rootdevice` 两种 ST（覆盖只应答一种的设备）；`timeout/3` 后补发一次防丢包；所有 `LOCATION` 并行 `GET`（连接 0.9s / 读写 1.5s），单台慢不串联；HTTP 读到 `Content-Length` 或 chunked 结束块即停，不等设备断开（keep-alive 设备否则白等到 3.5s 读超时）。
+- **#47 设备描述按「带 AVTransport 服务」过滤**：同一台电视会应答多个 `LOCATION`（如三星的 `/dmr`、RCR、MainTVServer2、dialreceiver；路由器 IGD），只有描述里存在 `serviceType` 含 `AVTransport` 的设备才作为投屏目标，避免列表出现连接必败的条目；再按 `udn` 或 `control_url` 去重、按名称排序。
+- **#48 老设备兼容 = 本机 ffmpeg 边转边播中继（MPEG-TS over HTTP），而不是先转完再投**：旧电视不支持 HLS / 防盗链片源时由本机 `ffmpeg.exe` 把片源实时封装 / 转码成一段连续 MPEG-TS（`-f mpegts pipe:1 -flush_packets 1`），经本机随机端口 HTTP 服务边转边喂给电视；公用一个 `GET /cast/<token>.ts` 流，电视连上即从第一块播，后续块无缝接上。理由：整片转码耗时随片长线性增长、起播体验差，流式转封装则几乎即点即播（直拷时 CPU 占用极低）。ffmpeg 为外部可选依赖，不引入 Rust 新 crate，也不入库（`bin/` 被 `.gitignore` 忽略）。
+- **#49 「直拷优先、必要时转码」+ 双水位背压**：`ffmpeg -i` 探测片源，H.264 + AAC/MP3 走 `-c copy`（只换封装，零重编码）；其余走 libx264 `veryfast` CRF 23 / 5M 封顶 + AAC 128k 立体声。读线程把 stdout 追加进内存缓冲，无客户端时上限 `PREBUF_MAX=2MB`（预转一点保证电视 GET 一到就有数据），有客户端时 `produced - sent ≤ AHEAD_MAX=8MB` 用 `Condvar` 阻塞 ffmpeg 输出——电视播到哪转到哪，内存有界、全程不落盘。
+- **#50 中继 HTTP 会话设计：首个 GET 接管预缓冲、重连重开会话、世代号防串写**：中继启动即预转；首个 `GET` 接管 `fresh` 会话（不清缓冲、不重启 ffmpeg），保证快速起播；电视断开后再 `GET`（重连 / 拖动 / 换片）则 `begin_session`：`gen+1`、清缓冲、杀掉旧 ffmpeg 重新从头转，旧线程凭 `gen` 不匹配自行退出，不会污染新会话。响应 `Content-Type: video/mp2t` + `transferMode.dlna.org: Streaming` + `Accept-Ranges: none` + `Connection: close`，支持 `HEAD`（部分电视先 HEAD 再 GET，实测三星发 2 次 HEAD + 1 次 GET）。中继 IP 用 `dlna::local_ipv4s()` 选与电视同 /24 的地址（其次路由出口），不使用回环。
+- **#51 Windows 上必须把 accept 的连接显式切回阻塞模式**：监听套接字为非阻塞（为了停止标志轮询）；Windows 上 accept 出的连接会继承非阻塞模式，`write_all` 发送缓冲区一满就报 `WSAEWOULDBLOCK (10035)`，中继随即关连接 —— 真实三星电视表现为连 1 秒即断、连 3 次都被断、界面永远「等待电视连接…」。修复：`prepare_conn` 在每连接开头 `set_nonblocking(false)`（并设 `TCP_NODELAY`、读 5s / 写 20s 超时），随后 `write_all` 的阻塞写天然形成对 ffmpeg 读线程的背压。补回归测试 `nonblocking_listener_conn_is_blocking`（阻塞连接上未就绪的 `read` 会等满超时，非阻塞会立即返回）。
+- **#52 `dlna::play` 容错重写：Stop → SetURI（重试一次）→ 等状态脱离 TRANSITIONING（≤1.2s）→ Play（对 701 / 705 重试 3 次）**：真实三星 `[TV] UA65JU6800` 在「SetURI → 150ms → Play」下会停在上轮残留状态并返回 `701 Transition not available`（直连脚本单次 Stop → SetURI → Play 均 200）。改为先 Stop 清状态、等设备就绪后再 Play，并在播放动作上对 701 / 705 做 300 / 550 / 800ms 退避重试；失败仍返回设备 `errorCode + errorDescription`。
+- **#53 老设备兼容是投屏选项（持久化到 `native.json.cast_compat`），并带排障可观测性**：面板复选框一键开关、下次启动沿用；开启后所有投屏路径（首次投屏 / 换集同步 / 换设备）都经 `cast_target_url` 建中继，断开 / 退出 / 失败即清 `relay`（Drop 杀 ffmpeg、关端口）。界面在覆盖层 / 面板 / 控制条显示「直拷 / 转码 + 已转时长 / 总时长」与连接状态；10 秒仍无电视连接则 toast 提醒检查 Windows 防火墙；环境变量 `RUSTBOX_CAST_LOG` 可把中继连接的请求行 / 会话 / 写错误记入文件用于排障（默认关闭）。
+- **#54 HLS / DASH 分段流一律本机转码并归一帧率 / 音频时间戳（不直拷）**：用户片源（电影天堂 `dyttm3u8` → `play.dyttzyv.com/.../index.m3u8`，700 分片 / 46:10 / 5 处 `#EXT-X-DISCONTINUITY`）在 4:58 起插播 1920x1080 30fps 广告（PTS 从 1.4s 重开），随后正片 PTS 跳到 299.7s。直拷 `-c copy` 把不同参数 / PTS 突变原样拼进一条 TS，真实电视 `[TV] UA65JU6800` 解码卡死后断开（「播到快 6 分钟就断了，没有再继续转」：中继没客户端后被背压刹住）。修复：`parse_probe` 见 `Input #0, hls` / `dash` 即 `Mode::Transcode`（仅单一文件源 H.264 + AAC/MP3 保留直拷）；转码加 `-vf fps=<片源帧率>`（`parse_probe_fps` 取 Video 行 `N fps`，5..=120）与 `-af asetpts=N/SR/TB`。实测 ffmpeg 穿越不连续点：视频 1733 帧 PTS 单调、音频包增量 1023/1024/1025 无回退、输出恒 1920x800 25fps。
+- **#55 中继写不设超时：电视缓冲满后暂停读 socket 不是断线**：初版 v0.3.4 给连接设了 20s 写超时；真实电视把缓冲（约 20–40 秒数据）填满后会暂停读 HTTP（TCP 窗口归零），20 秒后 Windows 写报 `10060` 且连接不可再用，中继误判电视断开 → 每约 30 秒重连重启一次（日志 `write_err … (os error 10060) written=6.5MB chunks=5 after=26546ms`）。改为 `set_write_timeout(None)` 阻塞写；在途连接登记进 `Shared.clients`，换会话 / `stop()` 时 `shutdown_clients()` 对它们 `shutdown(Both)` 叫醒阻塞线程退出（`write_err … superseded=… stopped=true`）。实测同片源旧连接连续 114.8 秒写出 29MB 无超时，直到拖动被 `stopped=true` 叫醒。
+- **#56 预热再播 `wait_ready` + 后台下发，放弃过期下发**：`-ss` 起转（拖动 / 续播）首字节要 5–9 秒；若先 `dlna::play` 让电视来连，电视等不到数据会 10053 断开。改为 `spawn_cast_play`：`wait_ready(1.2MB 或 3.5s 媒体，25s 超时)` 后再 `dlna::play`；期间中继被新跳转 / 断开 `stop()` 则不发（`is_stopped` 检查，日志 `wait_ready ok=false stop=true`）；`busy` 互斥（进行中忽略新请求，最后一次用户操作生效）。
+- **#57 兼容模式拖动进度 = 以目标位置 `-ss` 重建中继 + 电视重新播放**：`Relay::start_from(..., start_ms)` 把 `-ss` 放在 `-i` 前；`cast_seek(sec)` 重置续播计数、`cast_target_url(..., start_ms)` 新建中继（新端口 / token）、`p.time = start_ms/1000`、`spawn_cast_play` 下发新 URL；旧中继 `stop()`，在途预热被 `is_stopped` 拦截。`seek_abs` / `seek_rel`（进度条点击拖动、`←/→`、±10 秒）与 `can_seek`（`!casting || cast_seekable`）都走此路径；普通投屏仍不可拖。拖动后 `CastPlayed Ok` 且电视 12 秒没来连 → `resume_at` 看门狗重试。
+- **#58 电视中途断开自动续播 + 界面时间改为片源真实位置**：`poll_cast_relay` 检测 `relay_client` 下降沿（`had_client && !client && !finished && err 空`）→ 1.2 秒后 `try_resume_cast`：以 `pos_base_ms + (pos_t0.elapsed() - 300ms)`（夹在 `[pos_base_ms, min(start_ms + out_ms, dur - 1000)]`）为起点重建中继并重新 `dlna::play`，最多 6 次，用尽 toast 提示手动重连；电视连上（上升沿）清零计数；`CastPlayed Err` 在续播途中静默重试（1.5s 后）。界面时间改为 `p.time = (start_ms + out_ms)/1000`、`p.dur = dur_ms/1000`（`relay_progress` 同用 `start_ms + out_ms`），控制条 / 面板 / 覆盖层显示一致，均为片源绝对位置。
+- **#59 进度条悬停即显示所在位置时间点（v0.3.5）**：鼠标只需移到进度条上（不必按下）就给出时间预览——单帧内读 `pointer.hover_pos()` 求 `hover_frac`，与拖动共用同一 `preview_frac = drag_frac.or(hover_frac)` 与同一个 64×24 时间气泡（拖动优先）；窗口模式气泡位于光标比例处、全屏模式不画气泡而由右上角时间标签 `fmt_time / 总时长` 预览。理由：拖动时才出现气泡无法回答「鼠标现在指的位置是第几分钟」；复用拖动气泡不新增绘制分支，预览与真正 seek 的映射（`clamp((x-left)/w,0,1) × dur`）完全一致，所见即所得。
+- **#60 release 改 Windows GUI 子系统 + 接管父控制台 + 失败弹窗（v0.3.5）**：双击弹黑窗的根因是 Rust 在 `x86_64-pc-windows-gnu` 上默认 `SUBSYSTEM:CONSOLE`（链接器分配控制台）。`src/main.rs` 顶层加 `#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]` → release 产物 `Subsystem = IMAGE_SUBSYSTEM_WINDOWS_GUI (2)`，双击直接进主界面；debug / test 仍为 CONSOLE（`cargo test` 输出不受影响）。为保留命令行可用性，`main()` 开头调用 `attach_parent_console()`：`GetStdHandle(STD_OUTPUT/STD_ERROR)` 无效（NULL / INVALID_HANDLE_VALUE）时 `AttachConsole(ATTACH_PARENT_PROCESS)`（双击无父控制台即失败返回，无副作用），再 `CreateFileW("CONOUT$")` + `SetStdHandle` 接上 stdout / stderr——从终端运行时 `--version` / `--web` / 日志照常打印。GUI 启动失败（`gui::run` 返回 Err）时 `fatal_box()` 用 `MessageBoxW(MB_OK|MB_ICONERROR)` 弹窗，否则无控制台会静默退出。`windows-sys` 增加 `Win32_Security`、`Win32_Storage_FileSystem`、`Win32_System_Console`。
+- **#61 用 `build.rs` 手写 `.rsrc` 资源对象内嵌 exe 图标（无 rc.exe / windres）（v0.3.5）**：工具链为 GNU 目标 + rust-lld，本机无 Windows SDK `rc.exe` / `windres`。方案：`scripts/make_icon.py`（PIL，8× 超采样）生成 `assets/rustbox.ico`——黄色竖向渐变（`#FFD640 → #FFA600`）圆角方块 + 顶部高光 + 白色播放三角，9 档尺寸（16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256，PNG 压缩条目）+ 预览图 `assets/rustbox_preview.png`；`build.rs`（`Cargo.toml` `build = "build.rs"`，仅 `target_os=windows && target_env=gnu` 生效，`cargo:rerun-if-changed=assets/rustbox.ico`）解析 ICO → 构造资源树（root → `RT_ICON(3)` 每尺寸一个 id 1..N、`RT_GROUP_ICON(14)` id 1，`GRPICONDIR` 每项 14 字节 + `planes=1`，语言 0x0409）→ 生成单节 `.rsrc` 的 x86_64 COFF 对象（`IMAGE_RESOURCE_DATA_ENTRY.OffsetToData` 写 RVA，用 4 条 `IMAGE_REL_AMD64_ADDR32NB(3)` 重定位指向 `.rsrc` 节符号；节 Characteristics `0x40000000|0x00300000|0x40`）→ 输出 `OUT_DIR/rustbox_rsrc.o` 并 `cargo:rustc-link-arg=<path>` 交给链接器。验证：PE `.rsrc` 节 0x6034 字节、`ExtractIconExW(..., -1, ...)` 返回 1 组、`Subsystem=2`；零新增 crate。
+- **#62 投屏设备列表「点哪台就选中哪台」（v0.3.5）**：设备行单击发 `CastIntent::Connect(i)`；旧实现只调 `cast_connect(devices[i])` 不写 `cast.sel`，`sel` 只在 `↑/↓` 或首次扫描后保持默认 0，于是列表高亮与「连接中…」永远停在第一行，用户点第二台时界面看起来没反应。修复：处理 `Connect(i)` 时**先 `app.cast.sel = i`** 再 `cast_connect(dev)`（`busy` 时连接被忽略但选中仍跟随点击）；同时加强选中态样式（`accent` 2.0px 描边 + `rgb(32,43,68)` 填充，悬停未选中 `rgb(62,76,108)` 描边），使「选中 / 连接中」一眼可辨。
+- **#63 投屏连接准备全部异步化：点击设备行立即反馈、界面永不因探测片源冻结（v0.3.6）**：用户反馈「投屏的列表点击之后没有马上把点击项选中，给人感觉就是卡顿的状态」。根因不是选中逻辑（v0.3.5 已先改 `sel`），而是 `cast_connect` → `cast_target_url` 在界面线程同步执行 `Relay::start_from` → `ffmpeg -i` 探测（真实 HLS 片源实测 4.3–5.6s，最长 6s）；egui 事件循环被阻塞期间点击后的下一帧画不出来，`sel` / `busy` 的变化看不见、鼠标悬停也无反应。修复：拆除同步的 `cast_target_url`，改为 `reset_cast_session()` + `spawn_cast_relay()`——后者只改状态（`req_seq += 1`、`busy = true`）并起后台线程 `cast-prepare` 做探测 / 中继启动，结果经新消息 `Msg::CastRelayReady{seq, dev, title, start_ms, res}` 回到 UI 线程再交给 `spawn_cast_play`（预热 + `dlna::play`，本身已是后台线程）；`CastIntent` 处理完立即 `ctx.request_repaint()` 保证选中高亮 /「连接中…」下一帧出现。失败路径保持原提示（`cast.err` + toast「本机转码启动失败：…」），自动续播途中失败改为 1.5s 退避重试（与原策略一致）；`req_seq` 序号保证断开 / 关闭 / 重复点击时过期回包被丢弃且对应 ffmpeg 被 `Relay::Drop` 停掉。同根因的 `cast_seek`（兼容拖进度）、`cast_play_at`（换集 / 换线）、`try_resume_cast`（自动续播）全部改走同一后台准备，`p.time` 在发起时立即更新。实测点击后 0.9s 内已显示选中 +「连接中…」且播放器时间继续走，后台 5.6s 才 `relay_start`；兼容拖进度点击后 0.9s 内时间已跳到目标位置，后台 4.3s 完成 `relay_start start_ms=1519801`。
+- **#69 片头 / 片尾偏移改为「每部片单独记录」+ 播放底栏「片头」「片尾」按钮（v0.3.12，取代 #68 的设置页全局秒数）**：用户纠正 v0.3.11「片头片尾的偏移时长放在设置里面是不对的，因为每部片的偏移量不同，要放在播放界面，增加两个按钮叫“片头”和“片尾”，点击按钮的时候，把当前播放进度记录为偏移量」。① 全局秒数是错的：不同剧集片头 / 片尾长度各不相同，改为**每部片一份** `skip_marks: HashMap<"site|id", SkipMark{intro, outro}>`（与观看历史同键，各集共用；`outro` 记「距结尾的秒数」而非绝对时间，各集时长不同也能套用），旧 `skip_intro / skip_outro` 与设置页卡片 / `Act::SetSkipIntro` / `MAX_SKIP_SECS` 全部删除；② 标记入口放在播放底栏：「片头」「片尾」两个按钮（在「选集」之后，单集电影也有，全屏同样显示），点击时取当前 `p.time` 作为偏移——「片头」= 当前位置秒数，「片尾」= `dur - pos`（总时长未知时提示无法记录），四舍五入到 0.1 秒；③ 清除语义复用「点一下就是标记」：片头在开头 1 秒内点、片尾在结尾 1 秒内点即视为清除该偏移（`intro_mark_at / outro_mark_at` 纯函数，单测覆盖）；④ 只记录不回跳：标记片头后置 `skip_intro_done = true` 让本集不再回跳（用户可能停在片头中间调整），标记片尾后置 `skip_outro_done = false` 让已到位时下一帧即自动切下一集；⑤ 按钮激活态（`Snap.intro_marked / outro_marked`）让用户一眼看出本片是否已记录；⑥ 判定 / 执行沿用 v0.3.11 的 `skip_action`（参数 u32 → f64）与 `apply_auto_skip`，改为读当前影片的 `skip_marks`。实测 20 秒测试片 + 选集测试剧：00:03 点「片头」→ toast「片头偏移已记录：00:03（本片每集自动跳过片头）」+ 按钮激活 + `native.json` 写入 `{"mockep|1": {"intro": 3.0}}`；14.47 秒点「片尾」→ `outro: 5.5`；恢复播放越过 14.5 秒自动切第 3 集并跳到 00:03（toast「已自动跳过片头 00:03」）；00:00.13 再点「片头」→ toast「已清除本片片头偏移」，重播不再跳；单集电影 / 全屏同样有这两个按钮；`cargo test --release` 69 passed。
+- **#68 自动跳过片头片尾：按「片头秒数 / 片尾秒数」固定偏移自动跳（v0.3.11；设置页全局秒数部分已被 #69 取代）**：用户要求「增加自动跳片头片尾」。① 不做逐帧 / 跨集画面比对式的片头识别（成本高且对任意片源不可靠），采用 TVBox 生态通行的固定偏移：片头 N 秒 / 片尾 M 秒，每集开播跳到 N 秒之后、播到「总时长 - M」自动切下一集；② 设置放设置页新卡片「播放 · 自动跳过片头片尾」（步进 5 秒 + 预设 30/60/90/120 秒，0 = 关闭，最大 600 秒，写 `native.json` 的 `skip_intro / skip_outro`，缺省 0 不影响既有用户）；③ 判定抽成纯函数 `skip_action`（单测覆盖守卫：短片不整段跳、最后一集 / 单集不跳片尾、每集只自动触发一次、手动拖回片头不重复跳、非法输入不动作）；④ 执行复用 `seek_abs` 与 `advance_next_episode`（与 EOF 自动连播共用，切集后选集浮窗光标 / 详情页选中集 / 观看历史同步）；⑤ `skip_intro_done / skip_outro_done` 在 `start_current` 复位，投屏中（`cast.active`）与直播不生效。实测 20 秒测试片 + 片头 5 / 片尾 5：开播即跳 5 秒并 toast「已自动跳过片头 5 秒」，之后每集约 10 秒自动切下一集（mock 日志 `/ep/1.mp4 → 2.mp4 → 3.mp4 → 4.mp4` 间隔 10–11s）、单集电影不自动切集、手动拖回 2.4 秒不再被跳走；`cargo test --release` 68 passed。
+- **#67 播放界面选集：上一集 / 下一集合并为一个「选集」入口 + 悬停浮窗 + 头部快捷按钮（v0.3.10）**：用户要求「播放界面增加选集，我的想法是把上一集和下一集都融合为一个入口，叫选集，鼠标移到选集入口时，以浮窗的形式列出选集列表，同时增加“上一集”和“下一集”两个快捷入口。如果你有更好的实现方式，可以用你的」。设计取舍：① 入口合并——点播底栏去掉 `PrevEp / NextEp` 两个按钮，变为 `PlayerBtn::Episodes`（`选集 X/N`，仅剧集数 > 1 时出现，单集电影不留空按钮）；② 打开方式——**悬停即展开**（指针在按钮或浮窗上每帧续期 `ep_hover_until = now + 280ms`，离开宽限 280ms 后收起）+ **点击固定**（`ep_toggle`：点按钮固定展开 / 收起；固定后移开鼠标不收起，便于连续切集与键盘操作）；收起后置 `ep_hover_off`，指针仍在按钮上时不会被悬停立刻重开，移开再回来恢复悬停；③ 快捷入口——用户要的「上一集 / 下一集」放在浮窗头部右侧两个 80×30 小按钮（第一集 / 最后一集自动禁用），同时点播任何模式 `PgUp / PgDn` 都能直接上 / 下一集，浮窗内方向键 + Enter 切换（键盘光标环 + 自动滚到可见）；④ 布局——浮窗是 egui `Foreground` 层 `Area`（`rb_ep_panel`），固定 6 列 × 最多 7 行 + 滚轮滚动 + 细滚动条，底边贴控制条上方 10px、水平对齐选集按钮并夹在屏幕内，纯函数 `ep_panel_geom` 算几何便于单测；展开期间临时隐藏 mpv 子窗口（子 HWND 永远盖在 egui 上），全屏时浮窗打开控制条不自动隐藏；⑤ 排障结论——悬停判定必须用每帧轮询的 `app.fs_cursor`（`win::client_cursor_pos`）换算逻辑像素，不能用 egui 的 `pointer.latest_pos()`：鼠标在视频区（mpv 子窗口）移动时父窗口收不到移动消息，egui 指针停在旧坐标，导致「收起后移开再回来」判定失效；⑥ `Esc` 优先级：浮窗打开时 `Esc` 只收起浮窗，再按才退全屏 / 关播放器；点浮窗与按钮之外的空白也收起（固定态同样收起）。实测：悬停展开、点剧集切集（`/ep/5.mp4`）、头部下一集、`PageDown`、滚轮滚动、方向键 + Enter、点击固定后移开保持、收起后不重开 / 移开重开、Esc 关浮窗不退出播放、点空白关闭、全屏 7 行浮窗与 Esc 逐级退出、单集电影无选集入口、键盘焦点进按钮条 Enter 打开浮窗；`cargo test --release` 65 passed。
+- **#66 原生标题栏跟随应用外观（含播放界面）+ 搜索 / 表单控件融合（v0.3.9）**：用户要求「标题栏改成和整体风格是一样的，比如切换成深色时也一起深色，比如切换到播放界面时，因为播放界面都是深色的，现在标题栏是浅色的，显得非常突兀。标题栏改成整体风格一致时，有些按钮、布局或表单也可以考虑融合一下」。① 不自己做无边框标题栏（需重写拖动 / 吸附 / 缩放 / 系统菜单，风险高），而是用 Windows 11 22H2+ 的 DWM 标题栏定制：`DWMWA_USE_IMMERSIVE_DARK_MODE` + `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR` / `DWMWA_BORDER_COLOR`；普通页面用调色板 `panel / text / line`（与顶栏同色无缝），播放界面（`player.is_some()`）用 `dark=true` + 纯黑 `(0,0,0)`，退出播放器恢复主题色；`ensure_titlebar` 用 `Mutex<Option<...>>` 缓存，每帧调用不产生额外 DWM 开销；旧 Windows 只有 20/19 深色开关、颜色属性失败忽略。② 融合：新增 `theme::draw_field_group`，把顶栏「搜索框 + 搜索按钮」与设置页「配置输入框 + 加载按钮」分别合并为一张圆角输入条（透明 `TextEdit::frame(false)` + 内嵌主按钮 + 整体聚焦描边），浅色 `input_bg` 改淡冷灰提升输入框在白色顶栏 / 卡片上的可辨识度。实测：浅色标题栏采样 (253,254,255) = 顶栏 `panel`，深色 (14,18,28)，播放界面 (0,0,0)，退出播放器与切换主题都实时生效无需重启；`cargo test --release` 60 passed。
+- **#65 投屏列表按最近投屏排序 + 老设备兼容默认不勾选并记住上次选择（v0.3.8）**：用户要求「投屏列表，最近投屏的排在前面」「老设备兼容，默认不勾选，同时记住上一次勾选的状态」。① 最近投屏：`NativeData.cast_recent: Vec<String>` 存设备键（`udn:` / `url:` / `name:`，最多 8 条）；`cast_connect` 发起投屏时 `note_cast_recent` 并立即 `save_native()`；扫描结果到达与面板重开时 `order_cast_devices` 稳定排序把记录内设备按最近顺序排前、其余保持扫描顺序（按名称），并用设备键把 `sel` 跟回原选中设备，避免重排后点错行；用设备键而非下标 / IP，电视换 IP 仍能识别。不新建持久化文件，沿用 `native.json` 带默认值的新字段，旧数据不受影响。② 老设备兼容：开关语义 = `native.cast_compat`，缺省 `false`（默认不勾选），每次 `cast_toggle_compat()` 取反后立即写回 `save_native()`（取消也落盘，所以「记住上一次勾选状态」包含关闭），启动时 `CastState.compat` 从 `native.cast_compat` 恢复；用户此前遗留的 `true` 属于已保存的选择，清一次或取消一次即回到不勾选。实测：默认未勾选；点「客厅电视」投屏后重开面板它排第一且 `cast_recent=["udn:uuid:mock-tv-0001"]`；勾选老设备兼容后重启仍勾选；取消后投「卧室盒子」重启面板顺序 `卧室盒子(已投屏) → 客厅电视 → XU-Home → [TV] UA65JU6800` 且不勾选；`cargo test --release` 60 passed（新增 2 项单测）。
+- **#64 窗口标题栏 / 任务栏图标与 exe 内嵌图标同源（v0.3.7）**：用户要求「任务栏的图标以及窗口左上角的图标，和exe的图标保持一致」。原先只做了 exe 的 `.rsrc` 图标资源，窗口未传 `with_icon`，且 `winit` 会在首帧后 `WM_SETICON` 写入缩放过的图标（实测未修复时 `WM_GETICON` 句柄与类句柄不同，32px 渲染是 256px 预览图缩糊版，与 exe 同尺寸参考差异巨大）。方案分两层：① `ViewportBuilder::with_icon(app_icon())`（`assets/rustbox_preview.png` → RGBA `IconData`）保证首帧即有正确图标、不闪默认图标；② `win::ensure_window_icon(hwnd)` 在 `bind_native` 与 `App::update` 每帧校验——`LoadImageW(GetModuleHandleW(null), MAKEINTRESOURCEW(1), IMAGE_ICON, SM_CXSMICON / SM_CXICON, LR_DEFAULTCOLOR)` 直接从 exe 自身的 `RT_GROUP_ICON` id 1 按系统尺寸取档（不再自行缩放），句柄不一致才 `WM_SETICON`（`ICON_SMALL` / `ICON_BIG`）并用 `SetClassLongPtrW(GCLP_HICONSM / GCLP_HICON)` 同步类图标；一致时纯只读查询。选「每帧 ensure」而非只设一次：实测只设一次会被 winit 后续覆盖回缩放图，每帧比对开销可忽略且幂等。实测修正后 `WM_GETICON small = big = class` 句柄一致、64px 与 exe 同尺寸参考逐像素相同（diff 0）、图标组数 1、标题栏 / 任务栏截图为黄底白播放图标。为何 `LoadImageW` 用 `GetModuleHandleW(null)`：取当前进程 exe 自身模块而非 dll，保证与资源管理器显示的 exe 图标是同一份资源；图标资源只嵌在 `target_os=windows && target_env=gnu` 的 release 构建里，测试 / 非 Windows 构建 `ensure_window_icon` 不编译（`#[cfg(windows)]` 调用点）。
+
+## 11. 测试
+
+- 单元测试（`cargo test --release`，**69 项全部通过**；另有 1 项 `#[ignore]` 的真实局域网手动验证 `manual_lan_discover`，用 `cargo test --release manual_lan_discover -- --ignored --nocapture` 运行）：
+  - `gui::theme::tests`：焦点几何导航（顶栏 ↔ 内容、侧栏 ↔ 内容、落地辅助 `skip_tabs/focus_act/reanchor`）、`reveal_only_on_explicit_focus_changes`、`ThemePref` 序列化、`mix_blends_between_colors`、调色板亮度 / 对比自检等（沿用 v3.1 并补 mix）。
+  - `gui::sites::tests`：站名解析、标签统计、URL 标签清洗、`channel_order`（延迟 / 默认 / 文本 / 标签 / 组合）。
+  - `dlna::tests`（10 项）：`parse_device_desc_finds_avtransport_and_resolves_relative_url`、`parse_device_desc_without_avtransport_is_none`、`absolute_control_url_is_kept`、`parse_search_response_reads_location_case_insensitively`、`msearch_targets_media_renderer`、`mime_and_didl_meta`、`chunked_body_is_decoded`、`parse_samsung_tv_description`（真实三星电视描述：命名空间前缀 + AVTransport 排在第三 + 站内绝对路径）、`http_request_stops_at_content_length_without_waiting_for_close`（keep-alive 设备读满正文 <1s 返回）、`local_ipv4s_are_usable_addresses`（不含回环 / 链路本地、不重复、`scan_sockets()` 非空）。
+  - `castrelay::tests`（12 项，v0.3.4）：`parse_probe_hls_is_transcoded_to_normalize_discontinuities`（HLS 分段流即使 H.264+AAC 也转码）、`parse_probe_fps_extracts_video_rate`、`parse_probe_other_codecs_transcode`、`parse_probe_live_without_duration`、`ffmpeg_args_put_input_options_before_i`（UA / Referer / 超时 / `-ss` 位于 `-i` 之前；转码带 `-vf fps=25` 与 `-af asetpts=N/SR/TB`；直拷无滤镜）、`progress_line_parsing`（`out_time_us/ms` → 毫秒，N/A 忽略）、`request_line_parsing`（方法大写、去 query）、`local_ip_prefers_same_subnet`、`same_subnet24_checks_first_three_octets`、`nonblocking_listener_conn_is_blocking`（回归：非阻塞监听 accept 的连接经 `prepare_conn` 切回阻塞且写超时为 None，否则慢客户端下写报 10035 / 缓冲满被误判断流）、`relay_streams_progressively_with_real_ffmpeg`（真实 ffmpeg：生成 12s HLS → 中继选 `Mode::Transcode` → HTTP GET 边读边验 TS 0x47 同步字节 ≥99%、分 ≥5 次到达、`finished`、`out_ms > 8000`）、`relay_transcodes_incompatible_source_with_real_ffmpeg`（真实 ffmpeg：MPEG-4 Part 2 源自动选 `Mode::Transcode` → libx264/AAC 输出可读 TS 至片尾）、`relay_starts_from_offset_with_real_ffmpeg`（真实 ffmpeg：`start_ms > 0` 经 `-ss` 起转、状态 `start_ms` 正确且输出为片源中段）。真实 ffmpeg 测试在 `bin/ffmpeg.exe` 不存在时自动跳过。
+  - `gui::mod::tests`：`drop_history_removes_only_matching_item`（按 `(site, id)` 同时匹配才删除，其余保留顺序）；`cast_recent_moves_to_front_dedupes_and_caps`（最近投屏记录：已存在则移到最前、不重复、空键忽略、超 8 条只留最近 8 条）；`cast_devices_sorted_recent_first_then_scan_order`（设备列表按最近投屏记录重排：记录内按最近顺序排前、其余保持扫描顺序；无 UDN 回退控制地址；空记录顺序不变）。
+  - `gui::player::tests`（9 项）：v0.3.10 的 5 项——`ep_panel_anchors_above_bar_and_clamps_inside_screen`（浮窗底边贴控制条上方 10px、水平锚定选集按钮并夹在屏幕内）、`ep_panel_scrolls_only_when_rows_overflow`（剧集超过 7 行才出现滚动，滚动范围 = 内容高 - 可见网格高）、`ep_cursor_moves_in_grid_and_clamps`（6 列网格方向键移动：左右 ±1、上下 ±6、边界与末行不满夹住）、`ep_button_label_shows_progress_and_caps_width`（`选集 3/24` 文案，>999 集只显示「选集」）、`vod_button_list_merges_prev_next_into_episodes`（点播按钮列表把上一集 / 下一集合并为单个「选集」，单集时不出现；「片头」「片尾」紧跟「选集」之后、单集电影也有；直播列表不含，v0.3.12 扩展）；v0.3.11 的 3 项——`skip_action_skips_intro_only_once_per_episode`（片头内跳到片头后、已跳过不再跳、片头 0 / 短片（总长 ≤ 片头 + 5 秒）/ 非法时长不跳）、`skip_action_jumps_outro_only_with_next_episode`（到「总长 - 片尾」切下一集、未到不跳、最后一集无下一集不跳、已跳过不重复、片尾 0 / 短片不跳）、`skip_action_handles_intro_and_outro_together`（片头 + 片尾同时开启、片尾条件优先；v0.3.12 起追加由 `intro_mark_at / outro_mark_at` 生成的标记驱动判定）；v0.3.12 新增的 1 项——`intro_and_outro_marks_from_playback_position`（`intro_mark_at`：非法 / 负数 → `None`、0.9 秒 → 清除、1.0 秒起记录并四舍五入到 0.1 秒；`outro_mark_at`：总时长未知 → `None`、末尾 1 秒内 → 清除、`dur - pos` 四舍五入到 0.1 秒、pos 超出 dur 夹到 0）。
+- `--web` 回归：`scripts/e2e_check.py 19527 18601` → **passed=67 failed=0**（当前构建重跑）。
+- 原生 GUI 实测（`--data-dir .tools/v32data`，mock 3 站 + 本地直播源 + `.tools/cast_mock.py` 假 DLNA 设备 + 真实局域网三星电视）：
+  - 顶栏：无时钟，右上角月牙 / 太阳；左键切换 `dark ↔ light` 并写入 `native.json`；右键 → `theme = "system"` + toast「外观已设为跟随系统」；
+  - 继续观看：点卡片 × 删 1 条 → 剩 2 条 + toast；悬停卡片按 `Delete` → 剩 1 条；点「清空」→ 历史为空 + 空态；每步核对 `native.json` 立即落盘；
+  - 全屏：点「全屏」→ 窗口变 2880×1920 全屏、控制条 70px 显示于底部、按钮变「退出全屏」；光标移到画面中静止 3.4s → 控制条隐藏、画面铺满；移动鼠标 → 控制条重新出现；`Esc` → 回到 1280×720 窗口播放器（仍在播放，按钮变回「全屏」）；
+  - 投屏：点「投屏」→ 面板先显示「正在搜索…」→ 2.6s 后列出「卧室盒子 / 客厅电视」（地址 · 型号）；鼠标点「连接所选」或 `↓ + Enter` 连接 → `cast_mock.log` 记录到 `POST /avt2`（或 `/avt1`）`SetAVTransportURI`（`CurrentURI` = `https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8`，`CurrentURIMetaData` 含 `dc:title` 与 `application/vnd.apple.mpegurl`）及 `Play`；界面切换为「正在投屏到 卧室盒子」+ toast「已投屏到 卧室盒子」+ 按钮「投屏中」+ 副标题 `· 投屏中：…`；
+  - 投屏中：点「下一集」→ `2 / 2 集 · 第2集` 且 mock 日志新增一次 `SetAVTransportURI + Play`；点「投屏中」→ 面板显示「已投屏到：卧室盒子」、设备行绿色高亮 +「已投屏」、底部出现「断开投屏」；点「断开投屏」→ 日志 `Stop`、toast「已断开投屏」、关闭面板后本机从 00:00 继续播放；点「退出」→ 日志 `Stop`、回详情页、历史保存为第 2 集；
+  - 直播投屏：直播播放中点「投屏」→ `Enter` 连接 → 日志 `SetAVTransportURI`（直播 m3u8）+ `Play`，点「暂停」→ toast「投屏中由电视控制播放；在「投屏」面板可断开投屏」；退出 → `Stop`；
+  - 界面巡检（浅色 / 深色）：首页、详情、收藏夹、搜索、直播、设置、播放器（窗口 / 全屏）逐页截图；确认无时钟、右上角外观图标随主题切换、卡片阴影 / 圆角 / 悬停反馈正常；`--version` → `rustbox 0.3.3`。
+  - **v0.3.3 投屏发现（真实局域网）**：`cargo test --release manual_lan_discover -- --ignored --nocapture` → `local_ipv4s = [172.16.234.21, 172.25.0.1, 192.168.56.1, 192.168.3.24]`，发现 2 台：`XU-Home`（172.16.234.1:2869 · Windows Digital Media Renderer）与 `[TV] UA65JU6800`（192.168.3.23:9197 · UA65JU6800 · control `http://192.168.3.23:9197/upnp/control/AVTransport1`），耗时 2.78s；
+    GUI 点「投屏」→ 面板「发现 2 台设备」列出上述两台；点「重新搜索」→ 发现 4 台（另有 mock 的 卧室盒子 / 客厅电视 `127.0.0.1:18611`），`cast_mock.log` 记录 `M-SEARCH from ('192.168.3.24', …)` 证明按 WLAN 接口发出；点真实电视行 → toast「已投屏到 [TV] UA65JU6800」、按钮变「投屏中」、副标题 `· 投屏中：…`；点「投屏中」→ 面板「已投屏到：[TV] UA65JU6800」+ 该行绿底「已投屏」+ 底部「断开投屏」；点「断开投屏」→ toast「已断开投屏」、本机续播。
+  - 对照（修复前）：同一台机器旧算法只用一个 `0.0.0.0:0` socket，只收到 VPN 段的 `XU-Home`，局域网三星电视 0 条（排查脚本实测：`0.0.0.0` socket 收 1 条，绑定 WLAN 地址的 socket 收 5 条含三星 `/dmr`）。
+- **v0.3.4 老设备兼容投屏（真实旧电视 `[TV] UA65JU6800` 实测，`--data-dir .tools/v34data`，mock apple HLS 站 `http://127.0.0.1:18601`，`RUSTBOX_CAST_LOG=.tools/cast_dbg.log`）**：
+  - 播放 Apple HLS 测试片（`x36xhzz`，10:34，H.264/AAC）→ 点「投屏」→ 面板出现设备列表与复选项「老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）」，底部提示随开关切换；勾选后 `native.json` 写入 `"cast_compat": true`，重启沿用；
+  - 点 `[TV] UA65JU6800` → `dlna::play` 的 Stop → SetURI → 等状态 → Play 成功（**不再返回 701**），toast「已投屏到 [TV] UA65JU6800」，覆盖层「正在投屏到 [TV] UA65JU6800 / 本机封装 直拷 00:00 / 10:34 · 电视已连接，边转边播」；`ffmpeg.exe` 随投屏启动、断开即退出；
+  - 调试日志：电视先发 2 次 `HEAD /cast/<token>.ts`（`getcontentFeatures.dlna.org: 1`）再发 `GET`（`transferMode.dlna.org: Streaming`）；首个 GET 接管预缓冲会话后持续写出（一次连续投屏写入 82.6MB / 297 块 / 91.6s，无中途断流）；`netstat` 可见 `192.168.3.24:<中继端口> ↔ 192.168.3.23:<临时端口> ESTABLISHED`；
+  - 电视端只读查询 `GetTransportInfo / GetPositionInfo`：投屏后 `state=PLAYING`、`position 0:00:00 → 0:00:16.267 → 0:01:12.322`（持续播放 1 分 12 秒，位置随墙钟推进），`TrackURI` 为 `http://192.168.3.24:<端口>/cast/<token>.ts`；
+  - 点「投屏中」→ 面板状态行「已投屏到：[TV] UA65JU6800 · 本机直拷 01:23 / 10:34」、设备行「已投屏」→ 点「断开投屏」：toast「已断开投屏」、`ffmpeg.exe` 退出、电视 `GetTransportInfo` 变为 `STOPPED`、本机继续播放；控制条副标题与覆盖层随状态刷新；
+  - 排障记录：① 初始版本电视连上中继 1.2 秒即断、连 3 次都断（日志 `write_err=os error 10035`）→ 定位为 Windows accept 继承非阻塞模式，加 `prepare_conn` 修复后一次成功；② 修复前 `dlna::play` 旧流程两次返回 701 → 重写后成功；③ 本机 WLAN 为 Private 网络、`rustbox.exe` 无阻止规则，未弹防火墙提示即可入站；
+  - **v0.3.4 修订（断流 / 拖动，真实旧电视 `[TV] UA65JU6800`，片源「广州风云」第 10 集 `dyttm3u8` 线路 46:10，`--data-dir .tools/v35data`，`RUSTBOX_CAST_LOG=.tools/cast_dbg6.log`）**：
+    - 片源分析：HLS 692 分片、5 处 `#EXT-X-DISCONTINUITY`（0s / 298.32s / 317.39s / 1515.39s / 1532.85s）；74–78 分片（298–317s）是插播广告：正片 1920x800 25fps ~1–2Mbps，广告 1920x1080 30fps 2.7–3.1Mbps 且 PTS 重开、正片 PTS 跳至 299.7s。旧实现直拷 → 电视在 ~4:58–5:03 卡死断开（用户「播到快 6 分钟就断了」）。
+    - 修复后投屏（`start_ms=0`、`mode=Transcode`、`fps=Some("25")`）：`wait_ready ok=true ms=4930 out_ms=4899` → 电视 `GET` 后 `PLAYING` 连续 122 秒（pos 0:00:06 → 0:01:40 → 0:02:02）无 `write_err`、无重连；初版 v0.3.4 同场景每 26–34 秒 `write_err … (os error 10060)` 重连一次。
+    - 拖动进度：点进度条约 10.4% 处 → 日志 `cast_seek from=0ms to=289166ms` → `relay_start … start_ms=289166` → `wait_ready ok=true ms=7832 out_ms=9055` → 电视 `GET` 新 URL `PLAYING`；60 秒后电视 `pos=0:01:17`（片源位置 ≈ 06:06），已跨过 298.32s / 317.39s 两处不连续点持续播放、无 `write_err` / `auto_resume`；旧连接被 `shutdown_clients` 叫醒（`write_err … (os error 10054) written=29045116 chunks=10 after=114853ms superseded=false stopped=true`），不再有 20 秒写超时。界面显示「本机转码 <位置> / 46:10 · 电视已连接，边转边播」/ 右下角时间同步为片源位置。
+    - 其它：自动续播在初版测试中触发并成功恢复过（`auto_resume try=1..2` → 电视重新 `PLAYING`）；本次修复后不再需要（不再误判断线）。
+  - 回归：`cargo test --release` → **58 passed / 0 failed / 1 ignored**；`--web` e2e → **passed=67 failed=0**；`--version` → `rustbox 0.3.4`。
+- **v0.3.6 投屏点击即时反馈 / 异步准备（原生 GUI 实测，`--data-dir .tools/v35data`，`RUSTBOX_CAST_LOG=.tools/cast_dbg8.log`，mock DLNA `.tools/cast_mock.py 18611`，`MOCK_DELAY=2`）**：
+  - 点设备行即时选中：打开投屏面板（4 台设备，老设备兼容已开）→ 单击第 3 行「卧室盒子」，**0.9 秒**后截图：第 3 行黄框 + 深蓝填充 +「连接中…」、底部按钮灰显「连接中…」（`.tools/w6_imm.png`），播放器时间 `00:33 → 00:34` 正常推进；1 秒后再截图仍保持选中并可悬停（`.tools/w7_hover.png`）。日志：点击后约 5.6 秒后台才 `relay_start … start_ms=0`（修复前这 5.6 秒界面冻结），随后 `wait_ready ok=true ms=5272`，mock 依次收到 `Stop / SetAVTransportURI / GetTransportInfo / Play`（`POST /avt2` ×4）→ 「正在投屏到 卧室盒子」（`.tools/w8_connected.png`）；
+  - 兼容投屏中拖进度不卡：点进度条约 54.8% 处 → `cast_seek to=1519801ms`，0.9 秒后界面时间已为 `25:19 / 46:10`（`.tools/w9_seek_imm.png`）；后台 4.3 秒后 `relay_start … start_ms=1519801`，`wait_ready ok=true` 后重新向 mock 下发 4 条 `POST /avt2`，覆盖层「本机转码 25:30 / 46:10」（`.tools/w11_seek_done.png`）；
+  - 断开 / 普通投屏：「投屏中」→ 面板「已投屏到：卧室盒子 · 本机转码 25:19 / 46:10」→「断开投屏」→ toast + mock `Stop` + 本机从 00:00 续播、选中保持（`.tools/w13_stopped.png`）；取消勾选老设备兼容 → 单击第 4 行「客厅电视」→ 立刻黄框 +「连接中…」（`.tools/w15_plain_imm.png`）→ 约 8 秒后「正在投屏到 客厅电视」（4 条 `POST /avt1`，`.tools/w16_plain_done.png`）；
+  - 回归：`cargo test --release` → **58 passed / 0 failed / 1 ignored**；`--version` → `rustbox 0.3.6`。
+- **v0.3.5 进度条悬停 / GUI 子系统 / 图标 / 投屏列表选中（原生 GUI 实测，`--data-dir .tools/v35data`，`RUSTBOX_CAST_LOG=.tools/cast_dbg7.log`，mock DLNA `.tools/cast_mock.py 18611`，`MOCK_DELAY=2` 模拟慢电视）**：
+  - 进度条悬停：播放「广州风云」第 10 集（46:10）窗口模式，鼠标移到进度条左段 `(300, 707)` → 气泡显示「10:24」、右上角标签 `10:24 / 46:10`（`.tools/v4.png`）；移到右段 `(900, 708)` → 气泡「32:49」、标签 `32:49 / 46:10`（`.tools/v5.png`）；鼠标在条上时轨道变粗、拖柄放大；
+  - 双击不弹黑窗 + 终端输出：release 产物 PE 头 `Subsystem = 2 (WINDOWS_GUI)`、含 `.rsrc` 节 0x6034 字节、`ExtractIconExW` 图标组数 = 1；从 Git Bash 启动 `./target/release/rustbox.exe --version` 打印 `rustbox 0.3.5`（`attach_parent_console` 生效）；`assets/rustbox_preview.png` 为黄色圆角方块 + 白色播放三角；
+  - 投屏列表选中（4 台设备：`XU-Home` / `[TV] UA65JU6800` / `卧室盒子`(mock) / `客厅电视`(mock)）：打开面板默认高亮第 1 行（`XU-Home`，黄框）→ 单击第 3 行「卧室盒子」→ 连接成功，覆盖层「正在投屏到 卧室盒子」，`cast_mock.log` 收到 `POST /avt2`（`.tools/v10_cast_now.png`）；点「投屏中」重开面板 → 第 3 行保持绿色「已投屏」，状态行「已投屏到：卧室盒子 · 本机转码 00:19 / 46:10」（`.tools/v13_modal_cast.png`，选中项不再归零到第一行）→ 单击第 4 行「客厅电视」立即截图：第 4 行 `accent` 2px 描边 + 深蓝填充 + 右侧「连接中…」、底部按钮变灰「连接中…」，第 3 行同时保留「已投屏」绿标（`.tools/v15_connecting2.png`）→ 约 8 秒后切换成功「正在投屏到 客厅电视」，`cast_mock.log` 新增 4 条 `POST /avt1`（`.tools/v16_cast_ok.png`）；
+  - 回归：`cargo test --release` → **58 passed / 0 failed / 1 ignored**；`--version` → `rustbox 0.3.5`。
+- **v0.3.7 窗口 / 任务栏图标与 exe 同源（原生 GUI 实测，`--data-dir .tools/v35data`，工具 `.tools/icon_check.py <pid> <exe>`）**：
+  - 修复前（仅 `with_icon` 预览图）：`WM_GETICON small=0x522a0dc3 big=0x72470bf9`，与类句柄不同；32px 渲染为 256px 预览图的缩糊版（`diff_s 3706` / `diff_b 2951`）。
+  - 修复后（每帧 `ensure_window_icon`）：`WM_GETICON small=big=class` 三个句柄相同（实测 small/big 均为 `0x2dd916d9` / `0x22cf0225` 对类句柄一致）；`LoadImageW` 从 exe `RT_GROUP_ICON` id 1 取档：`SM_CXSMICON 32 SM_CXICON 64`；`big(64) == exe icon(64): True`（`diff_b 0`，opaque 3653 = 3653）；`small(32)` 与从 exe 文件按 32px 加载的参考渲染存在细微像素差（`diff_s 3860`，opaque 1808 vs 1832），但并排 4 倍放大目检视觉一致（`.tools/ic_compare2.png`：exe 32 / 窗口 32 / exe 64 / 窗口 64）。图标资源本身含 9 档（16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256）。
+  - 标题栏左上角截图 `.tools/titlebar.png` 与任务栏截图 `.tools/taskbar.png`：均为黄底白色圆角播放图标，与资源管理器 exe 图标一致。`--version` → `rustbox 0.3.7`。
+  - 回归：`cargo test --release` → **58 passed / 0 failed / 1 ignored**。
+- **v0.3.12 片头 / 片尾偏移标记（原生 GUI 实测，`--data-dir .tools/v312data`（新数据目录，空历史），`.tools/ep_mock.py 18641`：60 集「选集测试剧」+ 1 集「单集电影」，20 秒彩条测试片）**：
+  - 设置页只剩 当前配置 / 外观 / 加载新配置 / 频道列表 / 页脚（`RustBox v0.3.12`），v0.3.11 的「播放 · 自动跳过片头片尾」卡片已消失（`.tools/v312_settings.png`）；
+  - 播放「选集测试剧」第 1 集：控制条为 `« 10 秒 · 暂停 · 10 秒 » · 选集 1/60 · 片头 · 片尾 · 投屏 · 全屏 · 退出`（`.tools/v312_play1.png`）；没有全局设置时起播不跳片头；
+  - 暂停并拖到 `00:00:03.000` 点「片头」→ toast「片头偏移已记录：00:03（本片每集自动跳过片头）」，按钮变激活态，`native.json` 立即写入 `"skip_marks": {"mockep|1": {"intro": 3.0}}`（`.tools/v312_mark_intro.png`）；
+  - 拖到 `00:00:14.467` 点「片尾」→ toast「片尾偏移已记录：距结尾 00:05（本片每集自动跳过片尾）」，`skip_marks` 变为 `{"intro": 3.0, "outro": 5.5}`（`.tools/v312_mark_outro.png`）；
+  - 恢复播放：越过 14.5 秒自动切下一集（mock 日志 `12:31:11 GET /ep/3.mp4`），第 3 集起播自动跳到 00:03 并 toast「已自动跳过片头 00:03」（`.tools/v312_auto_next.png`：3 / 60 集 · 00:05 / 00:20）；
+  - 清除：第 4 集暂停在 `00:00:00.133` 点「片头」→ toast「已清除本片片头偏移」、按钮恢复常态、`native.json` 只剩 `"outro": 5.5`（`.tools/v312_clear_intro.png`）；重进第 4 集从 `00:00:00.733` 正常开始播放、不再跳到 00:03（`.tools/v312_ep4_from0.png`）；
+  - 单集电影控制条同样有「片头」「片尾」（`« 10 秒 · 暂停 · 10 秒 » · 片头 · 片尾 · 投屏 · 全屏 · 退出`，无「选集」，`.tools/v312_single_play.png`）；全屏控制条同样有（`.tools/v312_fs2.png`）；
+  - 回归：`cargo test --release` → **69 passed / 0 failed / 1 ignored**（新增 `intro_and_outro_marks_from_playback_position`）；`--version` → `rustbox 0.3.12`。
+- **v0.3.11 自动跳过片头片尾（原生 GUI 实测，`--data-dir .tools/v311data`（新数据目录，空历史），`.tools/ep_mock.py 18641`：60 集「选集测试剧」+ 1 集「单集电影」，20 秒彩条测试片）**（v0.3.12 起该设置页卡片已移除，实测记录保留）：
+  - 设置页新增卡片「播放 · 自动跳过片头片尾」（`.tools/v311_settings2.png`）：两行「片头」「片尾」各为 `-` 按钮 / 当前值框（初始「关闭」）/ `+` 按钮 / 预设 `30 秒` `60 秒` `90 秒` `120 秒`；点 `+` 各一次 → 两行显示 `5 秒`（`.tools/v311_settings3.png`），`native.json` 立即写入 `"skip_intro": 5, "skip_outro": 5`；
+  - 播放「选集测试剧」第 1 集：起播后自动跳到 00:05 并弹出 toast「已自动跳过片头 5 秒」，右上角时间 `00:06 / 00:20`、画面时间码 `00:00:06.800`（`.tools/v311_play_intro.png`）；mock 日志仅 `GET /ep/1.mp4`；
+  - 片尾自动切集：播放到 00:15（20 - 5）自动切下一集；mock 日志 `12:15:59 /ep/1.mp4` → `12:16:09 /ep/2.mp4` → `12:16:20 /ep/3.mp4` → `12:16:30 /ep/4.mp4`（间隔 10–11 秒 = 20 秒片长 − 片头 5 − 片尾 5），每集重新跳到 00:05（`.tools/v311_play_outro.png` 为第 3 集 00:07 / 00:20，toast「已自动跳过片头 5 秒」）；「继续观看」同步显示「看到第 5 集」；
+  - 手动拖回片头不重复跳：播放中点进度条起点附近 → 画面时间码 `00:00:02.400`，停留 1.6 秒后仍在 00:02（未被再次跳到 00:05，`.tools/v311_manual_seek_back.png`）；
+  - 单集电影（没有下一集）：开播仍自动跳过片头 5 秒，播过 00:15 后**不切集**，到 00:16 / 00:20 仍在正常播放，mock 日志仅 1 次 `GET /ep/1.mp4`（`.tools/v311_single_play.png`）；
+  - 回归：`cargo test --release` → **68 passed / 0 failed / 1 ignored**（新增 3 项 `skip_action_*`）；`--version` → `rustbox 0.3.11`。
+- **v0.3.10 选集入口与悬停浮窗（原生 GUI 实测，`--data-dir .tools/v310data`，本地 mock 站点 `.tools/ep_mock.py` 端口 18641：60 集「选集测试剧」+ 1 集「单集电影」，片源 `.tools/ep_test.mp4` 20 秒彩条）**：
+  - 入口：详情页「选集测试剧」→ 播放第 1 集 → 底栏按钮为 `« 10 秒 · 暂停 · 10 秒 » · 选集 1/60 · 投屏 · 全屏 · 退出`（无独立的上一集 / 下一集按钮）；鼠标移到「选集 1/60」→ 浮窗在控制条上方展开（`.tools/v310_panel_hover.png`）：标题「选集」「第 1 / 60 集」「正在播放：第01集」、右侧「上一集」（禁用灰）/「下一集」（可用）、6 列网格 1–24 集、第 1 集橙色、底部提示含「滚轮滚动列表」；
+  - 点第 5 集 chip → mock 日志 `GET /ep/5.mp4`，浮窗收起、按钮变「选集 5/60」；再悬停 → 头部「第 5 / 60 集」「正在播放：第05集」、第 5 集橙色（`.tools/v310_panel2.png`、`.tools/v310_after_pick5.png`）；
+  - `PageDown` → `GET /ep/6.mp4`（`v310_pgdn.png`）；点头部「下一集」→ 切到下一集并继续自动连播（`v310_nextbtn.png`）；点按钮固定展开 → 移开鼠标 1 秒后仍保持（`v310_pinned.png`）；网格上滚轮滚动 → 列表滚到后面的剧集（`v310_scrolled.png`）；
+  - 键盘（固定展开、暂停后测）：方向键移动光标环（`v310_kbd_right.png` / `v310_kbd_down.png` / `v310_kbd_down2.png`），`Enter` 切到光标集（`v310_kbd_pick_before.png` / `v310_kbd_pick_after.png`，mock 收到对应 `/ep/<n>.mp4`）；鼠标悬停到 chip 后光标环消失；
+  - 收起：再点按钮 → 浮窗收起（`v310_toggle_close.png`）；指针停在按钮上不重开，移开再悬停 → 重新展开（`v310_rehover.png`）；再次点击固定 → 移开保持（`v310_b_pinned2.png`）；
+  - `Esc`（固定展开时）→ 只收起浮窗、播放继续（`.tools/esc_after.png` 画面区仍为彩条）；点画面空白（不在浮窗 / 按钮内）→ 浮窗收起（`.tools/out_after.png`）；
+  - 全屏：按 `F` 进全屏，控制条 70px 布局按钮「选集 X/60」；悬停展开 7 行高浮窗（19–60 集，右侧细滚动条，当前集橙色，`.tools/v310_fs2_small.png`）；`Esc` 第一次关浮窗、第二次退全屏（窗口回到 1280×720 仍播放）、第三次关播放器回详情页（`.tools/v310_after_fs_exit.png` / `.tools/v310_back_detail.png`）；
+  - 单集电影：详情页「单集电影」→ 播放 → 底栏按钮为 `« 10 秒 · 暂停 · 10 秒 » · 投屏 · 全屏 · 退出`，**没有「选集」入口**（`.tools/v310_single_play.png`）；
+  - 键盘焦点进按钮条（`↑` 后 `→` 到「选集」按钮显示焦点环）→ `Enter` 打开浮窗（`.tools/kb_focus.png` / `.tools/kb_enter.png`，标题「第 X / 60 集」、光标环在当前集）；
+  - 最终二进制复测（去掉调试代码重建后的 `bin/rustbox.exe` 候选产物）：播放到第 48 集，悬停选集按钮 → 浮窗 7 行 19–60 集、第 48 集橙、上一集 / 下一集可用、头部「第 48 / 60 集」、控制条按钮激活态（`.tools/final_hover.png`）；
+  - 回归：`cargo test --release` → **65 passed / 0 failed / 1 ignored**（新增 5 项 `gui::player::tests`）；`--version` → `rustbox 0.3.10`。
+- **v0.3.9 标题栏跟随主题（含播放界面）+ 控件融合（原生 GUI 实测，`--data-dir .tools/v38data`，整窗截图 `.tools/win_shot.py` 采样标题栏中部像素）**：
+  - 浅色主页面：窗口标题栏底色采样 `(253,254,255)` = `LIGHT_PAL.panel`，与 egui 顶栏同色无缝；exe 图标 / 标题文字 / 最小化最大化关闭按钮正常（`.tools/v39_light_home.png`）；顶栏搜索条已是「放大镜 + 输入框 + 内嵌搜索按钮」一张圆角输入条；左侧筛选框为淡冷灰填充；设置页「加载新配置」为一张圆角输入条内嵌「加载」按钮（`.tools/v39_settings_light.png`）。
+  - 点右上角外观按钮切深色：标题栏底色采样 `(14,18,28)` = `DARK_PAL.panel`，与深色顶栏连成一体，标题文字与按钮变亮色（`.tools/v39_dark_home.png`、`.tools/v39_settings_dark.png`）；无需重启，下一帧即换色。
+  - 浅色主题下进入播放界面：标题栏底色采样 `(0,0,0)`，与黑色视频区无缝，不再出现浅色标题栏（`.tools/v39_player_light_theme.png`）；按 `Esc` 退出播放器后标题栏恢复 `(253,254,255)` 浅色（`.tools/v39_after_player.png`）；设置页切深色时标题栏同样为 `(14,18,28)`。
+  - 搜索框聚焦：整条输入条画 `accent` 描边（含内嵌按钮），光标显示正常（`.tools/v39_search_dark.png`）。
+  - 回归：`cargo test --release` → **60 passed / 0 failed / 1 ignored**；`--version` → `rustbox 0.3.9`。
+- **v0.3.8 最近投屏排序 / 老设备兼容默认不勾选并记住（原生 GUI 实测，`--data-dir .tools/v38data`，mock DLNA `.tools/cast_mock.py 18611`（`MOCK_DELAY=0`）+ 真实局域网设备 `XU-Home` / `[TV] UA65JU6800`，片源「广州风云」第 10 集）**：
+  - 默认不勾选：新数据目录（`native.json` 无 `cast_compat` / `cast_recent`）启动 → 打开投屏面板：4 台设备（按扫描顺序 `XU-Home` / `[TV] UA65JU6800` / `卧室盒子` / `客厅电视`），「老设备兼容」复选框**未勾选**，底部提示为未开启文案（`.tools/v38_cast1.png`）；
+  - 投屏后最近置顶：不勾选老设备兼容，点第 4 行「客厅电视」→ 直接投屏成功（`cast_mock.log` 收到 `POST /avt1` 的 `Stop / SetAVTransportURI / GetTransportInfo / Play`，界面「正在投屏到 客厅电视」，`.tools/v38_cast2.png`）；`native.json` 立即写入 `"cast_recent": ["udn:uuid:mock-tv-0001"]`；点「投屏中」重开面板 → **「客厅电视」排到第 1 行**并绿底「已投屏」，其后 `XU-Home` / `[TV] UA65JU6800` / `卧室盒子` 保持扫描顺序（`.tools/v38_cast3.png`）；
+  - 勾选记住：点复选框 → 立即变黄底对勾 + 底部提示变为已开启文案（`.tools/v38_cast4.png`），`native.json` 写入 `"cast_compat": true`；结束进程后同一数据目录重启 → 打开面板：「客厅电视」仍在第 1 行且被选中（黄框），**复选框仍为勾选**（`.tools/v38_restart.png`）；
+  - 取消也记住 + 再次投屏置顶：在面板里取消勾选（`cast_compat: false`）→ 此时顺序为 客厅电视 / XU-Home / [TV] UA65JU6800 / 卧室盒子，点第 4 行「卧室盒子」→ 投屏成功（`POST /avt2`）；`native.json` `"cast_recent": ["udn:uuid:mock-box-0002", "udn:uuid:mock-tv-0001"]`、`cast_compat: false`；点「投屏中」重开面板 → 顺序为 **卧室盒子（绿底已投屏）→ 客厅电视 → XU-Home → [TV] UA65JU6800**，复选框未勾选（`.tools/v38_cast5.png`）；
+  - 回归：`cargo test --release` → **60 passed / 0 failed / 1 ignored**（新增 2 项单测）；`--version` → `rustbox 0.3.8`。
+
+## 12. 已知限制
+
+- 投屏仅支持 DLNA / UPnP AVTransport 的 `http://` 设备描述与控制地址（HTTPS 描述的个别设备不支持）；不支持 Google Cast / AirPlay 协议。
+- 投屏要求电视能直接访问片源地址：需要本机代理 / 防盗链 / 非 HTTP 协议的片源无法投屏（面板底部有提示）；投屏后不获取电视端播放进度（本机进度条不显示）。**v0.3.4 起可勾选「老设备兼容」绕过**：由本机转码中继喂给电视（见下条与 §8.5）。
+- **老设备兼容投屏（v0.3.4）**：
+  - 需要本机有 `ffmpeg.exe`（不入库：放在 `rustbox.exe` 同目录 / PATH / 环境变量 `RUSTBOX_FFMPEG`）；没有时点设备后提示「本机转码启动失败：未找到 ffmpeg：…」；不勾选开关时投屏行为与 v0.3.3 相同、不需要 ffmpeg。
+  - 转码模式吃 CPU（HLS / DASH 分段流一律转码；单一文件源为非 H.264 视频或非 AAC / MP3 音频也转码）：libx264 `veryfast` CRF 23、`maxrate 5M`、yuv420p high@4.0 + `-vf fps=<片源帧率>` + AAC 128k 立体声，低配机器可能卡顿；直拷模式（仅单一文件源 H.264 + AAC/MP3）只换封装，几乎不占 CPU。4K / HEVC 重编码性能取决于 CPU。
+  - 中继只提供**单个顺序流**（`Accept-Ranges: none`）：电视端原生拖动不可用；v0.3.4 修订起在界面拖进度条 / `←/→` / ±10 秒由本机以目标位置 `-ss` 重建中继、让电视重新播放（拖动后有 6–10 秒定位等待：预热 + 电视重新缓冲）；换集 / 换台同样重建中继会话。直播源可转但不可拖（无总时长，进度显示「已转 mm:ss」）。
+  - 界面上的「位置 / 已转时长」= 本会话起点 + 中继（ffmpeg）已转出时间，领先电视实际播放位置（最多约 `AHEAD_MAX` 8MB 对应时长，低码率片源可达数十秒；电视自身也有 20–40 秒缓冲），不代表电视已播到这里。
+  - 中继监听 `0.0.0.0:<随机端口>`、路径含随机 token，仅在投屏期间存在；需要系统防火墙允许 `rustbox.exe` 入站（本机 WLAN 为 Private 时默认允许；Public 网络需在弹窗点允许或手动放行）。中继 IP 优先取与电视同 /24 的网卡，其次到电视的路由出口。
+  - `find_ffmpeg` 的 PATH 搜索（`where ffmpeg.exe`）仅 Windows 实现；非 Windows 请用 `RUSTBOX_FFMPEG` 或把 `ffmpeg` 放到可执行文件同目录。
+- 投屏中本机无法暂停（设备不支持 `Pause` 语义，暂停由电视遥控器控制）；普通投屏（未勾选老设备兼容）不可拖动进度，老设备兼容模式可拖（见上）。
+- 全屏自动隐藏控制条依赖 2.8s 活跃窗口；若鼠标停在全屏画面底部 120px 内，控制条会保持显示。
+- 主界面按 `F` 进入的窗口全屏不会随 `Esc` 退出（`Esc` 在顶层页面用于返回 / 清输入），再按一次 `F` 退出。
+- 投屏设备列表为每次扫描（2.6s）的瞬时结果，不缓存到磁盘；部分电视响应 SSDP 较慢时需点「重新搜索」。**v0.3.8 起**列表顺序在每次扫描 / 重开面板时按 `native.json` 的 `cast_recent` 重排：最近投屏过的设备（最多记 8 台，按设备键 UDN → 控制地址 → 名称@地址 识别）排在最前，其余设备仍按扫描结果（名称）排在后面；最近列表只保存设备键、不保存地址（电视换 IP 仍能认出）；从未投屏过的新设备永远排在已投屏过的设备之后。
+- **老设备兼容开关（v0.3.8）**：默认不勾选；用户每次勾选 / 取消都写入 `native.json` 的 `cast_compat` 并在下次启动沿用（即「记住上一次勾选的状态」）。若旧数据里已经保存过 `true`，程序会按「记住上次选择」显示为勾选；取消一次即恢复不勾选并被记住。
+- 投屏的逐接口网卡枚举（`GetAdaptersAddresses`）目前只在 Windows 上实现；非 Windows 平台回退为单个 `0.0.0.0:0` socket（多网卡环境可能漏设备）。VPN / 虚拟机 / WSL 等虚拟网卡会被一起扫描，通常只是多列出几台别的设备，不影响真实电视；同一台设备若在多个接口都应答，会按 `udn` / `control_url` 去重。
+- **release 版为 GUI 子系统（v0.3.5）**：双击启动时不附带控制台窗口，因此看不到终端日志；需要看 `--version` / `--web` / 排障输出时请从终端（cmd / PowerShell / Git Bash）启动 `rustbox.exe`，`attach_parent_console()` 会把 stdout / stderr 接回该终端。`cargo run` / debug 构建仍是控制台子系统，行为与旧版一致。
+- **exe 图标为静态内嵌资源（v0.3.5）**：图标在构建时由 `build.rs` 写入 exe，运行时不再更改；替换图标需改 `scripts/make_icon.py` 重新生成 `assets/rustbox.ico` 后重新构建。`build.rs` 的资源嵌入只在 `target_os=windows && target_env=gnu` 下生效，其它目标（MSVC / 非 Windows）不加图标资源。
+- **片头片尾偏移标记与自动跳过（v0.3.12）**：每部片要先自己标记一次（播放时把进度拖到片头结束处点「片头」、拖到片尾开始处点「片尾」）；偏移是每部片一份秒数（`skip_marks`，键 `站点键|影片 id`），不是智能识别片头，各集片头 / 片尾长度不一致的剧集只能取一个折中值，换站点 / 换了影片 id 的同一部片需重新标记；只对点播且本机播放（未投屏）生效：直播不生效，投屏中按钮点击只给提示不出偏移、也不自动跳过；跳过片头要求总时长 > 片头 + 5 秒、跳过片尾要求总时长 > 片尾 + 5 秒且当前线路还有下一集（最后一集 / 单集电影不跳片尾）；拿不到总时长（`duration` 未知）时不跳片尾、也不能记录片尾；每集只自动跳一次（手动拖回片头不会再次跳走，切集 / 重新加载才复位）；标记只改偏移、当前集不回跳，下一集开播 / 下次播放才生效；在开头 1 秒内点「片头」、结尾 1 秒内点「片尾」是清除偏移而不是记录。
+- **选集浮窗（v0.3.10）**：仅点播且当前线路剧集数 > 1 时出现「选集」入口（单集电影、直播没有）；浮窗固定 6 列、最多 7 行可见，剧集更多时用滚轮滚动（滚动条仅示意位置，不可拖）；悬停展开依赖每帧轮询系统光标（`app.main_hwnd` + `win::client_cursor_pos`，目前仅 Windows 实现；非 Windows 下 `fs_cursor` 始终为空，点「选集」按钮固定展开、键盘操作与 `PgUp / PgDn` 仍可用，但纯悬停不会自动展开）；浮窗展开期间视频子窗口临时隐藏（画面区短暂变为黑底，播放与声音不中断），收起后立即恢复；浮窗打开时方向键 / `Enter` / `Esc` 归浮窗使用，需先 `Esc` 或点空白收起才能继续操作控制条；全屏时浮窗打开控制条不自动隐藏。
+- **标题栏主题（v0.3.9）**：Windows 专属实现（`DwmSetWindowAttribute`）；`DWMWA_CAPTION_COLOR / TEXT_COLOR / BORDER_COLOR` 需要 Win11 22H2（build 22621+），旧版 Windows 只应用沉浸式深色开关（标题栏能随深浅变深 / 浅，但底色是系统色、不保证与顶栏同色）；非 Windows 平台标题栏由系统 / 窗口管理器决定。进入播放器时标题栏固定纯黑（与视频黑边一致），全屏时标题栏不可见。DWM 调用失败一律静默忽略，不影响界面。
+- **窗口 / 任务栏图标（v0.3.7）**：窗口图标跟随运行时 `App::update` 每帧校验（`ensure_window_icon`），只对 Windows 生效，非 Windows 仅有 `with_icon(app_icon())` 预览图；图标资源 9 档（16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256）；大图标（本机 64px）与 exe 同尺寸参考逐像素一致，小图标（本机 32px）并排放大目检一致，但两种加载途径的渲染结果存在细微像素差，不影响观感。
+- **老设备兼容投屏点设备后「连接中…」需持续数秒至十几秒（v0.3.6 起界面不卡但连接本身仍要等）**：后台依次为 `ffmpeg -i` 探测片源（约 1–6 秒；本机 HLS 片源实测 4.3–5.6 秒）+ 预热（通常 2–6 秒；远距离跳转实测可到 17 秒）+ 向电视下发（电视响应慢时更久）；期间被点行显示「连接中…」、底部按钮灰显，界面可继续悬停 / 关闭 / 断开。普通投屏（未勾选老设备兼容）不做探测与预热，通常 1–2 秒完成（取决于电视 SOAP 响应）。
+- 其他已知限制：测速只做一次、浅色主题下不提供独立位图图标资源、站名 emoji 依赖内置子集、详情剧集最多绘前 600 集、设置页频道列表最多列出 120 个、小众 Windows 版本不发送 `ThemeChanged` 时「跟随系统」以启动时为准。
+
+## 13. 术语表
+
+| 术语 | 含义 |
+| --- | --- |
+| SSDP | Simple Service Discovery Protocol：UDP 组播 `239.255.255.250:1900` 上的设备发现协议，本实现用 `M-SEARCH`（每个本机 IPv4 接口各发一份） |
+| `IP_MULTICAST_IF` | 套接字选项，指定组播报文的出口接口地址；Windows 上只 `bind` 到接口地址并不能保证组播从该接口发出 |
+| `upnp:rootdevice` | SSDP 搜索目标之一；部分设备只应答 `MediaRenderer:1` 或只应答 `upnp:rootdevice`，本实现两种都发 |
+| MediaRenderer | UPnP 设备类型 `urn:schemas-upnp-org:device:MediaRenderer:1`，电视 / 盒子 / 音箱等可被投屏的设备 |
+| AVTransport | UPnP 服务 `urn:schemas-upnp-org:service:AVTransport:1`，提供 `SetAVTransportURI / Play / Stop` 等动作 |
+| DIDL-Lite | `SetAVTransportURI` 携带的元数据 XML（片名、类型、MIME、地址） |
+| MPEG-TS | MPEG 传输流（`video/mp2t`，188 字节包、0x47 同步字节）；旧电视 / 机顶盒普遍支持的封装，中继的输出格式 |
+| 老设备兼容 / 本机转码中继（Relay） | v0.3.4 投屏选项：本机 `ffmpeg` 把片源实时封装 / 转码为 MPEG-TS，经本机 HTTP（`/cast/<token>.ts`）边转边喂给电视 |
+| 直拷 / 转码（Copy / Transcode） | 中继的两种输出策略：`-c copy` 只换封装（仅单一文件源 H.264 + AAC/MP3）；否则 libx264 + AAC 重编码（HLS / DASH 分段流一律转码并归一帧率 / 音频时间戳） |
+| 分段流（HLS / DASH） | `Input #0, hls` / `dash` 的切片播放列表源；切片间可能带 `#EXT-X-DISCONTINUITY` 插播广告（分辨率 / 帧率 / PTS 突变），不能直接 `-c copy` 拼给旧电视 |
+| 预热（`wait_ready`） | 拖动 / 续播后 ffmpeg `-ss` 定位起转需 5–9 秒才出首字节；等预缓冲到 1.2MB 或 3.5 秒媒体（≤25s）再向电视下发 `SetAVTransportURI / Play`，避免电视空连后主动断开 |
+| 自动续播 | 电视中途断开连接时，按 `pos_base_ms + 电视已播时长` 估算位置，1.2 秒后以该位置重建中继并重新下发播放（最多 6 次，用尽提示手动重连） |
+| 预缓冲 / 背压 | 无客户端时最多先转 `PREBUF_MAX`(2MB)；有客户端时 `produced - sent ≤ AHEAD_MAX`(8MB)，转码被阻塞等待电视消费——内存有界、不落盘 |
+| 世代号 `gen` | 中继每次重开会话 +1；旧连接线程 / 旧读线程发现不匹配即退出，避免旧会话污染新会话 |
+| `fs_last_activity` | 全屏播放时最近一次「有操作」的时刻（按键 / 鼠标按下 / 光标移动），用于控制条自动隐藏 |
+| 时间气泡 | 悬浮在进度条上方的 64×24 小标签，显示鼠标悬停位置（或拖动位置）对应的片源时间点 `mm:ss` |
+| 后台准备投屏（`cast-prepare` / `Msg::CastRelayReady`） | v0.3.6：把 `ffmpeg -i` 探测 + 中继启动从界面线程挪到后台线程，结果按 `req_seq` 校验后再回 UI 线程继续 `spawn_cast_play`；`busy`（「连接中…」）期间界面保持响应，过期回包直接丢弃 |
+| GUI 子系统（`windows_subsystem`） | Windows PE 头 `Subsystem=2`：进程不自动分配控制台，双击 exe 不弹黑窗；代价是默认看不到 stdout，需 `AttachConsole(ATTACH_PARENT_PROCESS)` 接管父终端 |
+| `WM_SETICON` / `ICON_SMALL` / `ICON_BIG` | 窗口消息与参数：给窗口设标题栏小图标（`ICON_SMALL`）/ 任务栏与 Alt-Tab 大图标（`ICON_BIG`）；`WM_GETICON` 读取当前句柄用于比对 |
+| 标题栏主题（`ensure_titlebar`） | v0.3.9：`win::ensure_titlebar` 每帧比对缓存，用 `DwmSetWindowAttribute` 设置 `DWMWA_USE_IMMERSIVE_DARK_MODE` + `DWMWA_CAPTION_COLOR / DWMWA_TEXT_COLOR / DWMWA_BORDER_COLOR`，普通页面取调色板 `panel / text / line`，播放界面取纯黑 + `PLAYER_PAL.text` |
+| 融合输入条（`draw_field_group`） | v0.3.9：`theme::draw_field_group` 画圆角 `R_BTN` 输入条底框（`input_bg` 填充 + `line` 描边）；顶栏搜索条与设置页「加载新配置」都是「透明 `TextEdit::frame(false)` + 内嵌主按钮」，聚焦时整条画 `accent` 描边 |
+| 片头 / 片尾偏移（`skip_marks` / `SkipMark`） | v0.3.12：`native.json` 中每部片单独的片头 / 片尾偏移——`HashMap<"站点键\|影片 id", SkipMark{intro: Option<f64>, outro: Option<f64>}>`（秒，0.1 秒精度）；`intro` = 从片头起跳到此处，`outro` = 距结尾多少秒切下一集；由播放底栏「片头」「片尾」按钮写入，取代 v0.3.11 的全局 `skip_intro / skip_outro` |
+| 片头 / 片尾按钮（`MarkIntro` / `MarkOutro` → `mark_intro` / `mark_outro`） | v0.3.12：播放底栏「片头」「片尾」按钮（点播始终显示，含单集电影与全屏；直播没有）；点击把当前播放进度记为偏移：`intro_mark_at(pos)`（四舍五入 0.1 秒，<1 秒视为清除）、`outro_mark_at(pos, dur)`（距结尾 `dur - pos`，总时长未知无法记录，<1 秒视为清除）；已记录时按钮显示激活态（`Snap.intro_marked / outro_marked`）；只记录不回跳 |
+| 自动跳过片头片尾（`skip_action` / `apply_auto_skip`） | v0.3.12：按当前影片 `skip_marks` 的偏移，点播本机播放时每集开播跳到片头秒数之后（`SeekTo`）、播到「总时长 - 片尾秒数」自动切下一集（`NextEp`）；判定纯函数 `skip_action`（参数 f64）返回 `SkipAct::{None, SeekTo(f64), NextEp}`，`apply_auto_skip` 在 `poll_player` 中执行；每集只自动触发一次（`skip_intro_done / skip_outro_done`），投屏 / 直播不生效 |
+| 选集浮窗（`draw_ep_panel`） | v0.3.10：点播底栏「选集 X/N」按钮展开的剧集浮窗（egui `Foreground` 层 `Area` `rb_ep_panel`，6 列剧集网格 + 头部「上一集 / 下一集」快捷按钮 + 滚轮滚动 + 细滚动条）；展开时临时隐藏 mpv 视频子窗口 |
+| 选集状态（`ep_pinned` / `ep_hover_until` / `ep_hover_off`） | v0.3.10：`PlayerState` 的浮窗状态——`ep_pinned` 点击固定、`ep_hover_until` 悬停宽限（280ms）、`ep_hover_off` 收起后抑制指针仍在按钮上被悬停立刻重开；另有 `ep_reveal`（把光标行滚到视野中央）、`ep_scroll`、`ep_cursor`、`ep_kbd`（显示键盘光标环） |
+| `ep_panel_geom` / `EpPanelGeom` | v0.3.10：浮窗几何纯函数——宽 `min(560, 屏宽 - 32)`，底边贴控制条上方 10px，水平锚定选集按钮并夹在屏幕内，6 列 × 最多 7 行；给出 `chip_rect(idx, scroll)`、`scroll_to_row(row)`、`max_scroll` |
+| 最近投屏（`cast_recent`） | v0.3.8：`native.json` 里保存的最近投屏设备键列表（最新在前，最多 8 条）；投屏面板按它把最近投屏过的设备排在最前，其余保持扫描顺序。设备键见 `gui::mod::cast_dev_key` |
+| `ensure_window_icon` | v0.3.7：`win.rs` 中的窗口图标校验函数——用 `LoadImageW` 从当前 exe 的 `RT_GROUP_ICON` id 1 按 `SM_CXSMICON / SM_CXICON` 取两个尺寸的 `HICON`，与 `WM_GETICON` 不一致时 `WM_SETICON` + `SetClassLongPtrW(GCLP_HICONSM / GCLP_HICON)`；`bind_native` 与 `App::update` 每帧调用 |
+| `.rsrc` 资源节 / `RT_ICON` / `RT_GROUP_ICON` | PE 内嵌资源目录：`RT_ICON(3)` 存放各尺寸位图（ICO 条目），`RT_GROUP_ICON(14)` 用 `GRPICONDIR` 把多尺寸编成一组图标，资源管理器据此显示 exe 图标 |
+
+## 14. 变更记录
+
+> 每个版本一行，只记「需求 / 变更」本身；对应的最终设计要求已合并进正文。
+
+| 版本 | 日期 | 变更记录 |
+| --- | --- | --- |
+| 0.1.0 | 2026-12-25 | 初始需求：写一个 Rust 版 TVBox，先快速出可用版本（HTTP 服务 + 浏览器播放器）；设计文档 `DESIGN.md` |
+| 0.2.0 | 2026-12-25 | 用户反馈「为什么是在浏览器看效果？不是在自己的界面」→ 改为纯原生 Rust 界面 + libmpv 嵌入，焦点键盘导航（`DESIGN_V2.md`） |
+| 0.3.0 | 2026-12-25 | 更名 RustBox；顶栏三入口（点播 / 直播 / 设置）+ 顶部常驻搜索框；点播左侧频道栏（显示 / 筛选 / 标签 / 响应时间测速排序 / 首页缓存）；浅色·深色·跟随系统（默认跟随）；焦点锚定、搜索历史、返回定位、`Tab` 一键筛选、`/` 开搜；真实 350 站调优：测速并发 28 / 超时 5s、搜索逐站流式（`DESIGN_V3.md`） |
+| 0.3.1 | 2026-12-25 | 用户反馈：频道列表滚了又弹回 → 滚动只由显式焦点变化触发（`reveal_next`，`reanchor` 不滚）；进度条不能拖 → 点击 / 拖动绝对跳转 + 目标时间气泡（暂停可用）；其他问题：筛选变化回顶部、空筛选可一键清空、可点击控件手型光标、详情落地不滚过封面、收藏页点频道切首页、搜索序号丢弃旧回包、连播同步详情集数、设置页文案修正（`DESIGN_V3_1.md`） |
+| 0.3.2 | 2026-12-25 | 用户需求：① 播放器增加全屏播放 + 投屏（DLNA/UPnP AVTransport 自实现：SSDP 发现、AVTransport 控制、投屏面板、投屏中换集同步、断开 / 退出 Stop、全屏 70px 控制条自动隐藏与光标轮询）；② 首页右上角去掉时钟，改为右上角深浅色切换按钮（左键切换、右键恢复跟随系统）；③ 继续观看支持删除（卡片 ×、清空、悬停 / 选中按 Delete，均立即落盘）；④ 界面精致化（四档圆角、三层柔和阴影、悬停颜色过渡、矢量图标、竖条小标题、悬浮细滚动条、调色板微调、调色板圆角统一）；⑤ 文档约定改版：正文只记最新设计要求，变更过程统一记入文末「变更记录」（本文） |
+| 0.3.3 | 2026-12-26 | 用户反馈「投屏没有找到电视，正常应该要有的，检查一下算法吧」→ 修复投屏设备发现算法：根因是旧算法只用一个 `0.0.0.0:0` socket 发 SSDP，多网卡机器上组播出口落到 VPN 虚拟网卡（只收到 VPN 段 1 台设备，局域网三星电视收不到）；改为 `GetAdaptersAddresses` 枚举已连接 IPv4 接口 + 每接口 `bind((ip,0))` 且 `IP_MULTICAST_IF` 固定出口 + 双 ST（`MediaRenderer:1` / `upnp:rootdevice`）+ 1/3 超时补发 + 并行短超时（连接 0.9s / 读写 1.5s）探测设备描述 + HTTP 按 `Content-Length` / chunked 及时收尾 + 描述按 AVTransport 服务过滤、按 `udn` / `control_url` 去重；实测发现并投屏到真实三星电视 `[TV] UA65JU6800`（本文） |
+| 0.3.4 | 2026-12-26 | 用户需求「测试投屏到 `[TV] UA65JU6800`（旧电视，可能不支持 HLS）；投屏增加老设备专用选项，借助本机转换视频，不要整片转完再投，要分块转换、分块无缝播放」→ 新增 `src/castrelay.rs` 本机 ffmpeg 转码中继：投屏面板勾选「老设备兼容」后由本机把片源实时封装（H.264+AAC/MP3 直拷）/ 转码（libx264+AAC）为连续 MPEG-TS，经本机 HTTP `http://<同网段IP>:<随机端口>/cast/<token>.ts` 边转边喂给电视（`PREBUF_MAX` 2MB 预缓冲、`AHEAD_MAX` 8MB 背压、首 GET 接管会话、重开 `gen` 世代号、不落盘）；界面显示直拷/转码进度与电视连接状态、10s 未连上提醒防火墙、`RUSTBOX_CAST_LOG` 排障日志；`dlna::play` 容错重写（Stop → SetURI 重试 → 等非 TRANSITIONING → Play 对 701/705 重试）修复真实三星 701；修复 Windows 非阻塞监听 accept 连接继承非阻塞导致中继 10035 断流（`prepare_conn`）；实测真实三星电视 `PLAYING` 连续播放 1 分 12 秒、断开即 `STOPPED`；测试 56 项（+castrelay 11 项，含真实 ffmpeg 直拷 / 转码集成测试）；**同日修订**（用户反馈「播到快 6 分钟的时候就断了，没有再继续转」「这种模式下，我没办法拖动播放条的进度」）→ ① 断流根因：真实片源在 4:58 起插播 1080p30 广告（`#EXT-X-DISCONTINUITY`、PTS 重开），H.264+AAC 直拷原样拼接让旧电视解码卡死；修复：HLS / DASH 分段流一律本机转码 + `-vf fps=<片源帧率>` 恒定帧率 + `-af asetpts=N/SR/TB` 音频重计时；② 中继写超时 20s 在电视缓冲满暂停读 socket 时误报 `10060`、每约 30 秒重连一次 → 写不设超时 + 在途连接登记 `Shared.clients` 与 `shutdown_clients` 叫醒；③ 新增 `Relay::start_from(start_ms)`（`-ss` 置于 `-i` 前）与 `wait_ready` 预热再播（后台 `dlna::play`，已被新跳转取代则放弃）；④ 兼容模式支持拖动进度条 / `←/→` / ±10 秒（`cast_seek` 以目标位置重建中继并重新投屏，`can_seek` 放宽，界面时间 = `start_ms + out_ms`、总时长保留）、电视断线自动续播（1.2s 后按估算位置重建，最多 6 次）与 12 秒看门狗；实测从 0 投屏持续播放 >2 分钟无断流，点进度条跳到 289.166s 后电视从该处播放并跨过 298.32s / 317.39s 不连续点持续 `PLAYING`，旧连接写 29MB / 114.8s 无写超时；测试 58 项（+castrelay 12 项，含 `start_ms` 起点与写超时回归）（本文） |
+| 0.3.5 | 2026-12-26 | 用户需求四项：① 「播放进度条，鼠标移到上面时可以显示所在位置的时间点」→ 进度条悬停（`hovered && can_seek`）按 `pointer.hover_pos()` 求 `hover_frac`，与拖动共用同一时间气泡（窗口模式画在光标比例处 `cy-25`，全屏只由右侧 `mm:ss / 总时长` 标签预览），`preview_frac = drag_frac.or(hover_frac)`；轨道 / 拖柄悬停加粗放大 + 手型光标；② 「编译后的 rustbox.exe 双击时先固定弹出一个命令行窗口，而不是直接打开主界面？」→ 根因是 release 默认 `CONSOLE` 子系统；加 `windows_subsystem = "windows"`（release only，debug/test 保留 CONSOLE）+ `attach_parent_console()`（`AttachConsole(ATTACH_PARENT_PROCESS)` + `CreateFileW("CONOUT$")` + `SetStdHandle`，终端启动仍见输出）+ `fatal_box()`（`MessageBoxW` 报启动错误）；`windows-sys` 增 `Win32_Security` / `Win32_Storage_FileSystem` / `Win32_System_Console`；③ 「这个 exe 文件要加图标，比如黄色的播放图标」→ `scripts/make_icon.py` 生成 `assets/rustbox.ico`（9 档 16–256px，黄渐变圆角方块 + 白色播放三角）；`build.rs` 解析 ICO 手写 `.rsrc` 资源对象（`RT_ICON`/`RT_GROUP_ICON` + `ADDR32NB` 重定位）经 `rustc-link-arg` 链接进 exe（无 rc.exe / windres，零新依赖）；④ 「投屏的列表，似乎总是默认选中第一个点，选第二个时没有界面效果」→ `CastIntent::Connect(i)` 先 `app.cast.sel = i` 再 `cast_connect`，设备行选中态改 `accent` 2px 描边 + `rgb(32,43,68)` 填充、悬停描边 `rgb(62,76,108)`，`busy && selected` 显示「连接中…」；GUI 实测悬停气泡 / 投屏列表现场点击第 3、4 台高亮与连接目标一致 / exe subsystem=2 且图标组 = 1；测试 58 passed（本文） |
+| 0.3.6 | 2026-12-26 | 用户反馈「投屏的列表点击之后没有马上把点击项选中，给人感觉就是卡顿的状态」→ 根因：`cast_connect` → `cast_target_url` 在界面线程同步调 `Relay::start_from` → `ffmpeg -i` 探测片源（实测 4.3–5.6 秒、最长 6 秒），egui 事件循环冻结期间点击后的下一帧画不出来，选中高亮 /「连接中…」迟迟不出现。修复：删除同步 `cast_target_url`，改为 `reset_cast_session()` + `spawn_cast_relay()`（`req_seq += 1`、`busy = true`，后台线程 `cast-prepare` 做探测 / 中继启动，经新消息 `Msg::CastRelayReady{seq, dev, title, start_ms, res}` 回 UI 线程后再 `spawn_cast_play` 预热 + `dlna::play`）；`CastIntent` 处理完立即 `ctx.request_repaint()` 让高亮 /「连接中…」下一帧即现；失败仍 `cast.err` + toast「本机转码启动失败：…」，自动续播途中失败 1.5s 退避重试；`req_seq` 保证断开 / 关闭 / 重复点击时过期回包丢弃并停 ffmpeg。同根因的 `cast_seek`（兼容拖进度）、`cast_play_at`（换集 / 换线）、`try_resume_cast`（自动续播）一并改后台准备且 `p.time` 立即更新；实测点击后 0.9s 内显示选中 +「连接中…」且播放器时间继续走、后台 5.6s 才 `relay_start`，兼容拖进度 0.9s 内时间已跳到 25:19、后台 4.3s 完成 `relay_start start_ms=1519801`；测试 58 passed（本文） |
+| 0.3.7 | 2026-12-26 | 用户要求「任务栏的图标以及窗口左上角的图标，和exe的图标保持一致」「Readme文件的内容明显滞后了，要更新为最新的情况描述，中间的变更就不必提了」→ ① 窗口 / 任务栏图标与 exe 同源：`ViewportBuilder::with_icon(app_icon())`（`assets/rustbox_preview.png` → RGBA `IconData`）保证首帧即有图标；`win::ensure_window_icon(hwnd)` 在 `bind_native` 与 `App::update` 每帧比对 `WM_GETICON`，不一致即 `LoadImageW(GetModuleHandleW(null), MAKEINTRESOURCEW(1), IMAGE_ICON, SM_CXSMICON / SM_CXICON, LR_DEFAULTCOLOR)` 从 exe 自身 `RT_GROUP_ICON` id 1 取系统尺寸档，`WM_SETICON(ICON_SMALL / ICON_BIG)` + `SetClassLongPtrW(GCLP_HICONSM / GCLP_HICON)`；实测 `WM_GETICON = 类句柄`，64px 与 exe 同尺寸逐像素一致（diff 0），32px 视觉一致，标题栏 / 任务栏截图均为黄底白播放图标；② `README_V3_7.md` 重写为**最新情况现状说明**（功能总览 / 用法 / 投屏 / 老设备兼容 / 构建 / 自测 / FAQ / 限制），去掉按版本罗列的「新变化」变更流水；旧版 README / DESIGN 与 `bin/rustbox_v0.3.6_old.exe` 保留不动；测试 58 passed（本文） |
+| 0.3.8 | 2026-12-26 | 用户要求「投屏列表，最近投屏的排在前面」「老设备兼容，默认不勾选，同时记住上一次勾选的状态」→ ① 最近投屏置顶：`NativeData` 新增 `cast_recent: Vec<String>`（设备键 `udn:` → `url:` → `name:`，最新在前，最多 8 条）；`cast_connect` 发起投屏即 `note_cast_recent` + `save_native()`；扫描结果到达（`Msg::CastScan`）与重开面板（`cast_open`）时 `order_cast_devices` 稳定排序把最近投屏设备排前、其余保持扫描顺序，并按设备键把 `sel` 跟回原选中设备；② 「老设备兼容」保持 `native.cast_compat` 语义：缺省 / 旧文件无字段 = `false`（默认不勾选），每次点击取反后立即写回 `native.cast_compat`（选中 / 取消都记住），启动时恢复；清理 bin/data 遗留的 `true` 使首次显示不勾选；新增 2 项单测（`cast_recent_moves_to_front_dedupes_and_caps` / `cast_devices_sorted_recent_first_then_scan_order`），测试 60 passed；GUI 实测默认未勾选、投「客厅电视」后重开置顶、勾选重启仍勾选、取消后投「卧室盒子」重启顺序 `卧室盒子→客厅电视→XU-Home→[TV] UA65JU6800` 且不勾选；`README_V3_8.md` 同步更新为最新现状说明（本文） |
+| 0.3.9 | 2026-12-26 | 用户要求「标题栏改成和整体风格是一样的，比如切换成深色时也一起深色，比如切换到播放界面时，因为播放界面都是深色的，现在标题栏是浅色的，显得非常突兀。标题栏改成整体风格一致时，有些按钮、布局或表单也可以考虑融合一下」→ ① 新增 `win::ensure_titlebar`（每帧缓存比对）：`DwmSetWindowAttribute` 设 `DWMWA_USE_IMMERSIVE_DARK_MODE`(20/19 回退) + `DWMWA_CAPTION_COLOR`(35) + `DWMWA_TEXT_COLOR`(36) + `DWMWA_BORDER_COLOR`(34)；普通页面标题栏 = 当前调色板 `panel / text / line`（与顶栏同色无缝），播放界面（`player.is_some()`）固定深色 + 纯黑 `(0,0,0)` 标题栏 + `PLAYER_PAL.text`，退出播放器 / 切换主题下一帧恢复；`windows-sys` 增 `Win32_Graphics_Dwm`；② 控件融合：新增 `theme::draw_field_group`，顶栏「搜索框 + 搜索」与设置页「加载新配置」各合并成一张圆角输入条（`TextEdit::frame(false)` + 内嵌主按钮 + 整体 `accent` 聚焦描边），`LIGHT_PAL.input_bg` 改淡冷灰 `(242,245,250)`；实测整窗截图采样：浅色标题栏 `(253,254,255)`、深色 `(14,18,28)`、播放界面 `(0,0,0)`、退出播放器恢复 `(253,254,255)`；测试 60 passed；`README_V3_9.md` 同步更新（本文） |
+| 0.3.10 | 2026-12-26 | 用户要求「播放界面增加选集，我的想法是把上一集和下一集都融合为一个入口，叫选集，鼠标移到选集入口时，以浮窗的形式列出选集列表，同时增加“上一集”和“下一集”两个快捷入口。如果你有更好的实现方式，可以用你的」→ 点播底栏删除 `PrevEp / NextEp` 两个按钮，合并为 `PlayerBtn::Episodes`「选集 X/N」（`ep_btn_label`，仅剧集数 > 1 出现，单集电影不出现）；悬停展开剧集浮窗（`draw_ep_panel`，egui `Foreground` 层 `Area` `rb_ep_panel`，6 列网格 × 最多 7 行 + 滚轮 + 滚动条，当前集 `accent_deep` 橙底高亮，头部「第 X / N 集」「正在播放：集名」+ 右侧 80×30「上一集」「下一集」快捷按钮，第一集 / 最后一集禁用）；状态机 `ep_pinned / ep_hover_until(280ms) / ep_hover_off / ep_reveal / ep_scroll / ep_cursor / ep_kbd`（`ep_open = ep_pinned || ep_hover_until.is_some()`）：悬停展开、点击按钮固定 / 收起、点空白或 `Esc` 收起（`Esc` 只关浮窗不退出播放）、收起后指针仍在按钮上不立即重开；悬停判定改用每帧轮询的 `app.fs_cursor`（`win::client_cursor_pos` 换算逻辑像素），修复鼠标经 mpv 视频子窗口移开时 egui 指针停在旧坐标导致无法重开的问题；键盘：浮窗内方向键移动 `ep_cursor`（`ep_move_cursor` 6 列网格）+ `Enter` 切集，点播任何模式 `PgUp / PgDn` 上一集 / 下一集；浮窗展开时视频子窗口临时隐藏（`want_visible && !ep_open`），全屏时控制条不自动隐藏（`show_ctrl` 加 `ep_open`）；按钮矩形统一由 `layout_player_buttons` 计算（绘制与悬停判定共用）；新增 5 项 `gui::player::tests`，`cargo test --release` 65 passed；原生 GUI 实测（`.tools/ep_mock.py` 18641 + `.tools/v310data`）：悬停展开、点第 5 集切到 `/ep/5.mp4`、头部下一集、`PageDown`、滚轮滚动、方向键 + Enter、固定 / 收起 / 移开重开、`Esc`、点空白、全屏 7 行浮窗与逐级 Esc、单集电影无选集入口、键盘焦点 Enter 展开；`README_V3_10.md` 同步更新（本文） |
+| 0.3.11 | 2026-12-26 | 用户要求「增加自动跳片头片尾」→ ① `NativeData` 新增 `skip_intro / skip_outro: u32`（缺省 0 = 关闭，最大 `MAX_SKIP_SECS`=600）；设置页新增卡片「播放 · 自动跳过片头片尾」（`views.rs::skip_row`：「片头」「片尾」两行 `-` / 当前值 / `+` 步进 ±5 秒 + 预设芯片 30/60/90/120 秒；`Act::SetSkipIntro / SetSkipOutro` → `save_native()`）；② `PlayerState` 新增 `skip_intro_done / skip_outro_done`（`start_current` 复位），纯函数 `skip_action(pos, dur, intro, intro_done, outro, outro_done, has_next) -> SkipAct::{None, SeekTo(f64), NextEp}`（片尾优先；守卫：总时长须 > 片头 / 片尾 + 5 秒；最后一集 / 单集 `has_next=false` 不跳片尾）；`apply_auto_skip` 在 `poll_player` 末尾执行（仅点播、Playing、未投屏）：片头 `seek_abs` + toast「已自动跳过片头 N 秒」，片尾 `advance_next_episode`（抽出与 `EndFile` 自动连播共用的切下一集函数，同步 `detail.ep_idx` / `ep_cursor` / `ep_reveal` / 历史）+ toast「已自动跳过片尾 N 秒，播放下一集」；③ 新增 3 项 `gui::player::tests`（`skip_action_*`），`cargo test --release` 68 passed；原生 GUI 实测（`.tools/ep_mock.py 18641` + `.tools/v311data`，20 秒测试片，设片头 5 / 片尾 5）：开播跳至 00:05 并 toast、每集约 10 秒自动切下一集（mock 日志 `1.mp4 → 2.mp4 → 3.mp4 → 4.mp4` 间隔 10–11s）、手动拖回 00:02 不重复跳、单集电影过片尾点不切集；`README_V3_11.md` 同步更新（本文） |
+| 0.3.12 | 2026-12-26 | 用户纠正 v0.3.11：「片头片尾的偏移时长放在设置里面是不对的，因为每部片的偏移量不同，要放在播放界面，增加两个按钮叫“片头”和“片尾”，点击按钮的时候，把当前播放进度记录为偏移量」→ ① 删除设置页「播放 · 自动跳过片头片尾」卡片（`views.rs::skip_row`）、`Act::SetSkipIntro / SetSkipOutro`、`MAX_SKIP_SECS` 与 `NativeData.skip_intro / skip_outro`；② 新增 `NativeData.skip_marks: HashMap<String, SkipMark{intro: Option<f64>, outro: Option<f64>}>`（键 `站点键|影片 id`，秒，0.1 秒精度；两项皆无移除条目；缺省空 map，旧 `native.json` 直接读）；③ 播放底栏新增 `PlayerBtn::MarkIntro`「片头」/ `PlayerBtn::MarkOutro`「片尾」（`btn_list` 点播分支在「选集」之后，单集电影也有、直播没有，全屏同样显示；已记录时按钮激活态 `Snap.intro_marked / outro_marked`）；`mark_intro / mark_outro` 把当前进度记为偏移：`intro_mark_at(pos)`（<1 秒 = 清除，否则四舍五入 0.1 秒）、`outro_mark_at(pos, dur)`（距结尾 `dur - pos`，总时长未知提示无法记录，<1 秒 = 清除），写 `native.json` + toast；只记录不回跳（置 `skip_intro_done = true` / `skip_outro_done = false`）；投屏中 / 未开始播放 / 缺影片标识给出对应 toast；④ `skip_action`（参数 u32 → f64）与 `apply_auto_skip` 改为按当前影片 `skip_marks` 判定执行；⑤ 新增 1 项单测 `intro_and_outro_marks_from_playback_position`、扩展 `vod_button_list_merges_prev_next_into_episodes` 与 `skip_action_handles_intro_and_outro_together`，`cargo test --release` 69 passed；原生 GUI 实测（`.tools/ep_mock.py 18641` + `.tools/v312data`，20 秒测试片）：设置页已无跳过卡片；停在 00:03 点「片头」→ toast「片头偏移已记录：00:03（本片每集自动跳过片头）」+ 按钮激活 + `skip_marks {"mockep|1": {"intro": 3.0}}`；停在 14.47 秒点「片尾」→ toast「片尾偏移已记录：距结尾 00:05（本片每集自动跳过片尾）」+ `outro: 5.5`；恢复播放越过 14.5 秒自动切第 3 集并跳片头到 00:03（toast「已自动跳过片头 00:03」）；在 00:00.13 点「片头」→ toast「已清除本片片头偏移」、`native.json` 只剩 `outro: 5.5`，重播第 4 集从 00:00.7 正常开始不再跳；单集电影、全屏控制条同样有「片头」「片尾」按钮；`README_V3_12.md` 同步更新（本文） |
