@@ -761,6 +761,7 @@ pub fn close_player(app: &mut App, ctx: &egui::Context) {
     }
     app.player = None;
     hide_video(app);
+    crate::win::hide_info_card();
     // 关闭播放器时一并结束投屏、清掉投屏面板；若处于全屏则先退回窗口
     app.cast_forget();
     if app.fullscreen {
@@ -1937,7 +1938,8 @@ pub(crate) fn fs_top_bar_visible(fullscreen: bool, cursor_y: Option<f32>, screen
             .unwrap_or(false)
 }
 
-/// 是否显示暂停大浮标（纯函数，v0.3.19）：本机播放中、已暂停、且没有被投屏面板 / 选集浮窗 / 信息卡片盖住。
+/// 是否显示暂停大浮标（纯函数，v0.3.19）：本机播放中、已暂停、且没有被投屏面板 / 选集浮窗盖住
+/// （v0.3.21 起视频信息卡片是独立浮窗、不遮画面中心，不再影响浮标）。
 pub(crate) fn pause_badge_wanted(
     status: PlayStatus,
     paused: bool,
@@ -2216,55 +2218,48 @@ fn draw_info_icon(p: &egui::Painter, pal: &theme::Palette, center: Pos2, hovered
     );
 }
 
-fn draw_info_card(
-    p: &egui::Painter,
-    pal: &theme::Palette,
+/// 视频信息卡片里的文字行（逻辑坐标相对卡片左上角；v0.3.21 起卡片改由独立浮窗用 GDI 绘制，
+/// 悬停时不再隐藏 mpv 子窗口，视频保持可见）。布局与截断规则沿用 egui 版本：头部标题 /
+/// 副标题、技术行（标签在左、值在 x+62，行距 20）、地址块（等宽 11.5px、行高 16.5px）。
+/// 颜色取自播放器深色调色板；头部分隔线由浮窗自绘。
+pub(crate) fn info_card_ops(
     card: Rect,
     subtitle: &str,
     tech: &[(&'static str, String)],
     urls: &[(&'static str, Vec<String>)],
-) {
-    theme::soft_shadow(p, card, 12.0);
-    p.rect_filled(card, Rounding::same(12.0), Color32::from_rgb(18, 22, 33));
-    p.rect_stroke(card, Rounding::same(12.0), Stroke::new(1.0_f32, Color32::from_rgb(54, 64, 86)));
-    let x = card.left() + INFO_PAD;
-    let right = card.right() - INFO_PAD;
-    p.text(
-        Pos2::new(x, card.top() + 12.0),
-        egui::Align2::LEFT_TOP,
-        "视频信息",
-        egui::FontId::proportional(15.5),
-        pal.text,
-    );
-    p.text(
-        Pos2::new(x, card.top() + 35.0),
-        egui::Align2::LEFT_TOP,
-        &theme::truncate(subtitle, right - x, 12.0),
-        egui::FontId::proportional(12.0),
-        pal.dim,
-    );
-    p.line_segment(
-        [Pos2::new(x, card.top() + 56.0), Pos2::new(right, card.top() + 56.0)],
-        Stroke::new(1.0_f32, Color32::from_rgb(36, 43, 60)),
-    );
+    pal: &theme::Palette,
+) -> Vec<crate::win::InfoCardText> {
+    let rgb = |c: egui::Color32| (c.r(), c.g(), c.b());
+    let mut out: Vec<crate::win::InfoCardText> = Vec::new();
+    let x = INFO_PAD;
+    let right = card.width() - INFO_PAD;
     let vx = x + INFO_LABEL_W;
     let vw = (right - vx).max(40.0);
-    let mut y = card.top() + INFO_HEAD_H;
+    let mut push = |px: f32, py: f32, pw: f32, text: String, size: f32, mono: bool, c: egui::Color32| {
+        out.push(crate::win::InfoCardText {
+            x: px,
+            y: py,
+            w: pw,
+            text,
+            size,
+            mono,
+            rgb: rgb(c),
+        });
+    };
+    push(x, 12.0, right - x, "视频信息".to_string(), 15.5, false, pal.text);
+    push(
+        x,
+        35.0,
+        right - x,
+        theme::truncate(subtitle, right - x, 12.0),
+        12.0,
+        false,
+        pal.dim,
+    );
+    let mut y = INFO_HEAD_H;
     for (label, val) in tech {
-        p.text(
-            Pos2::new(x, y),
-            egui::Align2::LEFT_TOP,
-            *label,
-            egui::FontId::proportional(12.0),
-            pal.dim,
-        );
-        p.text(
-            Pos2::new(vx, y - 0.5),
-            egui::Align2::LEFT_TOP,
-            &theme::truncate(val, vw, 12.5),
-            egui::FontId::proportional(12.5),
-            pal.text,
-        );
+        push(x, y, INFO_LABEL_W - 4.0, (*label).to_string(), 12.0, false, pal.dim);
+        push(vx, y - 0.5, vw, theme::truncate(val, vw, 12.5), 12.5, false, pal.text);
         y += INFO_ROW_H;
     }
     if !urls.is_empty() {
@@ -2274,25 +2269,14 @@ fn draw_info_card(
         for (label, lines) in urls {
             for (i, line) in lines.iter().enumerate() {
                 if i == 0 {
-                    p.text(
-                        Pos2::new(x, y + 1.0),
-                        egui::Align2::LEFT_TOP,
-                        *label,
-                        egui::FontId::proportional(12.0),
-                        pal.dim,
-                    );
+                    push(x, y + 1.0, INFO_LABEL_W - 4.0, (*label).to_string(), 12.0, false, pal.dim);
                 }
-                p.text(
-                    Pos2::new(vx, y),
-                    egui::Align2::LEFT_TOP,
-                    line,
-                    egui::FontId::monospace(11.5),
-                    pal.content,
-                );
+                push(vx, y, vw, line.clone(), 11.5, true, pal.content);
                 y += INFO_URL_LINE_H;
             }
         }
     }
+    out
 }
 
 /// 计算控制条上每个按钮的矩形（绘制与「选集」按钮悬停判定共用同一套布局）。
@@ -3031,11 +3015,11 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             use windows_sys::Win32::Foundation::HWND;
             let hw = h as HWND;
             // 投屏面板 / 选集浮窗打开时也要隐藏视频子窗口：mpv 子 HWND 永远盖在 egui 画布之上，
-            // 不隐藏的话面板会被视频画面挡住（只在 egui 层画了遮罩和面板）
+            // 不隐藏的话面板会被视频画面挡住（只在 egui 层画了遮罩和面板）。
+            // 视频信息卡片（v0.3.21）是独立浮窗、浮在视频之上，不再需要隐藏视频子窗口（不再黑屏）
             let want_visible = !snap.casting
                 && !app.cast.open
                 && !ep_open
-                && !info_open
                 && matches!(snap.status, PlayStatus::Starting | PlayStatus::Playing);
             if want_visible {
                 if px != app.video_rect_px {
@@ -3061,7 +3045,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             snap.status,
             snap.paused,
             snap.casting,
-            app.cast.open || ep_open || info_open,
+            app.cast.open || ep_open,
         );
         crate::win::sync_pause_badge(
             h as windows_sys::Win32::Foundation::HWND,
@@ -3069,6 +3053,24 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             (video_rect.center().x, video_rect.center().y),
             PAUSE_BADGE_D,
             ppp,
+        );
+    }
+
+    // 视频信息卡片浮窗（v0.3.14；v0.3.21 改为独立浮窗）：悬停「i」时浮在控制条上方，
+    // 直接压在视频之上，mpv 子窗口保持可见、视频照常播放（不再为露出卡片而黑屏）
+    #[cfg(windows)]
+    if let Some(h) = app.main_hwnd {
+        let ops = if info_open {
+            info_card_ops(info_card, &info_sub, &info_tech, &info_urls, &pal)
+        } else {
+            Vec::new()
+        };
+        crate::win::sync_info_card(
+            h as windows_sys::Win32::Foundation::HWND,
+            info_open,
+            (info_card.min.x, info_card.min.y, info_card.width(), info_card.height()),
+            ppp,
+            ops,
         );
     }
 
@@ -3319,10 +3321,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 }
             }
 
-            // 视频信息卡片（v0.3.14）：悬停「i」时浮在控制条上方（此时视频子窗口临时隐藏，卡片才不会被盖住）
-            if info_open {
-                draw_info_card(&p, &pal, info_card, &info_sub, &info_tech, &info_urls);
-            }
+            // 视频信息卡片已改由独立浮窗显示（v0.3.21，见上方 sync_info_card）：egui 层不再绘制
 
             // 画面区域中的状态提示
             if let Some(cn) = &snap.cast_name {
@@ -4409,5 +4408,43 @@ mod tests {
         let g2 = ep_panel_geom(sc, bar_top, Rect::from_min_size(Pos2::new(10.0, bar_top), Vec2::new(40.0, 28.0)), 60);
         let (p2, n2) = ep_quick_rects(g2.panel);
         assert!(p2.left() >= g2.panel.left() && n2.right() <= g2.panel.right());
+    }
+
+    #[test]
+    fn info_card_ops_layout_matches_overlay_window() {
+        let sc = screen();
+        let card = info_card_rect(sc, Pos2::new(1000.0, 600.0), 628.0, 200.0);
+        let tech = vec![("线路", "第1条".to_string()), ("编码", "h264".to_string())];
+        let urls = vec![(
+            "原始地址",
+            vec!["https://a.example/1.m3u8".to_string(), "https://a.example/2.m3u8".to_string()],
+        )];
+        let ops = info_card_ops(card, "测试剧", &tech, &urls, &crate::gui::theme::PLAYER_PAL);
+        // 标题 + 副标题 + 2 行技术信息（标签 + 值）+ 地址标签 + 2 行地址 = 9 条（分隔线由浮窗自绘）
+        assert_eq!(ops.len(), 9);
+        assert_eq!(ops[0].text, "视频信息");
+        assert_eq!((ops[0].x, ops[0].y), (INFO_PAD, 12.0));
+        assert_eq!(ops[1].text, "测试剧");
+        assert_eq!(ops[1].y, 35.0);
+        // 技术行：标签与值同一行，值在标签右侧 62px 起、行距 20
+        assert_eq!((ops[2].text.as_str(), ops[2].y), ("线路", INFO_HEAD_H));
+        assert_eq!(ops[3].text, "第1条");
+        assert_eq!(ops[3].x, INFO_PAD + INFO_LABEL_W);
+        assert!((ops[3].y - (INFO_HEAD_H - 0.5)).abs() < 0.01);
+        assert_eq!((ops[4].text.as_str(), ops[4].y), ("编码", INFO_HEAD_H + INFO_ROW_H));
+        assert_eq!(ops[5].text, "h264");
+        // 地址块：与上方空 6px，标签不换行、地址行等宽逐行 16.5px
+        assert_eq!(ops[6].text, "原始地址");
+        assert!(!ops[6].mono);
+        assert_eq!(ops[6].y, INFO_HEAD_H + 2.0 * INFO_ROW_H + 6.0 + 1.0);
+        let y0 = INFO_HEAD_H + 2.0 * INFO_ROW_H + 6.0;
+        assert!(ops[7].mono && ops[7].text.contains("a.example"));
+        assert!((ops[7].y - y0).abs() < 0.01);
+        assert!((ops[8].y - ops[7].y - INFO_URL_LINE_H).abs() < 0.01);
+        // 所有文字都在卡片左右内边距之内（浮窗按 w 截断）
+        for op in &ops {
+            assert!(op.x >= INFO_PAD - 0.01);
+            assert!(op.x + op.w <= card.width() - INFO_PAD + 0.01);
+        }
     }
 }

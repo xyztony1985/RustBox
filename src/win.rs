@@ -13,8 +13,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     FrameRgn, GetDC, GetStockObject, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB,
     BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -1339,9 +1340,297 @@ fn paint_pause_pixels(buf: &mut [u32], w: usize, h: usize) {
     }
 }
 
+// ───────────────────────────── 视频信息卡片浮窗（v0.3.21） ─────────────────────────────
+// 鼠标悬停底栏「i」圆圈时在控制条上方显示的视频信息卡片。此前卡片画在 egui 里，靠临时隐藏 mpv
+// 子窗口才不被视频盖住，导致悬停时整块视频黑屏；现在改为独立的无激活弹窗（owner = 主窗口、
+// 鼠标穿透），直接浮在视频之上：视频保持可见、继续播放。
+// 内容由 player.rs 的 `info_card_ops` 按 egui 同一套布局 / 截断规则算好，这里用 GDI 逐行绘制。
+
+const CARD_CLASS: &str = "RustBoxInfoCard";
+const CARD_BG: (u8, u8, u8) = (18, 22, 33);
+const CARD_BORDER: (u8, u8, u8) = (54, 64, 86);
+const CARD_LINE: (u8, u8, u8) = (36, 43, 60);
+const CARD_RADIUS: f32 = 12.0;
+/// 头部（标题 + 副标题）下方分隔线的 y（逻辑像素，与卡片布局一致）。
+const CARD_LINE_Y: f32 = 56.0;
+/// 卡片左右内边距（逻辑像素，与 player.rs `INFO_PAD` 一致）。
+const CARD_PAD: f32 = 16.0;
+static CARD_HWND: AtomicIsize = AtomicIsize::new(0);
+static CARD_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+/// 卡片里的一行文字（逻辑坐标相对卡片左上角；`w` 为可用宽度，超出时末尾省略号截断）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoCardText {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub text: String,
+    pub size: f32,
+    pub mono: bool,
+    pub rgb: (u8, u8, u8),
+}
+
+#[derive(Clone)]
+struct CardState {
+    ppp: f32,
+    w_px: i32,
+    h_px: i32,
+    items: Vec<InfoCardText>,
+}
+
+static CARD_STATE: Mutex<Option<CardState>> = Mutex::new(None);
+
+/// 把卡片在主窗口客户区内的逻辑矩形换算成屏幕物理像素矩形（纯函数便于测试）。
+fn info_card_screen_rect(origin: (i32, i32), rect: (f32, f32, f32, f32), ppp: f32) -> (i32, i32, i32, i32) {
+    let ppp = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
+    (
+        origin.0 + (rect.0 * ppp).round() as i32,
+        origin.1 + (rect.1 * ppp).round() as i32,
+        (rect.2 * ppp).round().max(1.0) as i32,
+        (rect.3 * ppp).round().max(1.0) as i32,
+    )
+}
+
+/// 每帧同步视频信息卡片浮窗：`rect` = 卡片在主窗口客户区内的逻辑矩形 (x, y, w, h)，
+/// `items` = 卡片文字（逻辑坐标相对卡片左上角）。`show = false` 时隐藏并忘掉位置。
+/// 内容 / 位置未变化时不做重绘（每帧只做几次比较）。
+pub fn sync_info_card(main: HWND, show: bool, rect: (f32, f32, f32, f32), ppp: f32, items: Vec<InfoCardText>) {
+    unsafe {
+        let mut h = CARD_HWND.load(Ordering::Relaxed) as HWND;
+        if h.is_null() {
+            if !show {
+                return;
+            }
+            h = create_info_card_window(main);
+            if h.is_null() {
+                return;
+            }
+            CARD_HWND.store(h as isize, Ordering::Relaxed);
+        }
+        if !show {
+            if IsWindowVisible(h) != 0 {
+                ShowWindow(h, SW_HIDE);
+            }
+            *CARD_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if ClientToScreen(main, &mut origin) == 0 {
+            return;
+        }
+        let prect = info_card_screen_rect((origin.x, origin.y), rect, ppp);
+        let rect_changed = {
+            let mut last = CARD_RECT.lock().unwrap_or_else(|e| e.into_inner());
+            let c = *last != Some(prect);
+            *last = Some(prect);
+            c
+        };
+        let ppp_n = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
+        let content_changed = {
+            let mut st = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let c = match st.as_ref() {
+                Some(s) => {
+                    s.ppp != ppp_n || s.w_px != prect.2 || s.h_px != prect.3 || s.items != items
+                }
+                None => true,
+            };
+            if c {
+                *st = Some(CardState {
+                    ppp: ppp_n,
+                    w_px: prect.2,
+                    h_px: prect.3,
+                    items,
+                });
+            }
+            c
+        };
+        if rect_changed {
+            let r = ((CARD_RADIUS * ppp_n).round() as i32).max(2);
+            let rgn = CreateRoundRectRgn(0, 0, prect.2 + 1, prect.3 + 1, r * 2, r * 2);
+            if !rgn.is_null() {
+                SetWindowRgn(h, rgn, 1);
+            }
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                prect.0,
+                prect.1,
+                prect.2,
+                prect.3,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+        if content_changed || rect_changed {
+            InvalidateRect(h, std::ptr::null(), 0);
+        }
+        if IsWindowVisible(h) == 0 {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            InvalidateRect(h, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// 播放器关闭 / 离开播放界面时收起信息卡片浮窗。
+pub fn hide_info_card() {
+    unsafe {
+        let h = CARD_HWND.load(Ordering::Relaxed) as HWND;
+        *CARD_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if !h.is_null() && IsWindowVisible(h) != 0 {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+unsafe fn create_info_card_window(main: HWND) -> HWND {
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls: Vec<u16> = CARD_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(info_card_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls.as_ptr(),
+    };
+    RegisterClassW(&wc);
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        cls.as_ptr(),
+        std::ptr::null(),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        main, // owner：永远压在视频子窗口之上、随主窗口最小化隐藏、不进 Alt-Tab
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    )
+}
+
+unsafe extern "system" fn info_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_info_card(hwnd);
+            0
+        }
+        WM_NCHITTEST => -1, // HTTRANSPARENT：卡片不挡鼠标（悬停判定靠全局光标轮询）
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn make_card_font(fpx: i32, mono: bool) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    let face: Vec<u16> = if mono { "Consolas" } else { "Microsoft YaHei UI" }
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    CreateFontW(
+        -fpx.max(8),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
+        face.as_ptr(),
+    )
+}
+
+unsafe fn paint_info_card(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let bg = CreateSolidBrush(rgb_ref(CARD_BG));
+    FillRect(hdc, &rc, bg);
+    DeleteObject(bg);
+    let state = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(st) = state {
+        let ppp = if st.ppp.is_finite() && st.ppp >= 1.0 { st.ppp } else { 1.0 };
+        let lw = (ppp.round() as i32).max(1);
+        // 描边：沿客户区四边走一圈（圆角由窗口区域裁出，与悬停提示窗一致）
+        let border = CreateSolidBrush(rgb_ref(CARD_BORDER));
+        let rgn = CreateRectRgn(0, 0, rc.right, rc.bottom);
+        FrameRgn(hdc, rgn, border, lw, lw);
+        DeleteObject(rgn);
+        DeleteObject(border);
+        // 头部分隔线
+        let ly = (CARD_LINE_Y * ppp).round() as i32;
+        let lx0 = (CARD_PAD * ppp).round() as i32;
+        let lx1 = (rc.right - lx0).max(lx0);
+        let mut line = RECT {
+            left: lx0,
+            top: ly,
+            right: lx1,
+            bottom: ly + lw,
+        };
+        let lb = CreateSolidBrush(rgb_ref(CARD_LINE));
+        FillRect(hdc, &line, lb);
+        DeleteObject(lb);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        for it in &st.items {
+            let fpx = ((it.size * ppp).round() as i32).max(8);
+            let font = make_card_font(fpx, it.mono);
+            if font.is_null() {
+                continue;
+            }
+            let old = SelectObject(hdc, font);
+            SetTextColor(hdc, rgb_ref(it.rgb));
+            let mut trc = RECT {
+                left: (it.x * ppp).round() as i32,
+                top: (it.y * ppp).round() as i32,
+                right: ((it.x + it.w) * ppp).round() as i32,
+                bottom: ((it.y + it.size * 1.9) * ppp).round() as i32,
+            };
+            let text: Vec<u16> = it.text.encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut trc,
+                DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(font);
+        }
+    }
+    EndPaint(hwnd, &ps);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_card_rect_scales_with_dpi_into_screen_pixels() {
+        // 100% 缩放：逻辑矩形按客户区原点偏移到屏幕坐标
+        assert_eq!(
+            info_card_screen_rect((40, 30), (784.0, 356.0, 480.0, 250.0), 1.0),
+            (824, 386, 480, 250)
+        );
+        // 200% 缩放：位置与尺寸都乘 2
+        assert_eq!(
+            info_card_screen_rect((40, 30), (784.0, 356.0, 480.0, 250.0), 2.0),
+            (40 + 1568, 30 + 712, 960, 500)
+        );
+        // 非法 ppp 退回 1.0；宽高至少 1px
+        assert_eq!(info_card_screen_rect((0, 0), (0.0, 0.0, 0.0, 0.0), 0.0), (0, 0, 1, 1));
+    }
 
     #[test]
     fn title_tip_texts_cover_cast_and_fullscreen_states() {

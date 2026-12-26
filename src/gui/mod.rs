@@ -2865,6 +2865,7 @@ impl eframe::App for App {
             }
             if self.player.is_none() {
                 crate::win::hide_pause_badge();
+                crate::win::hide_info_card();
             }
             match crate::win::take_title_action() {
                 crate::win::TITLE_ACT_CAST => self.cast_open(),
