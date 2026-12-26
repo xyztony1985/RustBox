@@ -2267,21 +2267,30 @@ impl App {
             self.toast("外观已设为跟随系统");
         }
 
-        // 顶部搜索框 + 搜索按钮（位于外观按钮左边）
-        let btn_w = 62.0;
+        // 顶部搜索条（v0.3.9）：输入框 + 「搜索」按钮合并为一个圆角输入条，与顶栏 / 标题栏连成一体
+        let group_h = 38.0;
+        let btn_w = 60.0;
         let input_w = (bar.width() * 0.30).clamp(190.0, 320.0);
         let search_right = tbtn.left() - 12.0;
+        let group_rect = Rect::from_min_size(
+            Pos2::new(
+                search_right - btn_w - input_w - 6.0,
+                bar.top() + (theme::TOP_H - group_h) / 2.0,
+            ),
+            Vec2::new(btn_w + input_w + 6.0, group_h),
+        );
         let btn_rect = Rect::from_min_size(
-            Pos2::new(search_right - btn_w, bar.top() + 11.0),
-            Vec2::new(btn_w, 36.0),
+            Pos2::new(group_rect.right() - btn_w - 3.0, group_rect.top() + 3.0),
+            Vec2::new(btn_w, group_h - 6.0),
         );
         let input_rect = Rect::from_min_size(
-            Pos2::new(btn_rect.left() - 8.0 - input_w, bar.top() + 11.0),
-            Vec2::new(input_w, 36.0),
+            Pos2::new(group_rect.left() + 1.0, group_rect.top() + 1.0),
+            Vec2::new(group_rect.width() - btn_w - 8.0, group_h - 2.0),
         );
+        theme::draw_field_group(&p, group_rect, false);
         theme::icon_search(
             &p,
-            Pos2::new(input_rect.left() + 18.0, input_rect.center().y),
+            Pos2::new(input_rect.left() + 18.0, group_rect.center().y),
             14.0,
             pal.dim,
         );
@@ -2290,20 +2299,23 @@ impl App {
             input_rect,
             egui::TextEdit::singleline(&mut self.search.wd)
                 .id(te_id)
+                .frame(false)
                 .hint_text("搜索片名，回车搜索")
                 .font(egui::FontId::proportional(14.5))
                 .margin(egui::Margin {
-                    left: 32.0,
-                    right: 10.0,
+                    left: 34.0,
+                    right: 8.0,
                     top: 8.0,
                     bottom: 8.0,
                 }),
         );
-        if resp.has_focus() {
+        let s_focus = self.focus.push(input_rect, Act::FocusTopSearch);
+        let typing = resp.has_focus();
+        if typing || s_focus {
             p.rect_stroke(
-                input_rect.expand(1.5),
-                Rounding::same(theme::R_CHIP + 1.5),
-                Stroke::new(2.0, pal.accent),
+                group_rect.expand(if typing { 0.5 } else { 1.0 }),
+                Rounding::same(theme::R_BTN + if typing { 0.5 } else { 1.0 }),
+                Stroke::new(if typing { 2.0 } else { 2.5 }, pal.accent),
             );
         }
         if resp.lost_focus() {
@@ -2311,14 +2323,6 @@ impl App {
             if enter {
                 self.pending = Some(Act::DoSearch);
             }
-        }
-        let s_focus = self.focus.push(input_rect, Act::FocusTopSearch);
-        if s_focus && !resp.has_focus() {
-            p.rect_stroke(
-                input_rect.expand(1.5),
-                Rounding::same(theme::R_CHIP + 1.5),
-                Stroke::new(3.0, pal.accent),
-            );
         }
         let bresp = theme::hit(ui, btn_rect, "top_search_btn");
         let bfoc = self.focus.push(btn_rect, Act::DoSearch);
@@ -2437,7 +2441,28 @@ impl eframe::App for App {
         // 每帧确认标题栏 / 任务栏图标仍是 exe 内嵌图标（win/frame 可能再次覆盖 WM_SETICON；一致时只查询不设置）
         #[cfg(windows)]
         if let Some(h) = self.main_hwnd {
-            crate::win::ensure_window_icon(h as windows_sys::Win32::Foundation::HWND);
+            use windows_sys::Win32::Foundation::HWND;
+            let hwnd = h as HWND;
+            crate::win::ensure_window_icon(hwnd);
+            // 标题栏跟随外观（v0.3.9）：普通页面 = 当前主题顶栏同色；播放界面固定暗色（黑）→ 标题栏也暗色，不再突兀
+            let (dark, cap, txt, brd) = if self.player.is_some() {
+                let p = theme::PLAYER_PAL;
+                (
+                    true,
+                    (0u8, 0u8, 0u8),
+                    (p.text.r(), p.text.g(), p.text.b()),
+                    (22u8, 27u8, 40u8),
+                )
+            } else {
+                let pal = theme::palette();
+                (
+                    theme::is_dark(),
+                    (pal.panel.r(), pal.panel.g(), pal.panel.b()),
+                    (pal.text.r(), pal.text.g(), pal.text.b()),
+                    (pal.line.r(), pal.line.g(), pal.line.b()),
+                )
+            };
+            crate::win::ensure_titlebar(hwnd, dark, cap, txt, brd);
         }
 
         while let Ok(m) = self.rx.try_recv() {

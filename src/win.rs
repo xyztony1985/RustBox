@@ -133,6 +133,49 @@ pub fn ensure_window_icon(hwnd: HWND) {
     }
 }
 
+/// 标题栏主题（v0.3.9）：让 Windows 原生标题栏跟随应用外观——深色主题 / 播放界面（固定暗色）时
+/// 标题栏用深色（DWM 沉浸式深色模式 + 自定义标题栏底色 / 文字色 / 边框色），浅色主题用浅色；
+/// 普通页面的标题栏底色与应用顶栏（`panel`）相同，视觉上连成一体。
+/// 参数：`dark` 是否深色；`caption / text / border` 为 RGB 颜色。缓存上次设置值，状态不变时不重复调 DWM。
+pub fn ensure_titlebar(
+    hwnd: HWND,
+    dark: bool,
+    caption: (u8, u8, u8),
+    text: (u8, u8, u8),
+    border: (u8, u8, u8),
+) {
+    use std::sync::Mutex;
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    // (dark, caption COLORREF, text COLORREF, border COLORREF)
+    static LAST: Mutex<Option<(bool, u32, u32, u32)>> = Mutex::new(None);
+    let cref = |c: (u8, u8, u8)| (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16);
+    let (cap, txt, brd) = (cref(caption), cref(text), cref(border));
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == Some((dark, cap, txt, brd)) {
+            return;
+        }
+        *last = Some((dark, cap, txt, brd));
+    }
+    // DWM 窗口属性编号（Win10 1809+ 支持沉浸式深色模式；Win11 22H2+ 支持自定义标题栏颜色）
+    const ATTR_DARK: u32 = 20; // DWMWA_USE_IMMERSIVE_DARK_MODE
+    const ATTR_DARK_OLD: u32 = 19; // Win10 1809–1909 的旧编号
+    const ATTR_BORDER: u32 = 34; // DWMWA_BORDER_COLOR
+    const ATTR_CAPTION: u32 = 35; // DWMWA_CAPTION_COLOR
+    const ATTR_TEXT: u32 = 36; // DWMWA_TEXT_COLOR
+    unsafe {
+        let flag: i32 = if dark { 1 } else { 0 };
+        let hr = DwmSetWindowAttribute(hwnd, ATTR_DARK, &flag as *const i32 as *const _, 4);
+        if hr != 0 {
+            DwmSetWindowAttribute(hwnd, ATTR_DARK_OLD, &flag as *const i32 as *const _, 4);
+        }
+        // 三项颜色属性在不支持的旧系统上会返回错误：忽略即可，仍保留上面的深色模式开关
+        DwmSetWindowAttribute(hwnd, ATTR_CAPTION, &cap as *const u32 as *const _, 4);
+        DwmSetWindowAttribute(hwnd, ATTR_TEXT, &txt as *const u32 as *const _, 4);
+        DwmSetWindowAttribute(hwnd, ATTR_BORDER, &brd as *const u32 as *const _, 4);
+    }
+}
+
 /// 在主窗口内创建一个隐藏的子窗口，作为 mpv 的视频输出目标。
 pub fn create_video_child(parent: HWND) -> Option<HWND> {
     unsafe {

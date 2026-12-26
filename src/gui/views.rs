@@ -1806,19 +1806,30 @@ impl App {
                         12.5,
                         pal.dim,
                     );
-                    let input_rect = Rect::from_min_size(c2.min + Vec2::new(18.0, 76.0), Vec2::new(w - 36.0 - 122.0, 42.0));
+                    // 表单融合（v0.3.9）：输入框 + 「加载」按钮合并成一条圆角输入条
+                    let group = Rect::from_min_size(c2.min + Vec2::new(18.0, 76.0), Vec2::new(w - 36.0, 44.0));
+                    let btn = Rect::from_min_size(
+                        Pos2::new(group.right() - 3.0 - 92.0, group.top() + 4.0),
+                        Vec2::new(92.0, 36.0),
+                    );
+                    let input_rect = Rect::from_min_size(
+                        Pos2::new(group.left() + 1.0, group.top() + 1.0),
+                        Vec2::new(group.width() - 92.0 - 10.0, group.height() - 2.0),
+                    );
+                    theme::draw_field_group(&p, group, false);
                     let resp = ui.put(
                         input_rect,
                         egui::TextEdit::singleline(&mut self.settings_input)
                             .id(egui::Id::new(ID_SETTINGS_INPUT))
+                            .frame(false)
                             .hint_text("粘贴配置地址，回车或点右侧「加载」")
                             .font(egui::FontId::proportional(15.0))
-                            .margin(egui::Margin::symmetric(12.0, 9.0)),
+                            .margin(egui::Margin::symmetric(12.0, 10.0)),
                     );
                     if resp.has_focus() {
                         p.rect_stroke(
-                            input_rect.expand(1.5),
-                            Rounding::same(theme::R_CHIP + 1.5),
+                            group.expand(0.5),
+                            Rounding::same(theme::R_BTN + 0.5),
                             Stroke::new(2.0, pal.accent),
                         );
                     }
@@ -1828,7 +1839,6 @@ impl App {
                             self.pending = Some(Act::LoadSettingsConfig);
                         }
                     }
-                    let btn = Rect::from_min_size(Pos2::new(input_rect.right() + 12.0, input_rect.top() + 2.0), Vec2::new(96.0, 40.0));
                     let bresp = theme::hit(ui, btn, "cfg_load_btn");
                     let focused = self.focus.push(btn, Act::LoadSettingsConfig);
                     theme::draw_button(&p, btn, focused, bresp.hovered(), if self.cfg_loading { "加载中…" } else { "加载" }, true);

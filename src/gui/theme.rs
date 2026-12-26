@@ -104,7 +104,7 @@ pub const LIGHT_PAL: Palette = Palette {
     card: Color32::from_rgb(255, 255, 255),
     card_hi: Color32::from_rgb(232, 238, 251),
     line: Color32::from_rgb(223, 228, 238),
-    input_bg: Color32::from_rgb(255, 255, 255),
+    input_bg: Color32::from_rgb(242, 245, 250),
     text: Color32::from_rgb(25, 31, 45),
     card_title: Color32::from_rgb(38, 46, 62),
     content: Color32::from_rgb(64, 74, 92),
@@ -588,6 +588,19 @@ pub fn panel_box(p: &egui::Painter, rect: Rect, fill: Color32, focused: bool, ra
             Stroke::new(2.5, pal.accent),
         );
     }
+}
+
+/// 合并式输入条底框（输入框 + 内嵌按钮，如顶栏搜索 / 设置页「加载新配置」）：
+/// 圆角 R_BTN 的输入底色 + 细描边；聚焦时由调用方在整体外再画强调色环。
+pub fn draw_field_group(p: &egui::Painter, rect: Rect, focused: bool) {
+    let pal = palette();
+    p.rect_filled(rect, Rounding::same(R_BTN), pal.input_bg);
+    let stroke = if focused {
+        Stroke::new(2.0, pal.accent)
+    } else {
+        Stroke::new(1.0, pal.line)
+    };
+    p.rect_stroke(rect, Rounding::same(R_BTN), stroke);
 }
 
 /// 标题（左侧一条强调色竖条 + 正文色标题）：首页分区标题 / 设置卡片标题用。
