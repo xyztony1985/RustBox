@@ -1602,7 +1602,10 @@ impl App {
                 let res = match relay {
                     Some(r) => {
                         let t0 = Instant::now();
-                        let ok = r.wait_ready(1_200_000, 3500, Duration::from_secs(25));
+                        // v0.3.27：预热门槛从 1.2MB / 3.5s 降到 256KB / 2s。HLS 快路径直接从目标分片起抓、首帧约 0.5 秒，
+                        // 且转码比实时快，电视开播后缓冲会继续拉大；低门槛可让电视早 1~4 秒开始取流（慢网络更明显），
+                        // 又不至于让电视连上空等而断开（v0.3.24 旧探针路径实测 5–9 秒才有首字节，才需要 3.5 秒门槛）
+                        let ok = r.wait_ready(256_000, 2_000, Duration::from_secs(25));
                         let st = r.status();
                         crate::castrelay::dbg_log(&format!(
                             "wait_ready ok={} stop={} ms={} produced={} out_ms={} err={:?}",
@@ -1728,7 +1731,6 @@ impl App {
         self.cast.next_started = None;
         self.cast.relay_err.clear();
         self.cast.relay_warned = false;
-        self.cast.pos_base_ms = start_ms.max(0);
         self.cast.pos_t0 = None;
         self.cast.relay_client = false;
         self.cast.resume_tries = 0;
@@ -1741,6 +1743,8 @@ impl App {
             "next_prefetch adopt ep={} start_ms={} produced={} out_ms={} finished={}",
             ep_idx, start_ms, pst.produced, pst.out_ms, pst.finished
         ));
+        // 界面时间基准用中继实际起点（HLS 对齐到的分片起点可能略早于请求的位置）
+        self.cast.pos_base_ms = pst.start_ms.max(0);
         self.cast.relay = Some(next);
         self.spawn_cast_play(dev, target, title, "cast-play");
         true
@@ -2308,8 +2312,15 @@ impl App {
                 match res {
                     Ok(relay) => {
                         let target = relay.url().to_string();
+                        // 实际起转位置以中继为准：HLS 会按分片对齐（可能比请求的位置早零点几秒到几秒），
+                        // 界面时间 / 续播位置都必须用对齐后的起点，否则电视已播位置会算偏
+                        let actual_start = relay.status().start_ms.max(0);
+                        crate::castrelay::dbg_log(&format!(
+                            "relay_ready seq={} req_start_ms={} actual_start_ms={}",
+                            seq, start_ms, actual_start
+                        ));
                         self.cast.relay = Some(relay);
-                        self.cast.pos_base_ms = start_ms.max(0);
+                        self.cast.pos_base_ms = actual_start;
                         self.cast.pos_t0 = None;
                         self.cast.relay_client = false;
                         self.cast.relay_err.clear();

@@ -2721,6 +2721,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -2771,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "axum",
  "clap",

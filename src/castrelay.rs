@@ -4,11 +4,19 @@
 //! **分块**转成一段连续的 MPEG-TS 流，再通过本机 HTTP 服务「边转边喂」给电视：
 //! 电视连上来就能从第一块开始播，不必等整个文件转完，后续块转好后无缝接在后面。
 //!
-//! 流程：
-//! 1. `Relay::start` 先用 `ffmpeg -i` 快速探测片源（视频 / 音频编码、时长、是否直播），
-//!    决定「直拷」（H.264 + AAC/MP3，只换封装，几乎不占 CPU）还是「转码」（H.264/AAC 重编码）；
-//! 2. 绑定 `0.0.0.0:0` 起最小 HTTP 服务，返回 `http://<与电视同网段的本机 IP>:<端口>/cast/<token>.ts`；
-//!    同时立刻启动 ffmpeg 预转一小段（`PREBUF_MAX`），电视的 GET 一到就有数据可发；
+//! 流程（v0.3.27 起，起播更快、起点更准）：
+//! 1. 先看片源是不是 HLS：是就**自己取 m3u8**（master → 变体，通常 1~2 个请求）并解析分片列表——
+//!    点播（`#EXT-X-ENDLIST` / `VOD`）直接裁剪出「从当前播放位置所在分片开始」的播放列表，
+//!    由本机 HTTP 服务提供给 ffmpeg（`/cast/<token>.m3u8`）：ffmpeg 一开读就抓目标分片转码，
+//!    不再先把开头分片读一遍再用 `-ss` 跳转（旧流程 `ffmpeg -i` 探测 HLS 要 5~8 秒，6 秒超时还会被
+//!    误判成直播把起点置 0 从头转）；直播 HLS 原样交给 ffmpeg。HLS 一律重编码（插播广告 / 拼接点
+//!    会换分辨率 / 帧率 / 时间戳，直拷会让老电视卡死），后面还有 `#EXT-X-DISCONTINUITY` 时
+//!    再用小数据量快探测片源帧率，加 `-vf fps=<帧率>` 归一成恒定帧率；
+//! 2. 不是 HLS（或取列表失败）退回 `ffmpeg -i` 探测编码与时长，决定「直拷」（H.264 + AAC/MP3，
+//!    只换封装，几乎不占 CPU）还是「转码」，需要时在输入端 `-ss` 跳转；探测超时按「时长未知」
+//!    继续并保留起点（不再当成直播把起点置 0）；
+//! 3. 绑定 `0.0.0.0:0` 起最小 HTTP 服务，返回 `http://<与电视同网段的本机 IP>:<端口>/cast/<token>.ts`；
+//!    同时立刻启动 ffmpeg 预转一小段，电视的 GET 一到就有数据可发；
 //! 3. ffmpeg 写到 stdout 的 MPEG-TS 由读线程追加进共享缓冲；缓冲最多领先已发送字节
 //!    `AHEAD_MAX`（无客户端时 `PREBUF_MAX`）——电视播到哪、转码就转到哪，内存有界；
 //! 4. 电视的 GET 直接接管预缓冲会话；若中途断开后重新 GET，则丢弃旧会话、从头重新转码；
@@ -166,6 +174,272 @@ pub fn parse_probe_fps(text: &str) -> Option<String> {
         None
     }
 }
+
+// ───────────────────────────── HLS 播放列表快速探测与裁剪（v0.3.27） ─────────────────────────────
+
+/// HLS 媒体播放列表里的一个分片。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HlsSegment {
+    /// 分片在整条片源中的起始时间（毫秒）
+    pub start_ms: i64,
+    /// 分片时长（毫秒）
+    pub dur_ms: i64,
+    /// 分片绝对地址
+    pub url: String,
+    /// 该分片之前有 `#EXT-X-DISCONTINUITY`（插播广告 / 拼接点：分辨率、帧率、时间戳可能突变）
+    pub discontinuity: bool,
+}
+
+/// 解析后的 HLS 媒体播放列表。
+#[derive(Clone, Debug, Default)]
+pub struct HlsPlaylist {
+    pub segments: Vec<HlsSegment>,
+    /// 有 `#EXT-X-ENDLIST`（点播完整列表）
+    pub end_list: bool,
+    /// 有 `#EXT-X-PLAYLIST-TYPE:VOD`
+    pub vod_type: bool,
+    /// 所有分片时长之和（毫秒）
+    pub total_ms: i64,
+    /// `#EXT-X-MEDIA-SEQUENCE`
+    pub media_sequence: u64,
+    /// 第一个分片之前的全局标签行（VERSION / TARGETDURATION / KEY / MAP 等，URI 已补全为绝对地址）
+    pub header_tags: Vec<String>,
+    /// 每个分片自己的标签行（EXTINF / DISCONTINUITY / KEY / BYTERANGE 等，与 `segments` 一一对应）
+    pub seg_tags: Vec<Vec<String>>,
+}
+
+impl HlsPlaylist {
+    /// 点播（有 ENDLIST 或声明 VOD）：可安全裁剪并从任意分片起播
+    pub fn is_vod(&self) -> bool {
+        self.end_list || self.vod_type
+    }
+}
+
+/// 把播放列表里的相对地址按 `base` 解析成绝对地址（已是绝对地址或解析失败时原样返回）。
+pub fn resolve_url(base: &str, rel: &str) -> String {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return String::new();
+    }
+    let low = rel.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return rel.to_string();
+    }
+    match url::Url::parse(base).ok().and_then(|b| b.join(rel).ok()) {
+        Some(u) => u.to_string(),
+        None => rel.to_string(),
+    }
+}
+
+/// master 播放列表里挑变体：取第一个 `#EXT-X-STREAM-INF` 之后紧跟的那行地址
+/// （与 ffmpeg 的 HLS 解复用器选择一致）。不是 master 列表时返回 None。
+pub fn pick_master_variant(text: &str, base_url: &str) -> Option<String> {
+    let mut it = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    while let Some(l) = it.next() {
+        if l.starts_with("#EXT-X-STREAM-INF") {
+            for nxt in it.by_ref() {
+                if !nxt.starts_with('#') {
+                    return Some(resolve_url(base_url, nxt));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 把标签行里的 `URI="..."` 属性（`#EXT-X-KEY` / `#EXT-X-MAP` 等）解析成绝对地址。
+fn rewrite_uri_attr(tag: &str, base: &str) -> String {
+    let Some(pos) = tag.find("URI=\"") else {
+        return tag.to_string();
+    };
+    let start = pos + 5;
+    let Some(end_rel) = tag[start..].find('"') else {
+        return tag.to_string();
+    };
+    let end = start + end_rel;
+    let abs = resolve_url(base, &tag[start..end]);
+    format!("{}{}{}", &tag[..start], abs, &tag[end..])
+}
+
+/// 解析 HLS 媒体播放列表文本（`base_url` 为播放列表自身地址，用于把相对分片 / 密钥地址补全）。
+/// 不是有效媒体播放列表（没有分片）时返回 None。
+pub fn parse_hls_media(text: &str, base_url: &str) -> Option<HlsPlaylist> {
+    let mut pl = HlsPlaylist::default();
+    let mut pending: Vec<String> = Vec::new();
+    let mut pending_disc = false;
+    let mut pending_dur_ms: Option<i64> = None;
+    let mut cum: i64 = 0;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if line.starts_with("#EXT-X-ENDLIST") {
+                pl.end_list = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+                pl.media_sequence = rest.trim().parse().unwrap_or(0);
+                continue;
+            }
+            if line.to_ascii_uppercase().starts_with("#EXT-X-PLAYLIST-TYPE:") && line.to_ascii_uppercase().contains("VOD") {
+                pl.vod_type = true;
+            }
+            if line.starts_with("#EXT-X-DISCONTINUITY") {
+                pending_disc = true;
+            }
+            if let Some(rest) = line.strip_prefix("#EXTINF:") {
+                let d = rest.split(',').next().unwrap_or("").trim().parse::<f64>().unwrap_or(0.0);
+                pending_dur_ms = Some((d.max(0.0) * 1000.0).round() as i64);
+            }
+            let tag = rewrite_uri_attr(line, base_url);
+            if pl.segments.is_empty() && pending.is_empty() && pending_dur_ms.is_none() && !pending_disc {
+                // 第一个分片之前的全局标签
+                pl.header_tags.push(tag);
+            } else {
+                pending.push(tag);
+            }
+            continue;
+        }
+        // 分片地址行
+        let dur_ms = pending_dur_ms.take().unwrap_or(0);
+        pl.segments.push(HlsSegment {
+            start_ms: cum,
+            dur_ms,
+            url: resolve_url(base_url, line),
+            discontinuity: pending_disc,
+        });
+        pl.seg_tags.push(std::mem::take(&mut pending));
+        pending_disc = false;
+        cum += dur_ms;
+    }
+    if pl.segments.is_empty() {
+        return None;
+    }
+    pl.total_ms = cum;
+    Some(pl)
+}
+
+/// 起点对应的分片序号：分片起点 ≤ 目标位置 的最后一个分片（目标在开头时取第 0 个）。
+/// 分片是 HLS 的最小可寻址单位，实际起播时间就是该分片的起点（最多比目标早一个分片时长）。
+pub fn hls_start_index(pl: &HlsPlaylist, start_ms: i64) -> usize {
+    if pl.segments.is_empty() {
+        return 0;
+    }
+    let req = start_ms.max(0);
+    let idx = pl.segments.partition_point(|s| s.start_ms <= req);
+    idx.saturating_sub(1).min(pl.segments.len() - 1)
+}
+
+/// 生成「从第 `idx` 个分片开始」的裁剪播放列表（相对地址已补全为绝对地址）：
+/// 直接把起始分片作为列表第一项，ffmpeg 一开读就抓目标分片转码，不必先读开头分片再 `-ss` 跳转。
+/// 起始分片之前的 `#EXT-X-KEY` / `#EXT-X-MAP` 等状态标签保留在头部，分片自带的标签（含不连续点）原样保留。
+/// 返回 (播放列表文本, 实际起点毫秒)。
+pub fn trim_hls_playlist(pl: &HlsPlaylist, idx: usize) -> (String, i64) {
+    if pl.segments.is_empty() {
+        return (String::new(), 0);
+    }
+    let idx = idx.min(pl.segments.len() - 1);
+    let mut out = String::from("#EXTM3U\n");
+    let mut has_type = false;
+    for tag in &pl.header_tags {
+        if tag.starts_with("#EXT-X-MEDIA-SEQUENCE") || tag.starts_with("#EXT-X-ENDLIST") {
+            continue;
+        }
+        if tag.starts_with("#EXT-X-PLAYLIST-TYPE") {
+            has_type = true;
+        }
+        out.push_str(tag);
+        out.push('\n');
+    }
+    if !has_type {
+        out.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n");
+    }
+    out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", pl.media_sequence + idx as u64));
+    // 起始分片之前的加密密钥 / fMP4 初始化段状态要带到裁剪列表头部（密钥可能在列表中轮换、MAP 只声明一次）
+    let (mut last_key, mut last_map) = (None::<String>, None::<String>);
+    for i in 0..idx {
+        if let Some(tags) = pl.seg_tags.get(i) {
+            for t in tags {
+                if t.starts_with("#EXT-X-KEY") {
+                    last_key = Some(t.clone());
+                } else if t.starts_with("#EXT-X-MAP") {
+                    last_map = Some(t.clone());
+                }
+            }
+        }
+    }
+    if let Some(k) = last_key {
+        out.push_str(&k);
+        out.push('\n');
+    }
+    if let Some(m) = last_map {
+        out.push_str(&m);
+        out.push('\n');
+    }
+    for i in idx..pl.segments.len() {
+        if let Some(tags) = pl.seg_tags.get(i) {
+            for t in tags {
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+        out.push_str(&pl.segments[i].url);
+        out.push('\n');
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    (out, pl.segments[idx].start_ms)
+}
+
+/// 判断地址看起来是 HLS 播放列表（http(s) 且路径含 `.m3u8`）。
+fn looks_like_hls(src: &str) -> bool {
+    let s = src.trim();
+    if !is_http(s) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    let before_q = lower.split('?').next().unwrap_or("");
+    before_q.contains(".m3u8")
+}
+
+/// 同步 GET 文本（阻塞版 reqwest，跑在独立线程里，避免嵌套运行时问题）。
+/// UA / Referer 与 ffmpeg 拉流保持一致（不少站点校验防盗链）。返回 (重定向后的最终地址, 文本)。
+fn http_get_text(url: &str, ua: &str, referer: &str, timeout: Duration) -> Result<(String, String), String> {
+    let (url_s, ua_s, ref_s) = (url.to_string(), ua.trim().to_string(), referer.trim().to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cast-hls-get".into())
+        .spawn(move || {
+            let res = (|| -> Result<(String, String), String> {
+                let mut b = reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_secs(3))
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::limited(8));
+                let ua_use = if ua_s.is_empty() { crate::util::DEFAULT_UA.to_string() } else { ua_s };
+                b = b.user_agent(ua_use);
+                let client = b.build().map_err(|e| e.to_string())?;
+                let mut rb = client.get(&url_s);
+                if !ref_s.is_empty() {
+                    rb = rb.header("Referer", ref_s);
+                }
+                let resp = rb.send().map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status().as_u16()));
+                }
+                let final_url = resp.url().to_string();
+                let text = resp.text().map_err(|e| e.to_string())?;
+                Ok((final_url, text))
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(timeout + Duration::from_secs(1)).map_err(|_| "取播放列表超时".to_string())?
+}
+
+/// HLS 播放列表请求超时（每个请求）：比 `ffmpeg -i` 探测快得多（通常 1~2 个请求、亚秒级）
+const HLS_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// 生成 ffmpeg 参数：输入选项（UA / Referer / 读写超时 / `-ss` 起点）必须在 `-i` 之前，
 /// 输出固定 `-f mpegts pipe:1` 并开 `-flush_packets 1`（每写完一个包就吐出来，边转边发）。
@@ -381,10 +655,12 @@ fn probe_source(
             t
         }
         Err(_) => {
-            // 探测超时：杀掉 ffmpeg，按「直播 + 转码」继续（不阻塞投屏）
+            // 探测超时：杀掉 ffmpeg，按「时长未知」继续——**不能当直播**：直播会把起点强制置 0 从头转，
+            // 而真实 HLS 片源 `ffmpeg -i` 探测（要读开头分片）实测 5~8 秒，旧版 6 秒超时会让
+            // 「从中间投屏」退回从头开始
             let _ = child.kill();
             let _ = child.wait();
-            return Ok((Mode::Transcode, true, 0, None));
+            return Ok((Mode::Transcode, false, 0, None));
         }
     };
     if !text.contains("Input #0") && !text.contains("Stream #") {
@@ -395,6 +671,172 @@ fn probe_source(
     }
     let (mode, live, dur_ms) = parse_probe(&text);
     Ok((mode, live, dur_ms, parse_probe_fps(&text)))
+}
+
+/// 中继实际起转位置（毫秒，纯函数便于单测）：
+/// - 直播：没有起点概念，忽略；
+/// - 已知时长：夹在 `[0, 时长 - 1s]`（与拖动进度条的上限一致，避免一开转就结束）；
+/// - 时长未知（探测失败 / 超时）：保留起点，**不因未知而从头开始**。
+pub fn clamp_start(live: bool, dur_ms: i64, start_ms: i64) -> i64 {
+    let s = start_ms.max(0);
+    if live {
+        0
+    } else if dur_ms > 0 {
+        s.min((dur_ms - 1000).max(0))
+    } else {
+        s
+    }
+}
+
+/// 中继起转方案（`plan_hls` / `plan_by_probe` 生成）。
+#[derive(Clone, Debug)]
+struct SourcePlan {
+    mode: Mode,
+    live: bool,
+    dur_ms: i64,
+    /// 实际起转位置（毫秒）：HLS 裁剪路径下对齐到目标分片起点；界面显示位置 = 它 + 已转出时长
+    start_ms: i64,
+    /// 传给 ffmpeg 输入端的 `-ss`（毫秒；HLS 裁剪路径已把起点写进播放列表，不需要 -ss）
+    ss_ms: i64,
+    fps: Option<String>,
+    /// ffmpeg 的 `-i` 输入（原片源地址，或本机提供的裁剪播放列表地址）
+    input: String,
+    /// 本机要提供的裁剪播放列表内容（HLS 点播快速路径）
+    playlist_body: Option<String>,
+}
+
+/// 快速探测单个分片的帧率（只读前 ~128KB）：对分片地址跑限制 probesize 的 `ffmpeg -i`，最多等 4 秒。
+/// 只在「后面还有不连续点（插播 / 拼接可能换帧率）」时才调用，用于 `-vf fps=<帧率>` 归一；
+/// 失败返回 None（再退回完整探测取帧率）。
+fn probe_fps_segment(ffmpeg: &Path, seg_url: &str, ua: &str, referer: &str) -> Option<String> {
+    let mut c = hidden_cmd(ffmpeg);
+    if is_http(seg_url) {
+        if !ua.trim().is_empty() {
+            c.arg("-user_agent").arg(ua.trim());
+        }
+        if !referer.trim().is_empty() {
+            c.arg("-referer").arg(referer.trim());
+        }
+        c.arg("-rw_timeout").arg("15000000");
+    }
+    c.args(["-probesize", "131072", "-analyzeduration", "500000", "-i"]).arg(seg_url);
+    c.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = c.spawn().ok()?;
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if let Some(mut se) = stderr {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = se.read_to_string(&mut s);
+            let _ = tx.send(s);
+        });
+    }
+    let text = match rx.recv_timeout(Duration::from_secs(4)) {
+        Ok(t) => {
+            let _ = child.wait();
+            t
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    parse_probe_fps(&text)
+}
+
+/// HLS 快速路径：自己取 m3u8（1~2 个请求，通常不到 1 秒；旧流程 `ffmpeg -i` 探测要 5~8 秒）——
+/// - 点播（`#EXT-X-ENDLIST` / `VOD`）：解析全部分片得到准确时长，裁剪出「从当前播放位置所在分片开始」的
+///   播放列表交给 ffmpeg（`playlist_url` 为本机提供的地址），一开读就抓目标分片转码（起点准确、起播快）；
+///   后面还有 `#EXT-X-DISCONTINUITY` 时再快探测帧率，用 `-vf fps` 归一帧率；
+/// - 直播：原样交给 ffmpeg（转码、无时长）；
+/// - 不是 HLS / 取列表失败：返回 None，由 `plan_by_probe` 走 `ffmpeg -i` 探测。
+fn plan_hls(
+    ffmpeg: &Path,
+    src: &str,
+    ua: &str,
+    referer: &str,
+    start_ms: i64,
+    playlist_url: &str,
+) -> Option<SourcePlan> {
+    if !looks_like_hls(src) {
+        return None;
+    }
+    let (final_url, mut text) = http_get_text(src, ua, referer, HLS_FETCH_TIMEOUT).ok()?;
+    let base = final_url;
+    if text.contains("#EXT-X-STREAM-INF") {
+        // master 列表：取第一个变体（与 ffmpeg 选择一致）
+        let variant = pick_master_variant(&text, &base)?;
+        let (v_final, v_text) = http_get_text(&variant, ua, referer, HLS_FETCH_TIMEOUT).ok()?;
+        let pl = parse_hls_media(&v_text, &v_final)?;
+        return Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl));
+    }
+    let pl = parse_hls_media(&text, &base)?;
+    Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl))
+}
+
+fn plan_hls_with(
+    ffmpeg: &Path,
+    src: &str,
+    ua: &str,
+    referer: &str,
+    start_ms: i64,
+    playlist_url: &str,
+    pl: HlsPlaylist,
+) -> SourcePlan {
+    if !pl.is_vod() || pl.total_ms <= 0 {
+        // 直播 HLS：原样交给 ffmpeg
+        return SourcePlan {
+            mode: Mode::Transcode,
+            live: true,
+            dur_ms: 0,
+            start_ms: 0,
+            ss_ms: 0,
+            fps: None,
+            input: src.to_string(),
+            playlist_body: None,
+        };
+    }
+    let dur_ms = pl.total_ms;
+    let req = clamp_start(false, dur_ms, start_ms);
+    let idx = hls_start_index(&pl, req);
+    let (body, actual_start) = trim_hls_playlist(&pl, idx);
+    // 帧率归一（`-vf fps=<帧率>`）只在后面还有不连续点时才需要（插播 / 拼接段可能换帧率）
+    let need_fps = pl.segments.iter().skip(idx + 1).any(|s| s.discontinuity);
+    let fps = if need_fps {
+        let seg_url = pl.segments.get(idx).map(|s| s.url.as_str()).unwrap_or("");
+        probe_fps_segment(ffmpeg, seg_url, ua, referer).or_else(|| {
+            probe_source(ffmpeg, seg_url, ua, referer).ok().and_then(|(_, _, _, f)| f)
+        })
+    } else {
+        None
+    };
+    SourcePlan {
+        mode: Mode::Transcode,
+        live: false,
+        dur_ms,
+        start_ms: actual_start,
+        ss_ms: 0,
+        fps,
+        input: playlist_url.to_string(),
+        playlist_body: Some(body),
+    }
+}
+
+/// 常规路径（非 HLS / 取播放列表失败）：`ffmpeg -i` 探测编码与时长，需要时输入端 `-ss` 跳转。
+fn plan_by_probe(ffmpeg: &Path, src: &str, ua: &str, referer: &str, start_ms: i64) -> Result<SourcePlan, String> {
+    let (mode, live, dur_ms, fps) = probe_source(ffmpeg, src, ua, referer)?;
+    let start_ms = clamp_start(live, dur_ms, start_ms);
+    Ok(SourcePlan {
+        mode,
+        live,
+        dur_ms,
+        start_ms,
+        ss_ms: start_ms,
+        fps,
+        input: src.to_string(),
+        playlist_body: None,
+    })
 }
 
 // ───────────────────────────── 中继服务 ─────────────────────────────
@@ -483,8 +925,14 @@ struct Shared {
     fps: Option<String>,
     live: bool,
     dur_ms: i64,
-    /// 片源起点偏移（毫秒）：拖动 / 快进后由 ffmpeg `-ss` 跳到这里再开始转
+    /// 片源起转位置（毫秒）：界面显示位置 = start_ms + out_ms；HLS 裁剪路径下为对齐到的分片起点
     start_ms: i64,
+    /// 传给 ffmpeg 输入端的 `-ss`（毫秒；0 = 不跳转。HLS 裁剪路径已把起点写进播放列表）
+    ss_ms: i64,
+    /// 本机提供的裁剪播放列表路径（HLS 快速路径；空 = 不提供）
+    playlist_path: String,
+    /// 裁剪后的 HLS 播放列表内容（`Some` 时 ffmpeg 从本机 `/cast/<token>.m3u8` 取它）
+    playlist_body: Option<String>,
     /// 提前缓存目标时长（毫秒；0 = 关闭）；运行中可通过 `Relay::set_precache_ms` 修改
     precache_ms: AtomicI64,
     /// 磁盘缓存文件路径（Shared 释放时删除）
@@ -586,7 +1034,7 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
 }
 
 fn spawn_ffmpeg(shared: &Arc<Shared>, gen: u64) {
-    let args = build_ffmpeg_args(shared.mode, &shared.src, &shared.ua, &shared.referer, shared.start_ms, shared.fps.as_deref());
+    let args = build_ffmpeg_args(shared.mode, &shared.src, &shared.ua, &shared.referer, shared.ss_ms, shared.fps.as_deref());
     let mut c = hidden_cmd(&shared.ffmpeg);
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     match c.args(&args).spawn() {
@@ -824,6 +1272,28 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
         return;
     };
     let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\ntransferMode.dlna.org: Streaming\r\nAccept-Ranges: none\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    // HLS 裁剪播放列表（v0.3.27）：供本机 ffmpeg 取「从当前播放位置所在分片开始」的列表
+    if let Some(body) = shared.playlist_body.as_ref() {
+        if path == shared.playlist_path {
+            let phead = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if method == "HEAD" {
+                let _ = sock.write_all(phead.as_bytes());
+                return;
+            }
+            if method != "GET" {
+                let _ = sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            if sock.write_all(phead.as_bytes()).is_ok() {
+                let _ = sock.write_all(body.as_bytes());
+            }
+            dbg_log(&format!("conn peer={} playlist served bytes={}", peer, body.len()));
+            return;
+        }
+    }
     if path != shared.path {
         let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -1092,19 +1562,22 @@ impl Relay {
         if !ffmpeg.is_file() {
             return Err(format!("ffmpeg 不存在：{}", ffmpeg.display()));
         }
-        let (mode, live, dur_ms, fps) = probe_source(ffmpeg, src, ua, referer)?;
-        // 起点夹在片源范围内（不留最后 1 秒，避免一开转就结束）；直播源忽略起点
-        let start_ms = if live || dur_ms <= 0 {
-            0
-        } else {
-            start_ms.clamp(0, (dur_ms - 1000).max(0))
-        };
         let ip = pick_local_ip(dev_addr).ok_or_else(|| "找不到与电视互通的本机 IPv4 地址".to_string())?;
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("本机端口监听失败：{}", e))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let token = random_token();
         let path = format!("/cast/{}.ts", token);
         let url = format!("http://{}:{}{}", ip, port, path);
+        // HLS 裁剪播放列表由本机提供给 ffmpeg（用 127.0.0.1：ffmpeg 就在本机，不走外部代理）
+        let playlist_path = format!("/cast/{}.m3u8", token);
+        let playlist_local = format!("http://127.0.0.1:{}{}", port, playlist_path);
+        // 起转方案（v0.3.27）：HLS 自己取 m3u8 裁剪后从目标分片起播（快、起点准）；否则退回 ffmpeg 探测
+        let req_start_ms = start_ms;
+        let plan = match plan_hls(ffmpeg, src, ua, referer, start_ms, &playlist_local) {
+            Some(p) => p,
+            None => plan_by_probe(ffmpeg, src, ua, referer, start_ms)?,
+        };
+        let SourcePlan { mode, live, dur_ms, start_ms, ss_ms, fps, input, playlist_body } = plan;
         // 磁盘缓存文件（v0.3.24）：提前转出的 MPEG-TS 落盘，电视按偏移读取；Shared 释放时删除
         let cache_dir = std::env::temp_dir().join("rustbox-cast-cache");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -1119,7 +1592,7 @@ impl Relay {
         let precache_ms = precache_ms.max(0);
         let shared = Arc::new(Shared {
             ffmpeg: ffmpeg.to_path_buf(),
-            src: src.to_string(),
+            src: input,
             ua: ua.to_string(),
             referer: referer.to_string(),
             path: path.clone(),
@@ -1128,6 +1601,9 @@ impl Relay {
             live,
             dur_ms,
             start_ms,
+            ss_ms,
+            playlist_path: if playlist_body.is_some() { playlist_path } else { String::new() },
+            playlist_body,
             precache_ms: AtomicI64::new(precache_ms),
             cache_path,
             st: Mutex::new(State {
@@ -1166,8 +1642,17 @@ impl Relay {
         // 立刻起转（有提前缓存时继续往前转，电视的 GET 一到就能从缓存里取数据）
         begin_session(&shared, true, false, "");
         dbg_log(&format!(
-            "relay_start url={} mode={:?} live={} dur_ms={} start_ms={} fps={:?} precache_ms={}",
-            url, mode, live, dur_ms, start_ms, fps, precache_ms
+            "relay_start url={} mode={:?} live={} dur_ms={} req_start_ms={} start_ms={} ss_ms={} fps={:?} precache_ms={} trimmed={}",
+            url,
+            mode,
+            live,
+            dur_ms,
+            req_start_ms,
+            start_ms,
+            ss_ms,
+            fps,
+            precache_ms,
+            shared.playlist_body.is_some()
         ));
         Ok(Relay { url, port, path, shared, stop })
     }
@@ -1778,6 +2263,320 @@ mod tests {
         assert!(st.err.is_empty(), "不应有错误：{}", st.err);
         assert!(st.out_ms > 22_000, "恢复后应转到接近片尾，实际 {}ms", st.out_ms);
         assert!(st.sent > 200_000);
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────────── v0.3.27：HLS 播放列表快速探测 / 裁剪 ─────────────
+
+    #[test]
+    fn hls_master_picks_first_variant_and_resolves_relative_url() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=800000,RESOLUTION=1920x800\n3000k/hls/mixed.m3u8\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=1600000,RESOLUTION=1920x1080\nhi.m3u8\n";
+        let v = pick_master_variant(master, "https://cdn.example/20261225/abc/index.m3u8").unwrap();
+        assert_eq!(v, "https://cdn.example/20261225/abc/3000k/hls/mixed.m3u8");
+        // 非 master 列表 → None
+        assert_eq!(pick_master_variant("#EXTM3U\n#EXTINF:4.0,\na.ts\n", "https://x/y.m3u8"), None);
+        // 绝对地址原样保留
+        assert_eq!(resolve_url("https://x/a/b.m3u8", "https://y/c.ts"), "https://y/c.ts");
+    }
+
+    #[test]
+    fn hls_parse_live_and_vod_flags() {
+        let live = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:120\n#EXTINF:4.0,\nseg120.ts\n#EXTINF:4.0,\nseg121.ts\n";
+        let pl = parse_hls_media(live, "https://x/live/index.m3u8").unwrap();
+        assert!(!pl.is_vod(), "没有 ENDLIST 也没有 VOD 类型 → 直播");
+        assert_eq!(pl.segments.len(), 2);
+        assert_eq!(pl.media_sequence, 120);
+        assert_eq!(pl.segments[0].url, "https://x/live/seg120.ts");
+        assert_eq!(pl.segments[1].start_ms, 4000);
+        // 声明 VOD 但没有 ENDLIST：仍按点播处理（裁剪时会补上 ENDLIST）
+        let vod2 = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\na.ts\n";
+        assert!(parse_hls_media(vod2, "https://x/v.m3u8").unwrap().is_vod());
+        // 没有分片：无效
+        assert!(parse_hls_media("#EXTM3U\n#EXT-X-ENDLIST\n", "https://x/e.m3u8").is_none());
+    }
+
+    #[test]
+    fn hls_trim_playlist_starts_at_target_segment_keeps_discontinuity_and_absolutizes() {
+        // 与真实片源（46:10 / 692 分片 / 5 处不连续点）同构的小列表：每片 4s，不连续点在 0 与 3
+        let text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TARGETDURATION:4\n#EXT-X-DISCONTINUITY\n#EXTINF:4.000000,\nseg0.ts\n#EXTINF:4.000000,\nseg1.ts\n#EXTINF:4.000000,\nseg2.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.000000,\nseg3.ts\n#EXTINF:4.000000,\nseg4.ts\n#EXTINF:4.000000,\nseg5.ts\n#EXT-X-ENDLIST\n");
+        let pl = parse_hls_media(&text, "https://cdn.example/v/3000k/hls/mixed.m3u8").unwrap();
+        assert_eq!(pl.segments.len(), 6);
+        assert_eq!(pl.total_ms, 24_000);
+        assert!(pl.segments[0].discontinuity && !pl.segments[1].discontinuity && pl.segments[3].discontinuity);
+        assert_eq!(pl.segments[3].url, "https://cdn.example/v/3000k/hls/seg3.ts");
+        // 起点 → 分片序号：分片起点 ≤ 目标位置 的最后一个分片
+        assert_eq!(hls_start_index(&pl, 0), 0);
+        assert_eq!(hls_start_index(&pl, 3_999), 0);
+        assert_eq!(hls_start_index(&pl, 4_000), 1);
+        assert_eq!(hls_start_index(&pl, 9_000), 2);
+        assert_eq!(hls_start_index(&pl, 12_000), 3);
+        assert_eq!(hls_start_index(&pl, 999_999), 5);
+        // 从第 3 个分片（12000ms）开始裁剪
+        let (body, start) = trim_hls_playlist(&pl, 3);
+        assert_eq!(start, 12_000, "实际起点应为该分片起点");
+        assert!(body.starts_with("#EXTM3U\n"));
+        assert!(body.contains("#EXT-X-MEDIA-SEQUENCE:3\n"));
+        assert!(body.contains("#EXT-X-PLAYLIST-TYPE:VOD\n"));
+        assert!(body.contains("#EXT-X-ENDLIST\n"));
+        assert!(!body.contains("seg0.ts") && !body.contains("seg1.ts") && !body.contains("seg2.ts"), "起始分片之前的不能出现在裁剪列表里：{}", body);
+        assert!(body.contains("#EXT-X-DISCONTINUITY\n"), "起始分片前的不连续点标签要保留");
+        assert!(body.contains("https://cdn.example/v/3000k/hls/seg3.ts\n"));
+        assert!(body.contains("https://cdn.example/v/3000k/hls/seg5.ts\n"));
+        // 密钥地址补全为绝对地址
+        assert!(body.contains("URI=\"https://cdn.example/v/3000k/hls/key.bin\""), "{}", body);
+        // 起始分片之后的顺序：3,4,5
+        let i3 = body.find("seg3.ts").unwrap();
+        let i4 = body.find("seg4.ts").unwrap();
+        let i5 = body.find("seg5.ts").unwrap();
+        assert!(i3 < i4 && i4 < i5);
+        // 从头裁剪 = 全部分片
+        let (all, s0) = trim_hls_playlist(&pl, 0);
+        assert_eq!(s0, 0);
+        assert_eq!(all.matches(".ts\n").count(), 6);
+    }
+
+    #[test]
+    fn hls_trim_carries_key_and_map_state_across_start_index() {
+        // 密钥在列表中间出现（起点在其后）：裁剪列表头部必须带上生效中的 KEY / MAP
+        let text = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k0.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\na1.ts\n#EXTINF:4.0,\na2.ts\n#EXTINF:4.0,\na3.ts\n#EXT-X-ENDLIST\n";
+        let pl = parse_hls_media(text, "https://cdn.example/a/list.m3u8").unwrap();
+        let (body, start) = trim_hls_playlist(&pl, 2);
+        assert_eq!(start, 8000);
+        assert!(body.contains("#EXT-X-MEDIA-SEQUENCE:12\n"));
+        assert!(body.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn.example/a/k0.bin\"\n"), "{}", body);
+        assert!(body.contains("#EXT-X-MAP:URI=\"https://cdn.example/a/init.mp4\"\n"), "{}", body);
+        assert!(!body.contains("a0.ts") && !body.contains("a1.ts"), "{}", body);
+        assert!(body.contains("https://cdn.example/a/a2.ts\n") && body.contains("https://cdn.example/a/a3.ts\n"));
+        // KEY / MAP 应在第一个分片之前
+        let ik = body.find("#EXT-X-KEY").unwrap();
+        let i2 = body.find("a2.ts").unwrap();
+        assert!(ik < i2);
+    }
+
+    #[test]
+    fn clamp_start_keeps_start_when_duration_unknown_or_probe_timed_out() {
+        // 直播：忽略起点
+        assert_eq!(clamp_start(true, 0, 30_000), 0);
+        assert_eq!(clamp_start(true, 100_000, 30_000), 0);
+        // 点播已知时长：夹在 [0, 时长-1s]
+        assert_eq!(clamp_start(false, 46_000, 1_800_000), 45_000);
+        assert_eq!(clamp_start(false, 46_000, -5), 0);
+        assert_eq!(clamp_start(false, 46_000, 45_500), 45_000);
+        assert_eq!(clamp_start(false, 46_000, 20_000), 20_000);
+        // 时长未知（探测超时 / 失败）：保留起点——不能因为不知道时长就从头开始
+        assert_eq!(clamp_start(false, 0, 1_800_000), 1_800_000);
+        assert_eq!(clamp_start(false, 0, 0), 0);
+    }
+
+    /// 测试用的极简 HTTP 文件服务器：记录每个请求（路径 + 头部原文），从 `dir` 提供文件。
+    /// 返回 (监听地址, 请求日志)。`stop` 置 true 后线程退出。
+    fn spawn_test_file_server(dir: PathBuf, stop: Arc<AtomicBool>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            match s.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf).to_string();
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").to_string();
+                        let path_only = path.split('?').next().unwrap_or("/").to_string();
+                        log2.lock().unwrap().push(format!("{} || {}", path_only, req.replace("\r\n", " | ")));
+                        let rel = path_only.trim_start_matches('/');
+                        let file = dir.join(rel);
+                        if let Ok(data) = std::fs::read(&file) {
+                            let ct = if rel.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ct, data.len());
+                            let _ = s.write_all(head.as_bytes());
+                            let _ = s.write_all(&data);
+                        } else {
+                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        (port, log)
+    }
+
+    /// 真实 ffmpeg 集成测试（v0.3.27）：HTTP 上的 HLS 片源 + 从 10 秒处（第 5 个 2 秒分片）起转。
+    /// 走 HLS 快速路径：自己取 m3u8 并裁剪出「从第 5 个分片开始」的列表给 ffmpeg——
+    /// 断言只请求目标分片及之后（不再先抓开头分片）、起点对齐到分片起点、UA/Referer 透传到分片请求、
+    /// 输出是正常 TS。
+    #[test]
+    fn relay_hls_fast_path_requests_target_segment_first_with_real_ffmpeg() {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_hls_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = hidden_cmd(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+            .args(["-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-c:a", "aac", "-b:a", "64k"])
+            .args(["-f", "hls", "-hls_time", "2", "-hls_list_size", "0"])
+            .arg("-hls_segment_filename")
+            .arg(dir.join("seg%d.ts"))
+            .arg(dir.join("index.m3u8"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 HLS 失败");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (port, log) = spawn_test_file_server(dir.clone(), stop.clone());
+        let src = format!("http://127.0.0.1:{}/index.m3u8", port);
+        let relay = Relay::start_from_with_ffmpeg(&ff, &src, "TestUA/1", "https://ref.example/", "192.168.3.23:9197", 10_000)
+            .unwrap();
+        let st = relay.status();
+        assert_eq!(st.mode, Some(Mode::Transcode), "HLS 一律转码");
+        assert!(!st.live);
+        assert_eq!(st.start_ms, 10_000, "起点应对齐到第 5 个分片起点（2s 分片）");
+        assert!(st.dur_ms > 15_000 && st.dur_ms < 25_000, "时长应为整条片源（约 20s），实际 {}", st.dur_ms);
+
+        // 等转码产出媒体（最多 15 秒）
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let s = relay.status();
+            if s.out_ms >= 2_000 || s.finished || !s.err.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let s = relay.status();
+        assert!(s.err.is_empty(), "不应出错：{}", s.err);
+        assert!(!s.finished, "从 10s 起还剩约 10s，不应已结束");
+        assert!(s.out_ms >= 2_000, "应已转出至少 2 秒媒体，实际 {}ms", s.out_ms);
+
+        let logs = log.lock().unwrap().clone();
+        let playlist_reqs: Vec<&String> = logs.iter().filter(|l| l.starts_with("/index.m3u8 ||")).collect();
+        assert!(!playlist_reqs.is_empty(), "快速路径应自己取播放列表：{:?}", logs);
+        let pl_low = playlist_reqs[0].to_ascii_lowercase();
+        assert!(pl_low.contains("user-agent: testua/1"), "取播放列表也应带 UA：{}", playlist_reqs[0]);
+        assert!(pl_low.contains("referer: https://ref.example/"), "取播放列表也应带 Referer：{}", playlist_reqs[0]);
+
+        let ts_reqs: Vec<String> = logs
+            .iter()
+            .filter_map(|l| l.strip_prefix('/').and_then(|r| r.split(" ||").next()).map(|p| p.to_string()))
+            .filter(|p| p.ends_with(".ts"))
+            .collect();
+        assert!(!ts_reqs.is_empty(), "ffmpeg 应已开始抓分片：{:?}", logs);
+        for early in ["seg0.ts", "seg1.ts", "seg2.ts", "seg3.ts", "seg4.ts"] {
+            assert!(
+                !ts_reqs.iter().any(|p| p == early),
+                "不应先抓开头分片再跳转（{} 被请求了）：{:?}",
+                early,
+                ts_reqs
+            );
+        }
+        assert_eq!(ts_reqs[0], "seg5.ts", "第一个应直接抓目标分片 seg5：{:?}", ts_reqs);
+        let seg_line = logs.iter().find(|l| l.starts_with("/seg5.ts ||")).unwrap();
+        let seg_low = seg_line.to_ascii_lowercase();
+        assert!(seg_low.contains("user-agent: testua/1"), "分片请求应带 UA：{}", seg_line);
+        assert!(seg_low.contains("referer: https://ref.example/"), "分片请求应带 Referer：{}", seg_line);
+
+        // 电视取流：应是正常 TS
+        let mut sock = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        write!(sock, "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", relay.path()).unwrap();
+        let mut all: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        while all.len() < 60_000 {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        let sep = find_bytes(&all, b"\r\n\r\n").expect("应有 HTTP 响应头");
+        let body = &all[sep + 4..];
+        assert!(body.len() > 30_000, "应收到 TS 数据（实际 {} 字节）", body.len());
+        assert_eq!(body[0], 0x47, "MPEG-TS 应以 0x47 同步字节开头");
+        relay.stop();
+        stop.store(true, Ordering::Relaxed);
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真实 ffmpeg 集成测试（v0.3.27）：HLS 点播列表中间有 `#EXT-X-DISCONTINUITY`（插播 / 拼接点，
+    /// 帧率可能突变）且从头起播时，快速路径应探测片源帧率并交给 `-vf fps=<帧率>` 归一。
+    #[test]
+    fn relay_hls_with_discontinuity_ahead_detects_fps_for_normalization() {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_fps_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 正片 25fps + 插播 30fps
+        for (name, size, rate) in [("part0.ts", "320x240", "25"), ("part1.ts", "640x360", "30")] {
+            let status = hidden_cmd(&ff)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(["-f", "lavfi", "-i", &format!("testsrc=size={}:rate={}", size, rate)])
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+                .args(["-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "64k"])
+                .args(["-f", "mpegts"])
+                .arg(dir.join(name))
+                .status()
+                .unwrap();
+            assert!(status.success(), "生成测试分片失败");
+        }
+        std::fs::write(
+            dir.join("index.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TARGETDURATION:5\n#EXTINF:4.000000,\npart0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4.000000,\npart1.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (port, _log) = spawn_test_file_server(dir.clone(), stop.clone());
+        let src = format!("http://127.0.0.1:{}/index.m3u8", port);
+        let relay = Relay::start_with_ffmpeg(&ff, &src, "", "", "192.168.3.23:9197").unwrap();
+        let st = relay.status();
+        assert!(!st.live && st.mode == Some(Mode::Transcode));
+        assert_eq!(st.start_ms, 0);
+        assert_eq!(
+            relay.shared.fps.as_deref(),
+            Some("25"),
+            "后面有不连续点时应探测并归一帧率为正片帧率"
+        );
+        // 等转码启动并产出，确认带 fps 滤镜也能正常出流
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let s = relay.status();
+            if s.out_ms >= 1_000 || s.finished || !s.err.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let s = relay.status();
+        assert!(s.err.is_empty(), "err={}", s.err);
+        assert!(s.out_ms > 0 || s.finished, "应已开始转出");
+        relay.stop();
+        stop.store(true, Ordering::Relaxed);
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);
     }
