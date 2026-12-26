@@ -301,6 +301,50 @@ pub(crate) fn close_request_returns_to_previous(playing: bool) -> bool {
     playing
 }
 
+/// v0.3.25：播放中的窗口标题——点播多集 `片名 第N集 - RustBox`、单集 `片名 - RustBox`、
+/// 直播 `频道名 - RustBox`（均为纯函数便于测试）。
+pub(crate) fn player_window_title(
+    kind: player::PlayerKind,
+    title: &str,
+    ep_idx: usize,
+    ep_total: usize,
+) -> String {
+    let name = title.trim();
+    match kind {
+        player::PlayerKind::Live => {
+            if name.is_empty() {
+                "直播 - RustBox".to_string()
+            } else {
+                format!("{} - RustBox", name)
+            }
+        }
+        player::PlayerKind::Vod => {
+            if name.is_empty() {
+                "播放 - RustBox".to_string()
+            } else if ep_total > 1 {
+                format!("{} 第{}集 - RustBox", name, ep_idx + 1)
+            } else {
+                format!("{} - RustBox", name)
+            }
+        }
+    }
+}
+
+/// v0.3.25：非播放页面的窗口标题（点播 / 直播 / 设置 / 搜索 / 收藏；详情页带片名）。
+pub(crate) fn route_window_title(route: &Route, detail_name: Option<&str>) -> String {
+    match route {
+        Route::Home | Route::List => "点播 - RustBox".to_string(),
+        Route::Detail => match detail_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => format!("{} - RustBox", name),
+            None => "详情 - RustBox".to_string(),
+        },
+        Route::Search => "搜索 - RustBox".to_string(),
+        Route::Live => "直播 - RustBox".to_string(),
+        Route::Fav => "收藏 - RustBox".to_string(),
+        Route::Settings => "设置 - RustBox".to_string(),
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -568,6 +612,8 @@ pub struct App {
 
     pub images: HashMap<String, ImgState>,
     pub started: Instant,
+    /// v0.3.25：当前已设置的窗口标题（变化时才向视口发 `Title` 指令，避免每帧重复设置）
+    win_title: String,
 }
 
 /// 窗口 / 任务栏图标：与 exe 内嵌图标同源（`assets/rustbox.ico` 的 256px 预览图，黄底白色播放三角）。
@@ -722,6 +768,7 @@ impl App {
             geom_saved_at: None,
             images: HashMap::new(),
             started: Instant::now(),
+            win_title: "RustBox".to_string(),
         };
         app.load_home();
         app.start_probe();
@@ -1381,6 +1428,21 @@ impl App {
     }
 
     /// 提前缓存秒数 → 毫秒（夹在 0..=CAST_PRECACHE_MAX_SECS；0 = 关闭提前缓存）。纯函数便于单测。
+    /// v0.3.25：当前窗口标题（播放中按片名 / 集数 / 频道名，否则按页面）。
+    pub(crate) fn window_title(&self) -> String {
+        if let Some(p) = &self.player {
+            let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+            player_window_title(p.kind, &p.title, p.ep_idx, ep_total)
+        } else {
+            let dname = self
+                .detail
+                .as_ref()
+                .and_then(|d| d.data.as_ref())
+                .map(|v| v.name.as_str());
+            route_window_title(&self.route, dname)
+        }
+    }
+
     pub(crate) fn cast_precache_ms(secs: u64) -> i64 {
         (secs.min(CAST_PRECACHE_MAX_SECS) as i64) * 1000
     }
@@ -1462,11 +1524,20 @@ impl App {
                     if !st.live {
                         let pos = (st.start_ms + st.played_ms).max(0) as f64 / 1000.0;
                         p.time = if p.dur > 0.0 { pos.min(p.dur) } else { pos };
+                        // v0.3.25：已提前缓存 / 转出的末尾（片源绝对位置），进度条以浅色缓冲条显示
+                        p.buf_end = (st.start_ms + st.out_ms).max(0) as f64 / 1000.0;
+                    } else {
+                        p.buf_end = 0.0;
                     }
                 }
                 // v0.3.24：当前集已提前缓到上限 / 已全部转完 → 空闲档期用来预转下一集（只发起一次）
                 if !self.cast.busy && (st.finished || st.throttled) {
                     self.spawn_cast_next_prefetch();
+                }
+            } else if active {
+                // 普通投屏（电视直连片源）没有本机缓冲，不画缓冲条
+                if let Some(p) = self.player.as_mut() {
+                    p.buf_end = 0.0;
                 }
             }
             if active
@@ -3091,6 +3162,15 @@ impl eframe::App for App {
 
         self.handle_keys(ctx);
 
+        // v0.3.25：窗口标题动态更新（页面 / 播放内容变化时才发指令）
+        {
+            let wtitle = self.window_title();
+            if wtitle != self.win_title {
+                self.win_title = wtitle.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(wtitle));
+            }
+        }
+
         // 记录本帧按键移动后的焦点动作：若本帧列表重排（测速/排序/筛选），绘制后把焦点锚回同一动作
         let prev_act = self.focus.current().map(|it| it.act.clone());
         let mut was_entered = false;
@@ -3416,5 +3496,40 @@ mod tests {
         assert!(close_request_returns_to_previous(true));
         // 非播放界面点关闭 → 正常退出应用
         assert!(!close_request_returns_to_previous(false));
+    }
+
+    #[test]
+    fn window_title_tracks_route_and_playback() {
+        // v0.3.25：窗口标题随页面 / 播放内容动态更新
+        assert_eq!(route_window_title(&Route::Home, None), "点播 - RustBox");
+        assert_eq!(route_window_title(&Route::List, None), "点播 - RustBox");
+        assert_eq!(route_window_title(&Route::Live, None), "直播 - RustBox");
+        assert_eq!(route_window_title(&Route::Settings, None), "设置 - RustBox");
+        assert_eq!(route_window_title(&Route::Search, None), "搜索 - RustBox");
+        assert_eq!(route_window_title(&Route::Fav, None), "收藏 - RustBox");
+        assert_eq!(route_window_title(&Route::Detail, Some("长夜")), "长夜 - RustBox");
+        assert_eq!(route_window_title(&Route::Detail, None), "详情 - RustBox");
+        assert_eq!(route_window_title(&Route::Detail, Some("  ")), "详情 - RustBox");
+        // 播放中：多集带集数、单集电影不带、直播用频道名
+        assert_eq!(
+            player_window_title(player::PlayerKind::Vod, "长夜", 2, 24),
+            "长夜 第3集 - RustBox"
+        );
+        assert_eq!(
+            player_window_title(player::PlayerKind::Vod, "长夜", 0, 1),
+            "长夜 - RustBox"
+        );
+        assert_eq!(
+            player_window_title(player::PlayerKind::Vod, "  ", 0, 1),
+            "播放 - RustBox"
+        );
+        assert_eq!(
+            player_window_title(player::PlayerKind::Live, "CCTV-1", 0, 0),
+            "CCTV-1 - RustBox"
+        );
+        assert_eq!(
+            player_window_title(player::PlayerKind::Live, "", 0, 0),
+            "直播 - RustBox"
+        );
     }
 }

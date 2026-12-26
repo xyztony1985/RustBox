@@ -50,6 +50,30 @@
     } catch (e) {}
   }
 
+  // 已缓冲到的绝对位置（秒）：取包含当前播放位置的缓冲区间末尾，没有则取最大末尾（v0.3.25 进度条缓冲条用）
+  function bufferedEnd() {
+    try {
+      var bs = v.buffered, t = v.currentTime || 0, end = 0, i;
+      for (i = 0; i < bs.length; i++) {
+        if (bs.start(i) <= t + 0.5) end = Math.max(end, bs.end(i));
+      }
+      if (end <= 0) {
+        for (i = 0; i < bs.length; i++) end = Math.max(end, bs.end(i));
+      }
+      return isFinite(end) && end > 0 ? end : 0;
+    } catch (e) { return 0; }
+  }
+
+  function postTime() {
+    if (!cur) return;
+    post({
+      e: 'time',
+      t: v.currentTime || 0,
+      d: isFinite(v.duration) && v.duration > 0 ? v.duration : 0,
+      b: bufferedEnd()
+    });
+  }
+
   function reset() {
     gen++;
     // 空闲 / 等待起播时页面显示加载提示（不露出纯黑画面）；真正起播（playing）后 hideLoad
@@ -102,12 +126,11 @@
     if (isFinite(v.duration) && v.duration > 0) post({ e: 'dur', d: v.duration });
   });
   v.addEventListener('timeupdate', function () {
-    if (!cur) return;
-    post({
-      e: 'time',
-      t: v.currentTime || 0,
-      d: isFinite(v.duration) && v.duration > 0 ? v.duration : 0
-    });
+    postTime();
+  });
+  // 暂停时缓冲仍会继续推进（progress 事件）：同样上报位置与缓冲末尾，进度条浅色缓冲条随之增长
+  v.addEventListener('progress', function () {
+    postTime();
   });
   v.addEventListener('playing', function () {
     if (cur) { hideLoad(); post({ e: 'playing' }); }

@@ -80,6 +80,9 @@ pub struct PlayerState {
     pub tried: Vec<Tried>,
     pub time: f64,
     pub dur: f64,
+    /// v0.3.25：已缓冲 / 已提前缓存到的绝对位置（秒，片源时间）：mpv 的 time-pos + demuxer-cache-time、
+    /// WebView2 的 buffered 末尾、投屏中继的已转出末尾（start_ms + out_ms）/ 1000；<= time 表示无可见缓冲
+    pub buf_end: f64,
     pub paused: bool,
     pub btn_focus: bool,
     pub btn_idx: usize,
@@ -302,6 +305,7 @@ pub fn play_from_detail(app: &mut App) {
         tried: Vec::new(),
         time: 0.0,
         dur: 0.0,
+        buf_end: 0.0,
         paused: false,
         btn_focus: false,
         btn_idx: 1,
@@ -362,6 +366,7 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         tried: Vec::new(),
         time: 0.0,
         dur: 0.0,
+        buf_end: 0.0,
         paused: false,
         btn_focus: false,
         btn_idx: 1,
@@ -531,6 +536,7 @@ pub fn start_current(app: &mut App) {
         p.tried.clear();
         p.time = 0.0;
         p.dur = 0.0;
+        p.buf_end = 0.0;
         p.paused = false;
         p.via.clear();
         p.resolved.clear();
@@ -594,6 +600,7 @@ pub fn start_current(app: &mut App) {
                     p.status = PlayStatus::Playing;
                     p.time = 0.0;
                     p.dur = 0.0;
+                    p.buf_end = 0.0;
                 }
                 let title = app.player.as_ref().map(|p| p.title.clone()).unwrap_or_default();
                 app.cast_play_remote(&url, &title);
@@ -665,6 +672,7 @@ pub fn on_resolved(app: &mut App, seq: u64, out: ResolveOutcome) {
             p.status = PlayStatus::Playing;
             p.time = 0.0;
             p.dur = 0.0;
+            p.buf_end = 0.0;
             p.paused = false;
             None
         } else {
@@ -846,12 +854,17 @@ pub fn on_webview_msg(app: &mut App, raw: &str) {
         "time" => {
             let t = v.get("t").and_then(|x| x.as_f64()).unwrap_or(0.0);
             let d = v.get("d").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            // v0.3.25：播放页上报的已缓冲末尾（HTMLMediaElement.buffered），进度条浅色缓冲条用
+            let b = v.get("b").and_then(|x| x.as_f64()).unwrap_or(0.0);
             if let Some(p) = app.player.as_mut() {
                 if t.is_finite() && t >= 0.0 {
                     p.time = t;
                 }
                 if d.is_finite() && d > 0.0 {
                     p.dur = d;
+                }
+                if b.is_finite() && b > 0.0 {
+                    p.buf_end = b.max(p.time);
                 }
             }
         }
@@ -1510,10 +1523,15 @@ pub fn poll_player(app: &mut App) {
         let time = m.get_prop_f64("time-pos");
         let dur = m.get_prop_f64("duration");
         let paused = m.get_prop_flag("pause");
+        // v0.3.25：已缓冲到的位置 = 当前播放位置 + mpv 前向缓存时长（demuxer-cache-time），进度条上以浅色显示
+        let cache_ahead = m.get_prop_f64("demuxer-cache-time").unwrap_or(0.0);
         if let Some(p) = app.player.as_mut() {
             if let Some(t) = time {
                 if t.is_finite() && t >= 0.0 {
                     p.time = t;
+                    if cache_ahead.is_finite() {
+                        p.buf_end = t + cache_ahead.max(0.0);
+                    }
                 }
             }
             if let Some(d) = dur {
@@ -2896,6 +2914,22 @@ fn draw_spinner(p: &egui::Painter, center: Pos2, radius: f32, time: f32, color: 
     }
 }
 
+/// 进度条上「缓冲 / 提前缓存」段的右端比例（v0.3.25）：已缓冲末尾相对总时长的比例。
+/// 仅当时长有效、已缓冲位置明显超出当前播放位置时返回 `Some`（否则不画浅色缓冲条）。
+pub(crate) fn buffer_frac(time: f64, buf_end: f64, dur: f64) -> Option<f32> {
+    if !dur.is_finite() || dur <= 0.0 || !time.is_finite() || !buf_end.is_finite() {
+        return None;
+    }
+    let played = (time.max(0.0) / dur).clamp(0.0, 1.0);
+    let buf = (buf_end.max(0.0) / dur).clamp(0.0, 1.0);
+    // 已缓冲不超过播放位置（或仅多出不到 0.1% 时）不画，避免遮挡
+    if buf > played + 0.001 {
+        Some(buf as f32)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn fmt_time(sec: f64) -> String {
     if !sec.is_finite() || sec < 0.0 {
         return "00:00".to_string();
@@ -3065,6 +3099,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         tried: Vec<Tried>,
         time: f64,
         dur: f64,
+        /// v0.3.25：已缓冲 / 已预缓到的绝对位置（秒），进度条浅色缓冲条
+        buf_end: f64,
         paused: bool,
         btn_focus: bool,
         btn_idx: usize,
@@ -3127,6 +3163,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             tried: p.tried.clone(),
             time: p.time,
             dur: p.dur,
+            buf_end: p.buf_end,
             paused: p.paused,
             btn_focus: p.btn_focus,
             btn_idx: p.btn_idx,
@@ -3649,8 +3686,18 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                     Pos2::new(track.left(), cy - thick / 2.0),
                     Pos2::new(track.right(), cy + thick / 2.0),
                 );
-                p.rect_filled(bar_rect, Rounding::same(thick / 2.0), Color32::from_rgb(40, 46, 60));
+                let track_bg = Color32::from_rgb(40, 46, 60);
+                p.rect_filled(bar_rect, Rounding::same(thick / 2.0), track_bg);
                 let knob_x = track.left() + track.width() * frac;
+                // v0.3.25：缓冲进展——从轨道起点到「已缓冲 / 已预缓到的位置」画浅色条（被已播进度条覆盖在下层）
+                if let Some(bfrac) = buffer_frac(snap.time, snap.buf_end, dur) {
+                    let bx = track.left() + track.width() * bfrac;
+                    if bx > track.left() + 0.5 {
+                        let bufr = Rect::from_min_max(bar_rect.min, Pos2::new(bx, bar_rect.max.y));
+                        let buf_col = theme::mix(track_bg, Color32::from_rgb(196, 206, 226), 0.42);
+                        p.rect_filled(bufr, Rounding::same(thick / 2.0), buf_col);
+                    }
+                }
                 if frac > 0.0 {
                     let fill = Rect::from_min_max(bar_rect.min, Pos2::new(knob_x, bar_rect.max.y));
                     p.rect_filled(fill, Rounding::same(thick / 2.0), pal.accent);
@@ -5123,5 +5170,25 @@ mod tests {
         // 直播不显示提前缓存进度
         let live = Status { live: true, precache_ms: 1_800_000, cached_ms: 10_000, ..base };
         assert_eq!(relay_cache_text(&live), "");
+    }
+
+    #[test]
+    fn buffer_progress_appears_only_ahead_of_playback_and_clamps() {
+        // v0.3.25：进度条浅色缓冲条的比例 = 已缓冲末尾 / 总时长；只在超出播放位置时返回
+        assert_eq!(buffer_frac(4.0, 10.0, 20.0), Some(0.5));
+        assert_eq!(buffer_frac(0.0, 20.0, 20.0), Some(1.0));
+        // 已缓冲末尾超出总时长 → 夹到 100%
+        assert_eq!(buffer_frac(2.0, 40.0, 20.0), Some(1.0));
+        // 已缓冲不超过播放位置（或仅多出不到 0.1%）→ 不画
+        assert_eq!(buffer_frac(5.0, 5.0, 20.0), None);
+        assert_eq!(buffer_frac(5.0, 4.0, 20.0), None);
+        assert_eq!(buffer_frac(5.0, 5.01, 20.0), None);
+        // 时长未知 / 非法 / 负值 → 不画
+        assert_eq!(buffer_frac(5.0, 10.0, 0.0), None);
+        assert_eq!(buffer_frac(5.0, 10.0, f64::NAN), None);
+        assert_eq!(buffer_frac(f64::NAN, 10.0, 20.0), None);
+        assert_eq!(buffer_frac(5.0, f64::INFINITY, 20.0), None);
+        // 直播（总时长 0）不画
+        assert_eq!(buffer_frac(10.0, 100.0, 0.0), None);
     }
 }
