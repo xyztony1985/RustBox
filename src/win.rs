@@ -262,3 +262,45 @@ pub fn client_cursor_pos(hwnd: HWND) -> Option<(i32, i32)> {
         Some((pt.x, pt.y))
     }
 }
+
+/// 窗口完全落在所有显示器之外时（上次在副屏 / 高分辨率屏，这次显示器被拔掉或分辨率变了），
+/// 把窗口挪回主显示器工作区中央（v0.3.15）。窗口仍压在任何一块显示器上时不动它。返回是否挪动了窗口。
+pub fn ensure_on_screen(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
+        MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOSIZE};
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        if !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL).is_null() {
+            return false; // 仍可见（至少有一部分在某块显示器上）
+        }
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if mon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return false;
+        }
+        let wa = mi.rcWork;
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let x = wa.left + ((wa.right - wa.left - w) / 2).max(0);
+        let y = wa.top + ((wa.bottom - wa.top - h) / 2).max(0);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        ) != 0
+    }
+}

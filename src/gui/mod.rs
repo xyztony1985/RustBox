@@ -291,6 +291,53 @@ pub struct SkipMark {
     pub outro: Option<f64>,
 }
 
+/// 客户区最小尺寸（与 `ViewportBuilder::with_min_inner_size` 一致）
+pub(crate) const WIN_MIN_W: f32 = 960.0;
+pub(crate) const WIN_MIN_H: f32 = 600.0;
+/// 默认窗口客户区尺寸（没有保存过 / 保存值无效时）
+pub(crate) const WIN_DEF_W: f32 = 1280.0;
+pub(crate) const WIN_DEF_H: f32 = 720.0;
+/// 保存的客户区尺寸上限（防呆：显示器分辨率变化 / 数据被改成离谱值）
+const WIN_MAX_W: f32 = 8000.0;
+const WIN_MAX_H: f32 = 6000.0;
+
+/// 窗口大小与位置（v0.3.15）：关闭窗口时记下，下次启动还原（`native.json` 的 `window`）。
+/// 全部为 egui 逻辑点：`w / h` 客户区尺寸（不含标题栏与边框），`x / y` 外层窗口左上角（桌面坐标）；
+/// `max` = 关闭时是否最大化（最大化时仍记住上一次「非最大化」的尺寸与位置，取消最大化即可回到它）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeom {
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub max: bool,
+}
+
+impl WindowGeom {
+    /// 清洗保存值：非法 / 从未记录（w 或 h < 1）→ `None`；尺寸夹到 [最小客户区, 上限]；
+    /// 位置不在合理范围（最小化时 Windows 给的 -32000 之类 / 非有限值）→ `None`（交给系统默认摆放）。
+    pub(crate) fn sanitized(&self) -> Option<WindowGeom> {
+        if !self.w.is_finite() || !self.h.is_finite() || self.w < 1.0 || self.h < 1.0 {
+            return None;
+        }
+        if !self.x.is_finite() || !self.y.is_finite() || self.x < -20000.0 || self.y < -20000.0 {
+            return None;
+        }
+        Some(WindowGeom {
+            w: self.w.clamp(WIN_MIN_W, WIN_MAX_W),
+            h: self.h.clamp(WIN_MIN_H, WIN_MAX_H),
+            x: self.x,
+            y: self.y,
+            max: self.max,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NativeData {
     #[serde(default)]
@@ -323,6 +370,9 @@ pub struct NativeData {
     /// 下次播放同一集自动跳到上次位置继续（`ResumePos`）
     #[serde(default)]
     pub resume: HashMap<String, ResumePos>,
+    /// 窗口大小与位置（v0.3.15）：关闭窗口时记下，下次启动按它还原（没有记录时用默认 1280×720）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowGeom>,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -353,6 +403,7 @@ impl Default for NativeData {
             cast_recent: Vec::new(),
             skip_marks: HashMap::new(),
             resume: HashMap::new(),
+            window: None,
         }
     }
 }
@@ -446,6 +497,17 @@ pub struct App {
     /// 本帧鼠标悬停在「继续观看」的哪张卡片上（site, id）：按 Delete 时优先删它
     pub hover_hist: Option<(String, String)>,
 
+    /// 窗口几何（v0.3.15）：最近一次「非最大化 / 非全屏 / 非最小化」时实测到的客户区尺寸与外层窗口位置
+    pub win_geom: Option<WindowGeom>,
+    /// 当前是否最大化（全屏 / 最小化期间保持上一次值）
+    pub win_max: bool,
+    /// 主窗口句柄拿到后是否已检查过「窗口是否落在可见显示器内」（跑到屏幕外就挪回主显示器中央）
+    geom_checked: bool,
+    /// 启动时上次是最大化关闭的：首帧向窗口发 `ViewportCommand::Maximized(true)` 后清掉（v0.3.15）
+    pending_maximize: bool,
+    /// 上次窗口几何落盘时刻（拖动 / 缩放时按它节流）
+    geom_saved_at: Option<Instant>,
+
     pub images: HashMap<String, ImgState>,
     pub started: Instant,
 }
@@ -465,12 +527,25 @@ fn app_icon() -> egui::IconData {
 }
 
 pub fn run(rt: tokio::runtime::Runtime, state: AppState, data_dir: PathBuf) -> eframe::Result<()> {
+    // 窗口大小与位置（v0.3.15）：从 native.json 读上次关闭时记下的值，没记录 / 无效则用默认 1280×720
+    let saved = std::fs::read_to_string(data_dir.join("native.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<NativeData>(&s).ok())
+        .and_then(|n| n.window)
+        .and_then(|g| g.sanitized());
+    let mut vb = egui::ViewportBuilder::default()
+        .with_title("RustBox")
+        .with_icon(app_icon())
+        .with_min_inner_size([WIN_MIN_W, WIN_MIN_H]);
+    if let Some(g) = saved {
+        vb = vb.with_inner_size([g.w, g.h]).with_position([g.x, g.y]);
+        // 上次是最小化 / 最大化关闭的：还原正常几何后由首帧 ViewportCommand::Maximized(true) 最大化
+        // （不用 with_maximized：Windows 上创建时设位置 / 尺寸会把最大化状态冲掉）
+    } else {
+        vb = vb.with_inner_size([WIN_DEF_W, WIN_DEF_H]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_title("RustBox")
-            .with_icon(app_icon()),
+        viewport: vb,
         vsync: true,
         ..Default::default()
     };
@@ -523,6 +598,7 @@ impl App {
             .unwrap_or_default();
         let warning = state.meta.read().unwrap().warning.clone();
         let cast_compat = native.cast_compat;
+        let win_max0 = native.window.map(|g| g.max).unwrap_or(false);
 
         let mut app = App {
             rt,
@@ -576,6 +652,11 @@ impl App {
                 ..Default::default()
             },
             hover_hist: None,
+            win_geom: None,
+            win_max: win_max0,
+            geom_checked: false,
+            pending_maximize: win_max0,
+            geom_saved_at: None,
             images: HashMap::new(),
             started: Instant::now(),
         };
@@ -1027,6 +1108,90 @@ impl App {
         }
         if let Ok(s) = serde_json::to_string_pretty(&self.native) {
             let _ = std::fs::write(&self.native_path, s);
+        }
+    }
+
+    // ───────────── 窗口大小与位置（v0.3.15） ─────────────
+
+    /// 每帧跟踪主窗口几何并写回 `native.json`：
+    /// - 拿到主窗口句柄后先确认窗口至少还压在某块显示器上（上次在副屏 / 高分辨率屏，这次显示器没了 → 挪回主显示器工作区中央）；
+    /// - 非最大化 / 非全屏 / 非最小化时，记下实测客户区尺寸与外层窗口位置（逻辑点）；
+    /// - 与已保存的不同就落盘（拖动 / 缩放过程中按 350ms 节流，停下后补写最后一次）；真正退出时由 `on_exit` 再写最终值。
+    fn track_window_geom(&mut self, ctx: &egui::Context) {
+        let (max, min, full, inner, outer) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.maximized.unwrap_or(false),
+                v.minimized.unwrap_or(false),
+                v.fullscreen.unwrap_or(false),
+                v.inner_rect,
+                v.outer_rect,
+            )
+        });
+        #[cfg(windows)]
+        if !self.geom_checked {
+            if let Some(h) = self.main_hwnd {
+                self.geom_checked = true;
+                crate::win::ensure_on_screen(h as windows_sys::Win32::Foundation::HWND);
+            }
+        }
+        // 首帧：上次最大化关闭的，先让窗口进入最大化（此刻不要用还没生效的 viewport 状态覆盖保存值）
+        if self.pending_maximize {
+            if self.main_hwnd.is_some() {
+                self.pending_maximize = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            return;
+        }
+        if !full && !min {
+            self.win_max = max;
+            if !max {
+                if let (Some(i), Some(o)) = (inner, outer) {
+                    if i.width() >= 1.0 && i.height() >= 1.0 {
+                        self.win_geom = Some(WindowGeom {
+                            w: i.width(),
+                            h: i.height(),
+                            x: o.left(),
+                            y: o.top(),
+                            max: false,
+                        });
+                    }
+                }
+            }
+        }
+        // 目标快照：上次正常几何（没有就用已保存的） + 当前是否最大化
+        let base = self
+            .win_geom
+            .or_else(|| self.native.window.and_then(|g| g.sanitized()));
+        let Some(base) = base else { return };
+        let want = WindowGeom { max: self.win_max, ..base };
+        if self.native.window == Some(want) {
+            return;
+        }
+        let due = self
+            .geom_saved_at
+            .map(|t| t.elapsed() >= Duration::from_millis(350))
+            .unwrap_or(true);
+        if due {
+            self.native.window = Some(want);
+            self.save_native();
+            self.geom_saved_at = Some(Instant::now());
+            // 节流中漏写的后续变化靠下一帧继续触发（几何不再变化时本帧就先排好下一次重绘）
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(360));
+        }
+    }
+
+    /// 把最终窗口几何写回 `native.json`（退出时调用，也兜底玩家进度：关窗口即退出播放）。
+    fn persist_window_geom(&mut self) {
+        let base = self
+            .win_geom
+            .or_else(|| self.native.window.and_then(|g| g.sanitized()));
+        let Some(base) = base else { return };
+        let snap = WindowGeom { max: self.win_max, ..base };
+        if self.native.window != Some(snap) {
+            self.native.window = Some(snap);
+            self.save_native();
         }
     }
 
@@ -2534,6 +2699,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// 关闭窗口（点 × / Alt+F4 / 任务栏关闭）时：先记下当前这一集的播放进度（v0.3.14），
+    /// 再把最终窗口大小 / 位置 / 是否最大化写回 native.json（v0.3.15），下次启动按它还原。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        player::save_progress_quiet(self);
+        self.persist_window_geom();
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // 主题：egui 已按「偏好 + 系统主题」解析出当前明暗，自绘调色板跟着切换
         theme::set_dark(ctx.theme() == egui::Theme::Dark);
@@ -2568,6 +2740,8 @@ impl eframe::App for App {
             };
             crate::win::ensure_titlebar(hwnd, dark, cap, txt, brd);
         }
+        // 窗口大小 / 位置：每帧跟踪并节流落盘（v0.3.15）
+        self.track_window_geom(ctx);
 
         while let Ok(m) = self.rx.try_recv() {
             self.handle_msg(m, ctx);
@@ -2817,5 +2991,33 @@ mod tests {
         // id 相同但 site 不同不能误删
         assert!(!drop_hist(&mut h, "b", "2"));
         assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn window_geom_sanitizes_and_round_trips() {
+        // 正常值原样保留（含最大化标记）
+        let ok = WindowGeom { w: 1400.0, h: 900.0, x: 120.0, y: 80.0, max: true };
+        assert_eq!(ok.sanitized(), Some(ok));
+        // 比最小尺寸还小 → 夹到 960×600
+        let small = WindowGeom { w: 300.0, h: 200.0, x: 10.0, y: 10.0, max: false };
+        assert_eq!(small.sanitized(), Some(WindowGeom { w: WIN_MIN_W, h: WIN_MIN_H, x: 10.0, y: 10.0, max: false }));
+        // 过大 → 夹到上限
+        let huge = WindowGeom { w: 99_999.0, h: 99_999.0, x: 0.0, y: 0.0, max: false };
+        let hu = huge.sanitized().unwrap();
+        assert_eq!((hu.w, hu.h), (8000.0, 6000.0));
+        // 未记录 / 非法 / 最小化坐标（-32000）→ 视为无效（回到默认 1280×720）
+        assert_eq!(WindowGeom::default().sanitized(), None);
+        assert_eq!(WindowGeom { w: f32::NAN, h: 720.0, x: 0.0, y: 0.0, max: false }.sanitized(), None);
+        assert_eq!(WindowGeom { w: 1280.0, h: f32::INFINITY, x: 0.0, y: 0.0, max: false }.sanitized(), None);
+        assert_eq!(WindowGeom { w: 1280.0, h: 720.0, x: -32000.0, y: -32000.0, max: false }.sanitized(), None);
+        assert_eq!(WindowGeom { w: 1280.0, h: 720.0, x: f32::NAN, y: 0.0, max: false }.sanitized(), None);
+        // 旧 native.json 没有 window 字段 → None（默认 1280×720）；默认值不序列化 window 字段
+        let old: NativeData = serde_json::from_str("{\"volume\":80.0}").unwrap();
+        assert_eq!(old.window, None);
+        assert!(!serde_json::to_string(&NativeData::default()).unwrap().contains("\"window\""));
+        // 写入后能原样读回
+        let with = NativeData { window: Some(ok), ..Default::default() };
+        let back: NativeData = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back.window, Some(ok));
     }
 }
