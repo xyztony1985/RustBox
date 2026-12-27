@@ -3717,6 +3717,7 @@ impl eframe::App for App {
             crate::win::hide_info_card();
             crate::win::hide_ep_panel();
             crate::win::hide_menu_panel();
+            crate::win::hide_time_bubble();
         }
 
         if let Some(a) = self.pending.take() {

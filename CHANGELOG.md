@@ -6,6 +6,25 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.30] - 2026-12-27
+
+### 变更
+
+- **播放界面调整**：
+  - **进度条拉满整行宽度，时间显示移到进度条左下方**：轨道从屏幕左内边距（窗口 22 / 全屏 24）一直到右内边距，不再为时间标签预留右侧 132px；`当前时间 / 总时长` 左对齐轨道左缘画在轨道下方，字号窗口 12.5 / 全屏 13；控制条高度相应调整为窗口 104 / 全屏 84（按钮行中线窗口 68 / 全屏 58），进度条命中区 `bar.top()+2 .. bar.top()+27`。
+  - **选集胶囊放大**：剧名旁「选集 X/N」从与剧名等高（18 / 15.5）改为高 30（窗口）/ 26（全屏）、13.5px 强调色文字、`accent_deep` 底 + `accent` 描边，悬停 / 展开时整颗变 `accent` 底 + `ring_strong` 描边，明显更醒目。
+  - **进度条悬停时间气泡改为独立分层浮窗**：新增 `RustBoxTimeBubble`（`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` 鼠标穿透，圆角 6、`toast_bg` 底 + `accent` 描边 + 12.5px 文字），悬停 / 拖动时浮在视频子窗口之上，播放视频时不再被画面挡住；全屏也显示气泡，离开进度条 / 松手隐藏。
+  - **投屏中按钮改为绿色**：投屏期间「投屏中」按钮使用 1.5px `ok` 绿色描边 + `ok` 绿色文字（悬停 / 焦点底色 `mix(card_hi, ok, 0.14)`，焦点再套 `ok` 外环），一眼可辨当前正在投屏。
+  - **「更多」改为鼠标悬停展开，片头 / 片尾移入菜单**：指针移入「更多」按钮或菜单即展开（离开按钮与菜单 280ms 宽限，含按钮到面板的桥接区），点击按钮 / `Enter` 仍可固定展开 / 收起；菜单固定前两项「片头」「片尾」（右侧显示已记录偏移或灰色「未设置」），左键记录、右键清除、悬停行滚轮 ±1 秒微调，其后仍是「换线路」「换解析」。底栏不再有片头 / 片尾按钮与下方偏移小字；选行 / 收起后指针离开「更多」按钮即恢复悬停展开。
+  - **右侧按钮行整体右对齐**：`layout_player_buttons` 改为以 `screen.right() − 16`（全屏 22）为右缘从右向左排开（点播自左向右：播放/暂停 · 全屏 · 投屏 · 更多），超宽时等比缩小；不再整体居中。
+- **浮窗基础设施**：`OverlaySlot` 新增 `ex` 扩展样式字段（时间气泡鼠标穿透），`win.rs` 新增 `TIME_SLOT`、`sync_time_bubble / hide_time_bubble`，`slot_proc` 增加 `WM_RBUTTONDOWN → EpEvent::RClick(x, y)` 供菜单行右键清除；播放器关闭 / 退出播放时隐藏时间气泡。
+
+### 测试
+
+- `cargo test --release` → **115 passed / 0 failed / 1 ignored**（新增 / 改写 `bottom_bar_buttons_follow_new_order`、`ep_chip_sits_next_to_title_and_stays_in_left_block`、`intro_and_outro_marks_from_playback_position`、`progress_bar_sits_above_control_buttons_and_spans_full_width`、`control_buttons_align_to_right_edge`、`time_bubble_uses_overlay_window_with_accent_border`、`more_menu_sits_above_more_button_hits_rows_and_lists_items`）。
+- 真窗口回归 `.tools/drive_v330.py` 13 项全 PASS（选集胶囊展开、时间气泡独立浮窗出现 / 跟随 / 隐藏、更多悬停展开 4 行 / 离开收起 / 选行收起、记录片头偏移 5.4s、右键清除）。
+- 文档按约定直接改写正文（`docs/DESIGN.md` §2.4 / §2.9 / §3.3 / §4 / §5 / §6 / §7、`README.md`），不新增版本文档副本。
+
 ## [v0.3.29] - 2026-12-27
 
 ### 变更

@@ -34,6 +34,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// `WM_MOUSELEAVE`（0x02A3）在 windows-sys 的 Win32_UI_Controls 模块里，未启用该特性，这里自定。
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// `WM_RBUTTONDOWN`（0x0204）：浮窗鼠标右键（「更多」菜单里清除片头 / 片尾偏移用）
+const WM_RBUTTONDOWN: u32 = 0x0204;
 
 unsafe extern "system" fn child_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -942,6 +944,7 @@ impl OverlayOp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EpEvent {
     Click(f32, f32),
+    RClick(f32, f32),
     Wheel(f32),
     Leave,
 }
@@ -957,6 +960,8 @@ struct OverlayState {
 struct OverlaySlot {
     class: &'static str,
     radius: f32,
+    /// 创建浮窗时的扩展样式（可交互浮窗：TOOLWINDOW|NOACTIVATE；时间气泡另加 TRANSPARENT 鼠标穿透）
+    ex: u32,
     hwnd: &'static AtomicIsize,
     rect: &'static Mutex<Option<(i32, i32, i32, i32)>>,
     state: &'static Mutex<Option<OverlayState>>,
@@ -976,10 +981,17 @@ static MENU_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
 static MENU_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
 static MENU_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
+static TIME_HWND: AtomicIsize = AtomicIsize::new(0);
+static TIME_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static TIME_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
+static TIME_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
+static TIME_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+
 /// 选集浮窗（可交互、圆角 14）
 static EP_SLOT: OverlaySlot = OverlaySlot {
     class: "RustBoxEpPanel",
     radius: 14.0,
+    ex: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
     hwnd: &EP_HWND,
     rect: &EP_RECT,
     state: &EP_STATE,
@@ -991,11 +1003,24 @@ static EP_SLOT: OverlaySlot = OverlaySlot {
 static MENU_SLOT: OverlaySlot = OverlaySlot {
     class: "RustBoxMenuPanel",
     radius: 12.0,
+    ex: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
     hwnd: &MENU_HWND,
     rect: &MENU_RECT,
     state: &MENU_STATE,
     events: &MENU_EVENTS,
     ctx: &MENU_CTX,
+};
+
+/// 进度条悬停 / 拖动时间气泡（v0.3.30：鼠标穿透、圆角 6；浮在视频子窗口之上，不被播放画面挡住）
+static TIME_SLOT: OverlaySlot = OverlaySlot {
+    class: "RustBoxTimeBubble",
+    radius: 6.0,
+    ex: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+    hwnd: &TIME_HWND,
+    rect: &TIME_RECT,
+    state: &TIME_STATE,
+    events: &TIME_EVENTS,
+    ctx: &TIME_CTX,
 };
 
 /// 按指令列表绘制浮窗内容（GDI）。
@@ -1198,6 +1223,15 @@ unsafe fn slot_proc(slot: &OverlaySlot, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             slot_request_repaint(slot);
             0
         }
+        WM_RBUTTONDOWN => {
+            let (x, y) = lp_xy(slot, lp);
+            slot.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(EpEvent::RClick(x, y));
+            slot_request_repaint(slot);
+            0
+        }
         WM_MOUSEWHEEL => {
             let d = ((wp >> 16) as i16) as f32 / 120.0;
             if d != 0.0 {
@@ -1238,6 +1272,10 @@ unsafe extern "system" fn menu_panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     slot_proc(&MENU_SLOT, hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn time_bubble_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    slot_proc(&TIME_SLOT, hwnd, msg, wp, lp)
+}
+
 fn slot_sync(
     slot: &OverlaySlot,
     proc: WNDPROC,
@@ -1254,7 +1292,7 @@ fn slot_sync(
             if !show {
                 return;
             }
-            h = overlay_window(main, slot.class, proc, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+            h = overlay_window(main, slot.class, proc, slot.ex);
             if h.is_null() {
                 return;
             }
@@ -1373,6 +1411,23 @@ pub fn hide_ep_panel() {
 /// 收起「更多」菜单。
 pub fn hide_menu_panel() {
     slot_hide(&MENU_SLOT);
+}
+
+/// 每帧同步进度条时间气泡（v0.3.30：独立分层浮窗、鼠标穿透，浮在视频之上；不显示时传 `show = false`）。
+pub fn sync_time_bubble(
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    ops: Vec<OverlayOp>,
+) {
+    slot_sync(&TIME_SLOT, Some(time_bubble_proc), main, show, rect, ppp, ctx, ops);
+}
+
+/// 收起进度条时间气泡。
+pub fn hide_time_bubble() {
+    slot_hide(&TIME_SLOT);
 }
 
 /// 取走选集浮窗这段时间攒下的鼠标事件（每帧调用一次）。
