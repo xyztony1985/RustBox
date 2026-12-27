@@ -63,6 +63,13 @@ pub(crate) fn push_search_history(hist: &mut Vec<String>, word: &str) {
     hist.truncate(SEARCH_HIST_MAX);
 }
 
+/// 删除一条最近搜索词；返回是否真的删除了（纯函数便于测试）。
+pub(crate) fn remove_search_history(hist: &mut Vec<String>, word: &str) -> bool {
+    let n = hist.len();
+    hist.retain(|x| x != word);
+    hist.len() != n
+}
+
 /// 搜索历史浮窗矩形：位于顶栏搜索条正下方 `SEARCH_POP_GAP`，宽度同搜索条（下限 `SEARCH_POP_MIN_W`），
 /// 高度 = 标题行 + 条目行；水平夹在窗口左右各 8px 内，垂直不越过窗口底部 8px（纯函数便于测试）。
 pub(crate) fn search_popup_rect(anchor: Rect, screen: Rect, rows: usize) -> Rect {
@@ -3089,6 +3096,17 @@ impl App {
                 self.search.wd = s;
                 self.run_search();
             }
+            Act::RemoveSearchHistory(s) => {
+                if remove_search_history(&mut self.native.search_hist, &s) {
+                    self.save_native();
+                }
+            }
+            Act::ClearSearchHistory => {
+                if !self.native.search_hist.is_empty() {
+                    self.native.search_hist.clear();
+                    self.save_native();
+                }
+            }
             Act::SetTheme(pref) => {
                 self.native.theme = pref;
                 self.save_native();
@@ -3775,6 +3793,7 @@ impl App {
         self.search_popup_rect = Some(rect);
         let pal = theme::palette();
         let mut chosen: Option<String> = None;
+        let mut removed: Option<usize> = None;
         egui::Area::new(egui::Id::new("rb_search_history_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
@@ -3820,7 +3839,17 @@ impl App {
                     let resp = ui
                         .interact(r, ui.id().with(("search_hist_row", i)), egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hov = resp.hovered();
+                    // 右侧 × 删除按钮（与设置页订阅源列表一致：命中区 28×28、中心 right − 24）
+                    let del_r = Rect::from_min_size(
+                        Pos2::new(r.right() - 38.0, r.center().y - 14.0),
+                        Vec2::new(28.0, 28.0),
+                    );
+                    let del_resp = ui
+                        .interact(del_r, ui.id().with(("search_hist_del", i)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("删除这条搜索记录");
+                    let del_hov = del_resp.hovered();
+                    let hov = resp.hovered() && !del_hov;
                     let mut rnd = theme::list_row_rounding(i, n, theme::R_LIST);
                     // 上方是标题行：首个条目不带上圆角，仅末条保留下圆角
                     rnd.nw = 0.0;
@@ -3834,13 +3863,20 @@ impl App {
                         12.5,
                         if hov { pal.accent } else { pal.dim },
                     );
-                    let text = theme::truncate(word, r.width() - 54.0, 14.0);
+                    // 文字右侧为 × 按钮留出 48px
+                    let text = theme::truncate(word, r.width() - 90.0, 14.0);
                     p.text(
                         Pos2::new(r.left() + 42.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
                         &text,
                         egui::FontId::proportional(14.0),
                         if hov { pal.text } else { pal.chip_text },
+                    );
+                    theme::icon_close(
+                        &p,
+                        Pos2::new(r.right() - 24.0, r.center().y),
+                        11.0,
+                        if del_hov { pal.bad } else { pal.dim },
                     );
                     if i + 1 < n {
                         p.line_segment(
@@ -3851,11 +3887,28 @@ impl App {
                             Stroke::new(1.0, pal.line),
                         );
                     }
-                    if resp.clicked() {
+                    if del_resp.clicked() {
+                        removed = Some(i);
+                    } else if resp.clicked() {
                         chosen = Some(word.clone());
                     }
                 }
             });
+        if let Some(i) = removed {
+            if i < self.native.search_hist.len() {
+                self.native.search_hist.remove(i);
+                self.save_native();
+                if self.native.search_hist.is_empty() {
+                    self.search_popup_open = false;
+                    self.search_popup_rect = None;
+                } else {
+                    // 条数减少，浮窗高度下一帧重算；保持输入框焦点让浮窗留在这里方便连续删除
+                    self.search_popup_rect = None;
+                    ctx.memory_mut(|m| m.request_focus(te_id));
+                }
+                ctx.request_repaint();
+            }
+        }
         if let Some(word) = chosen {
             self.search_popup_open = false;
             self.search_popup_rect = None;
@@ -4175,6 +4228,11 @@ mod tests {
         assert_eq!(h.len(), SEARCH_HIST_MAX);
         assert_eq!(h[0], "词11");
         assert_eq!(h[7], "词4");
+        // 删除单条：存在才删并返回 true；不存在的词不影响列表
+        assert!(remove_search_history(&mut h, "词11"));
+        assert!(!h.contains(&"词11".to_string()));
+        assert!(!remove_search_history(&mut h, "不存在"));
+        assert_eq!(h.len(), SEARCH_HIST_MAX - 1);
     }
 
     #[test]

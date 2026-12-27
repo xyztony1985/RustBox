@@ -1524,7 +1524,7 @@ impl App {
                     }
                     // 尚未搜索（或没有结果）：显示最近搜索 + 引导
                     if !hist.is_empty() {
-                        self.section_title(ui, "最近搜索");
+                        self.section_title_action(ui, "最近搜索", "清空", Act::ClearSearchHistory, "search_hist_clear");
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                             for s in hist.iter() {
@@ -1534,7 +1534,10 @@ impl App {
                                     theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 34.0), act.clone());
                                 theme::draw_chip(ui.painter(), r, focused, resp.hovered(), s, false, 13.5);
                                 theme::ensure_visible(ui, r, focused, self.focus.moved);
-                                if resp.clicked() {
+                                let resp = resp.on_hover_text("点击搜索 · 右键删除这条搜索记录");
+                                if resp.secondary_clicked() {
+                                    self.pending = Some(Act::RemoveSearchHistory(s.clone()));
+                                } else if resp.clicked() {
                                     self.pending = Some(act);
                                 }
                             }

@@ -209,6 +209,10 @@ pub enum Act {
     DoSearch,
     /// 用历史搜索词立即重搜
     UseSearchHistory(String),
+    /// 删除一条搜索记录
+    RemoveSearchHistory(String),
+    /// 清空全部搜索记录
+    ClearSearchHistory,
     /// 切换外观偏好
     SetTheme(ThemePref),
     /// 切换播放引擎偏好（v0.3.22：自动 / WebView2 / MPV）
