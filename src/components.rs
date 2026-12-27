@@ -356,6 +356,60 @@ impl CompStore {
         }
         out
     }
+
+    /// 仅测试用：挂一个不走网络的「慢速下载」假任务——写入 `.part`、进入 `Downloading` 阶段，
+    /// 直到 `cancel` 置位才清理 `.part` 并变成 `Cancelled`（用于在 CI 等无法稳定访问回环 HTTP 的环境里
+    /// 确定性地验证 `cancel` → `poll` → 临时文件清理的状态机；真实网络下载线程的取消由
+    /// `run_download` 的读循环负责，并由真窗口回归 `drive_v341.py` 覆盖）。
+    #[cfg(test)]
+    pub(crate) fn start_fake_slow_download(&mut self, id: CompId) -> bool {
+        if self.is_downloading(id) {
+            return false;
+        }
+        let dir = install_dir().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
+        let part = dir.join(format!("{}.part", id.archive()));
+        let shared = Arc::new(Mutex::new(Progress {
+            phase: Phase::Connecting,
+            got: 0,
+            total: 1_000,
+            speed: 0.0,
+            err: String::new(),
+            dest: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (s2, c2, part2) = (shared.clone(), cancel.clone(), part.clone());
+        let _ = std::thread::Builder::new()
+            .name("rb-comp-fake".into())
+            .spawn(move || {
+                let _ = std::fs::write(&part2, vec![7u8; 4096]);
+                set_progress(&s2, |p| {
+                    p.phase = Phase::Downloading;
+                    p.got = 100;
+                });
+                for _ in 0..600 {
+                    if c2.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&part2);
+                        set_progress(&s2, |p| {
+                            p.phase = Phase::Cancelled;
+                            p.speed = 0.0;
+                        });
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = std::fs::remove_file(&part2);
+                set_progress(&s2, |p| {
+                    p.phase = Phase::Failed;
+                    p.err = "fake download timed out".to_string();
+                });
+            });
+        let st = self.state_mut(id);
+        st.dl = Some(DownloadHandle { id, shared, cancel });
+        st.last_err = None;
+        st.verified = None;
+        true
+    }
 }
 
 // ───────────────────────────── 路径与下载源 ─────────────────────────────
@@ -1066,60 +1120,36 @@ mod tests {
 
     #[test]
     fn store_cancels_active_download_and_cleans_temp() {
-        use std::io::Write as _;
-        // 本地慢速 HTTP 服务：发完响应头后小块慢慢写，让下载保持进行中，再取消
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n");
-                let chunk = [7u8; 4096];
-                for _ in 0..200 {
-                    if sock.write_all(&chunk).is_err() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-            }
-        });
-        let mirror = format!("http://{}/", addr);
+        // 不走真实网络（GitHub windows runner 上 reqwest → 环回 HTTP 偶发 hyper "unexpected message"）：
+        // 用假慢速任务验证 CompStore 的取消 → Cancelled 事件 → 临时文件清理 / 状态复位状态机。
         let mut s = CompStore::default();
-        assert!(s.start(CompId::Ffmpeg, Some(mirror.clone())));
-        // 等到进入下载阶段（失败 / 提前结束时记下原因便于排查，CI 慢机给足 10 秒）
+        let part = install_dir().join(format!("{}.part", CompId::Ffmpeg.archive()));
+        let _ = std::fs::remove_file(&part);
+        assert!(s.start_fake_slow_download(CompId::Ffmpeg));
+        // 等到进入下载阶段且临时文件已出现
         let mut mid = false;
-        let mut fail_err = String::new();
-        for _ in 0..400 {
-            for e in s.poll() {
-                if let CompEvent::Failed(_, msg) = e {
-                    fail_err = msg;
-                }
-            }
-            if !fail_err.is_empty() {
-                break;
-            }
+        for _ in 0..200 {
             if let Some(p) = s.row(CompId::Ffmpeg).progress {
-                if p.phase == Phase::Downloading {
+                if p.phase == Phase::Downloading && part.exists() {
                     mid = true;
                     break;
                 }
-                if p.phase == Phase::Failed {
-                    fail_err = p.err;
-                    break;
-                }
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(mid, "download never entered Downloading phase (err={})", fail_err);
+        assert!(mid, "fake download never reached Downloading with .part on disk");
+        assert!(s.is_downloading(CompId::Ffmpeg));
+        // 下载中再次 start 被忽略
+        assert!(!s.start_fake_slow_download(CompId::Ffmpeg));
         s.cancel(CompId::Ffmpeg);
         let mut events = Vec::new();
-        for _ in 0..150 {
+        for _ in 0..100 {
             events = s.poll();
             if !events.is_empty() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(15));
         }
-        let _ = srv.join();
         assert!(
             matches!(events.first(), Some(CompEvent::Cancelled(CompId::Ffmpeg))),
             "{:?}",
@@ -1127,8 +1157,8 @@ mod tests {
         );
         assert!(!s.is_downloading(CompId::Ffmpeg));
         assert!(s.row(CompId::Ffmpeg).last_err.is_none());
+        assert!(s.row(CompId::Ffmpeg).progress.is_none());
         // 临时文件已清理
-        let part = install_dir().join(format!("{}.part", CompId::Ffmpeg.archive()));
         assert!(!part.exists(), "temp part file left behind: {}", part.display());
     }
 }
