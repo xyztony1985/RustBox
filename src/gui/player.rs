@@ -1049,13 +1049,17 @@ fn toggle_pause(app: &mut App) {
 }
 
 fn seek_rel(app: &mut App, delta: f64) {
-    // 老设备兼容投屏中：相对跳转同样走「重建中继 + 电视重新播放」
-    if app.cast.active.is_some() && app.cast.compat && app.cast.relay.is_some() {
-        let target = match app.player.as_ref() {
-            Some(p) if p.kind == PlayerKind::Vod && p.dur > 0.0 => (p.time + delta).clamp(0.0, (p.dur - 0.3).max(0.0)),
-            _ => return,
-        };
-        cast_seek_to(app, target);
+    // v0.3.43：投屏中 ←/→ 直接控制电视——老设备兼容走「重建中继 + 电视重新播放」，普通投屏发 DLNA Seek
+    if app.cast.active.is_some() {
+        if app.cast.compat && app.cast.relay.is_some() {
+            let target = match app.player.as_ref() {
+                Some(p) if p.kind == PlayerKind::Vod && p.dur > 0.0 => (p.time + delta).clamp(0.0, (p.dur - 0.3).max(0.0)),
+                _ => return,
+            };
+            cast_seek_to(app, target);
+            return;
+        }
+        app.cast_skip_ms((delta * 1000.0).round() as i64);
         return;
     }
     if let Some(p) = app.player.as_ref() {
@@ -1604,7 +1608,12 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
         seek_rel(app, d);
     }
     if let Some(b) = act {
-        on_btn(app, b, ctx);
+        // v0.3.43：投屏中空格 / 回车 = 电视暂停 / 继续（本机播放器此时没有在播）
+        if b == PlayerBtn::PlayPause && app.cast.active.is_some() {
+            app.cast_toggle_pause();
+        } else {
+            on_btn(app, b, ctx);
+        }
     }
 }
 
@@ -3689,93 +3698,114 @@ fn relay_overlay_text(r: &crate::castrelay::Status) -> String {
     }
 }
 
-/// 投屏中面板布局（v0.3.42）：标题/状态 78 + 控制区（无音量 88 / 有音量 130）+ 14 + 动作栏 36 + 10 + 状态行；
-/// 返回 `(卡片高, 动作栏顶, 状态下沿基准)`（相对卡片顶，与 `cast_panel_metrics` 同口径）。
-pub(crate) fn cast_active_metrics(has_volume: bool) -> (f32, f32, f32) {
-    let controls_h = if has_volume { 130.0 } else { 88.0 };
-    let btn_y = 78.0 + controls_h + 14.0;
-    let hint_y = btn_y + 36.0 + 10.0;
-    (hint_y + 28.0, btn_y, hint_y)
+/// v0.3.43：投屏中画面覆盖层右侧控制卡——尺寸 / 间距常量。
+/// 卡片宽 452 = 内容列 388 + 内边距 32×2；按钮高 46；两行按钮各三格，列宽比 118 / 124 / 118、间隔 14
+pub(crate) const CAST_CARD_W: f32 = 452.0;
+pub(crate) const CAST_CARD_PAD: f32 = 32.0;
+pub(crate) const CAST_CARD_BTN_H: f32 = 46.0;
+pub(crate) const CAST_CARD_GAP: f32 = 14.0;
+
+/// 控制卡高度：有音量组 342（内边距 32 + 标题 24 + 24 + 播放组 46 + 24 + 进度条 6 + 10 + 时间行 18
+/// + 28 + 分隔线 + 24 + 音量标签行 18 + 10 + 音量组 46 + 底部内边距 32）；无音量组 216（时间行下直接收底）。
+pub(crate) fn cast_card_height(has_volume: bool) -> f32 {
+    if has_volume { 342.0 } else { 216.0 }
 }
 
-/// 投屏中控制区几何（v0.3.42，绝对坐标）：进度条、时间、上一档/播放暂停/下一档、音量（设备支持时）。
-pub(crate) struct CastCtlGeom {
-    /// 进度条视觉轨道（4px 高，中心 = 进度条中线）
-    pub seek_bar: Rect,
+/// 控制卡矩形（v0.3.43）：放在画面区右半区正中（右半区水平居中、画面区内垂直居中）；
+/// 窗口偏窄时收窄（最小 320 宽），仍保证左缘不越过画面中线。
+pub(crate) fn cast_card_rect(video: Rect, has_volume: bool) -> Rect {
+    let half_w = video.width() * 0.5;
+    let w = CAST_CARD_W.min((half_w - 48.0).max(320.0));
+    let cx = video.left() + video.width() * 0.75;
+    let cy = video.center().y;
+    Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(w, cast_card_height(has_volume)))
+}
+
+/// 控制卡内各元素几何（绝对坐标，v0.3.43）。自上而下：
+/// ① 标题行 + 状态徽标 → ② 播放控制组（后退 / 暂停继续 / 前进）→ ③ 进度条 → ④ 时间行 → ⑤ 分隔线
+/// → ⑥ 音量标签行 → ⑦ 音量控制组（减少 / 静音 / 增加）。
+pub(crate) struct CastCardGeom {
+    /// 标题「电视控制」左上角
+    pub title: Pos2,
+    /// 右上角状态徽标
+    pub badge: Rect,
+    /// [后退 10 秒, 暂停/继续, 前进 10 秒]
+    pub play_row: [Rect; 3],
+    /// 进度条轨道（6px 高）
+    pub bar: Rect,
     /// 进度条命中区（可点击 / 拖动）
-    pub seek_hit: Rect,
-    pub skip_back: Rect,
-    pub play_pause: Rect,
-    pub skip_fwd: Rect,
-    /// 静音按钮（仅 `has_volume`）
-    pub mute: Option<Rect>,
-    /// 音量滑块视觉轨道 / 命中区（仅 `has_volume`）
-    pub vol_bar: Option<Rect>,
-    pub vol_hit: Option<Rect>,
+    pub bar_hit: Rect,
+    /// 时间行（左：当前位置，右：总时长）
+    pub time_row: Rect,
+    /// 分隔线 y（仅设备支持音量时绘制）
+    pub sep_y: f32,
+    /// 音量标签行（仅设备支持音量）
+    pub vol_label: Option<Rect>,
+    /// [音量减, 静音, 音量加]（仅设备支持音量）
+    pub vol_row: Option<[Rect; 3]>,
 }
 
-pub(crate) fn cast_controls_geom(card: Rect, has_volume: bool) -> CastCtlGeom {
-    let left = card.left() + 24.0;
-    let right = card.right() - 24.0;
-    let ctl_top = card.top() + 78.0;
-    let seek_cy = ctl_top + 30.0;
-    let seek_bar = Rect::from_min_max(
-        Pos2::new(left, seek_cy - 2.0),
-        Pos2::new(right, seek_cy + 2.0),
-    );
-    let seek_hit = Rect::from_min_size(
-        Pos2::new(left - 10.0, seek_cy - 14.0),
-        Vec2::new((right - left) + 20.0, 28.0),
-    );
-    let row_top = ctl_top + 52.0;
-    let cx = card.center().x;
-    let play_pause = Rect::from_min_size(Pos2::new(cx - 42.0, row_top), Vec2::new(84.0, 36.0));
-    let skip_back = Rect::from_min_size(
-        Pos2::new(play_pause.left() - 12.0 - 64.0, row_top),
-        Vec2::new(64.0, 36.0),
-    );
-    let skip_fwd = Rect::from_min_size(
-        Pos2::new(play_pause.right() + 12.0, row_top),
-        Vec2::new(64.0, 36.0),
-    );
-    let vol_cy = ctl_top + 98.0 + 16.0;
-    let (mute, vol_bar, vol_hit) = if has_volume {
-        let mute = Rect::from_min_size(Pos2::new(left, vol_cy - 16.0), Vec2::new(80.0, 32.0));
-        let vx = mute.right() + 12.0;
-        let vright = card.right() - 68.0;
-        let vol_bar = Rect::from_min_max(
-            Pos2::new(vx, vol_cy - 2.0),
-            Pos2::new(vright, vol_cy + 2.0),
-        );
-        let vol_hit = Rect::from_min_size(
-            Pos2::new(vx - 10.0, vol_cy - 12.0),
-            Vec2::new(vright - vx + 20.0, 24.0),
-        );
-        (Some(mute), Some(vol_bar), Some(vol_hit))
-    } else {
-        (None, None, None)
+pub(crate) fn cast_card_geom(card: Rect, has_volume: bool) -> CastCardGeom {
+    let left = card.left() + CAST_CARD_PAD;
+    let right = card.right() - CAST_CARD_PAD;
+    let cw = (right - left).max(3.0);
+    let gap = CAST_CARD_GAP;
+    let usable = (cw - gap * 2.0).max(3.0);
+    let w_side = usable * 118.0 / 360.0;
+    let w_mid = usable * 124.0 / 360.0;
+    let top = card.top() + CAST_CARD_PAD;
+    let title = Pos2::new(left, top);
+    let badge = Rect::from_min_size(Pos2::new(right - 84.0, top), Vec2::new(84.0, 24.0));
+    let cells = |y: f32| -> [Rect; 3] {
+        let x0 = left;
+        let x1 = x0 + w_side + gap;
+        let x2 = x1 + w_mid + gap;
+        [
+            Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w_side, CAST_CARD_BTN_H)),
+            Rect::from_min_size(Pos2::new(x1, y), Vec2::new(w_mid, CAST_CARD_BTN_H)),
+            Rect::from_min_size(Pos2::new(x2, y), Vec2::new((right - x2).max(1.0), CAST_CARD_BTN_H)),
+        ]
     };
-    CastCtlGeom {
-        seek_bar,
-        seek_hit,
-        skip_back,
-        play_pause,
-        skip_fwd,
-        mute,
-        vol_bar,
-        vol_hit,
-    }
+    let play_y = top + 24.0 + 24.0;
+    let play_row = cells(play_y);
+    let bar_y = play_y + CAST_CARD_BTN_H + 24.0;
+    let bar = Rect::from_min_size(Pos2::new(left, bar_y), Vec2::new(cw, 6.0));
+    let bar_hit = Rect::from_min_max(
+        Pos2::new(left - 10.0, bar_y - 12.0),
+        Pos2::new(right + 10.0, bar_y + 18.0),
+    );
+    let time_y = bar_y + 6.0 + 10.0;
+    let time_row = Rect::from_min_size(Pos2::new(left, time_y), Vec2::new(cw, 18.0));
+    let sep_y = time_y + 18.0 + 28.0;
+    let (vol_label, vol_row) = if has_volume {
+        let vy = sep_y + 24.0;
+        let label = Rect::from_min_size(Pos2::new(left, vy), Vec2::new(cw, 18.0));
+        (Some(label), Some(cells(vy + 18.0 + 10.0)))
+    } else {
+        (None, None)
+    };
+    CastCardGeom { title, badge, play_row, bar, bar_hit, time_row, sep_y, vol_label, vol_row }
 }
 
-/// 电视回报状态 → 面板短状态文案（未知时为空，由调用方省略）。
-pub(crate) fn cast_state_label(state: &str) -> &'static str {
+/// 电视回报状态 → 控制卡状态徽标文案（未知时按「投屏中」）。
+pub(crate) fn cast_badge_label(state: &str) -> &'static str {
     match state {
         "PLAYING" => "播放中",
         "PAUSED_PLAYBACK" | "PAUSED_RECORDING" => "已暂停",
         "TRANSITIONING" => "缓冲中",
         "STOPPED" => "已停止",
         "NO_MEDIA_PRESENT" => "无媒体",
-        _ => "",
+        _ => "投屏中",
+    }
+}
+
+/// 状态徽标 / 状态点颜色：播放中绿、暂停浅黄、缓冲中强调黄、已停止警示、未知绿。
+pub(crate) fn cast_badge_color(state: &str, pal: &theme::Palette) -> Color32 {
+    match state {
+        "PAUSED_PLAYBACK" | "PAUSED_RECORDING" => pal.accent_soft,
+        "TRANSITIONING" => pal.accent,
+        "STOPPED" | "NO_MEDIA_PRESENT" => pal.warn,
+        _ => pal.ok,
     }
 }
 
@@ -3785,6 +3815,440 @@ pub(crate) fn cast_play_btn_label(state: &str) -> &'static str {
         "PAUSED_PLAYBACK" | "PAUSED_RECORDING" => "继续",
         "STOPPED" | "NO_MEDIA_PRESENT" => "播放",
         _ => "暂停",
+    }
+}
+
+/// 控制卡按钮图标（v0.3.43）：双三角快退 / 快进、暂停竖条、播放三角、喇叭（减 / 静音 / 加）。
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CastBtnIcon {
+    SkipBack,
+    SkipFwd,
+    Pause,
+    Play,
+    VolDown,
+    VolMute,
+    VolUp,
+}
+
+fn draw_cast_btn_icon(p: &egui::Painter, c: Pos2, icon: CastBtnIcon, color: Color32) {
+    let tri = |p: &egui::Painter, pts: [(f32, f32); 3]| {
+        let v: Vec<Pos2> = pts.iter().map(|(x, y)| Pos2::new(c.x + *x, c.y + *y)).collect();
+        p.add(egui::Shape::convex_polygon(v, color, Stroke::NONE));
+    };
+    match icon {
+        CastBtnIcon::SkipBack => {
+            tri(p, [(-1.0, -6.0), (-1.0, 6.0), (-9.0, 0.0)]);
+            tri(p, [(9.0, -6.0), (9.0, 6.0), (1.0, 0.0)]);
+        }
+        CastBtnIcon::SkipFwd => {
+            tri(p, [(-9.0, -6.0), (-9.0, 6.0), (-1.0, 0.0)]);
+            tri(p, [(1.0, -6.0), (1.0, 6.0), (9.0, 0.0)]);
+        }
+        CastBtnIcon::Pause => {
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(c.x - 7.0, c.y - 7.0), Vec2::new(4.5, 14.0)),
+                Rounding::same(1.0),
+                color,
+            );
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(c.x + 2.5, c.y - 7.0), Vec2::new(4.5, 14.0)),
+                Rounding::same(1.0),
+                color,
+            );
+        }
+        CastBtnIcon::Play => {
+            tri(p, [(-4.5, -7.0), (-4.5, 7.0), (6.5, 0.0)]);
+        }
+        CastBtnIcon::VolDown | CastBtnIcon::VolMute | CastBtnIcon::VolUp => {
+            // 喇叭：小方块 + 扩音锥
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(c.x - 10.0, c.y - 3.0), Vec2::new(5.0, 6.0)),
+                Rounding::same(0.8),
+                color,
+            );
+            let cone = vec![
+                Pos2::new(c.x - 5.0, c.y - 3.0),
+                Pos2::new(c.x + 1.0, c.y - 8.5),
+                Pos2::new(c.x + 1.0, c.y + 8.5),
+                Pos2::new(c.x - 5.0, c.y + 3.0),
+            ];
+            p.add(egui::Shape::convex_polygon(cone, color, Stroke::NONE));
+            match icon {
+                CastBtnIcon::VolUp => {
+                    // 声波弧线
+                    let mut pts = Vec::new();
+                    for k in 0..=6 {
+                        let a = (-52.0 + 104.0 * k as f32 / 6.0).to_radians();
+                        pts.push(Pos2::new(c.x + 1.0 + a.cos() * 7.5, c.y + a.sin() * 7.5));
+                    }
+                    p.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+                }
+                CastBtnIcon::VolMute => {
+                    // 静音斜线
+                    p.line_segment(
+                        [Pos2::new(c.x - 7.0, c.y - 9.0), Pos2::new(c.x + 8.0, c.y + 9.0)],
+                        Stroke::new(1.6, color),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 控制卡按钮：图标（左 / 右）+ 数字文案；主按钮强调色填充，禁用态灰底灰字，悬停 / 按下高亮。
+#[allow(clippy::too_many_arguments)]
+fn draw_cast_card_btn(
+    p: &egui::Painter,
+    pal: &theme::Palette,
+    r: Rect,
+    label: &str,
+    icon: CastBtnIcon,
+    icon_right: bool,
+    primary: bool,
+    enabled: bool,
+    lit: bool,
+) {
+    let rad = Rounding::same(10.0);
+    if !enabled {
+        p.rect_filled(r, rad, Color32::from_rgb(22, 27, 40));
+        p.rect_stroke(r, rad, Stroke::new(1.0, Color32::from_rgb(36, 44, 60)));
+    } else if primary {
+        let fill = if lit { theme::mix(pal.accent, Color32::WHITE, 0.10) } else { pal.accent };
+        p.rect_filled(r, rad, fill);
+    } else {
+        let fill = if lit { Color32::from_rgb(31, 40, 60) } else { Color32::from_rgb(21, 27, 41) };
+        let border = if lit {
+            theme::mix(Color32::from_rgb(46, 58, 82), pal.accent, 0.5)
+        } else {
+            Color32::from_rgb(46, 58, 82)
+        };
+        p.rect_filled(r, rad, fill);
+        p.rect_stroke(r, rad, Stroke::new(1.0, border));
+    }
+    let (tcol, icol) = if !enabled {
+        (pal.faint, pal.faint)
+    } else if primary {
+        (pal.accent_text, pal.accent_text)
+    } else {
+        (Color32::from_rgb(231, 236, 245), Color32::from_rgb(200, 210, 226))
+    };
+    let g = p.layout_no_wrap(label.to_owned(), egui::FontId::proportional(14.0), tcol);
+    let tw = g.size().x;
+    let iw = 18.0;
+    let gap = 8.0;
+    let x0 = r.center().x - (iw + gap + tw) / 2.0;
+    let cy = r.center().y;
+    if icon_right {
+        p.galley(Pos2::new(x0, cy - g.size().y / 2.0), g, tcol);
+        draw_cast_btn_icon(p, Pos2::new(x0 + tw + gap + iw / 2.0, cy), icon, icol);
+    } else {
+        draw_cast_btn_icon(p, Pos2::new(x0 + iw / 2.0, cy), icon, icol);
+        p.galley(Pos2::new(x0 + iw + gap, cy - g.size().y / 2.0), g, tcol);
+    }
+}
+
+thread_local! {
+    /// 音量 −/+ 长按连发状态：`Some((方向 -1 / +1, 下次连发时刻秒))`
+    static CAST_VOL_HOLD: std::cell::RefCell<Option<(i32, f64)>> = std::cell::RefCell::new(None);
+}
+
+/// 居中自动换行文字（最多 max_lines 行，末行超出以省略号截断），返回占用高度。
+/// 按字宽估算逐字贪心折行，每行单独用 `CENTER_CENTER` 绘制（不依赖 LayoutJob 的 halign）。
+fn centered_wrapped(
+    p: &egui::Painter,
+    cx: f32,
+    top: f32,
+    max_w: f32,
+    s: &str,
+    size: f32,
+    color: Color32,
+    max_lines: usize,
+) -> f32 {
+    let s = s.trim();
+    if s.is_empty() || max_w < 8.0 || max_lines == 0 {
+        return 0.0;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let cw = |ch: char| if ch.is_ascii() { size * 0.56 } else { size };
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() && lines.len() < max_lines {
+        let last = lines.len() + 1 == max_lines;
+        let mut line = String::new();
+        let mut w = 0.0f32;
+        while i < chars.len() {
+            let ch = chars[i];
+            let c = cw(ch);
+            if w + c > max_w && !line.is_empty() {
+                if last {
+                    // 最后一行：放不下剩余内容时截到宽度内并补省略号
+                    while !line.is_empty() && w + size > max_w {
+                        if let Some(pop) = line.pop() {
+                            w -= cw(pop);
+                        }
+                    }
+                    line.push('…');
+                    i = chars.len();
+                }
+                break;
+            }
+            line.push(ch);
+            w += c;
+            i += 1;
+        }
+        lines.push(line);
+    }
+    let lh = size * 1.5;
+    for (k, ln) in lines.iter().enumerate() {
+        p.text(
+            Pos2::new(cx, top + k as f32 * lh + lh / 2.0),
+            egui::Align2::CENTER_CENTER,
+            ln,
+            egui::FontId::proportional(size),
+            color,
+        );
+    }
+    lines.len() as f32 * lh
+}
+
+/// 画面覆盖层控制卡快照（v0.3.43）：投屏中且投屏面板未打开时显示。
+struct CastCardSnap {
+    state: String,
+    pos_ms: i64,
+    dur_ms: i64,
+    volume: u8,
+    muted: bool,
+    has_volume: bool,
+    can_seek: bool,
+    busy: bool,
+}
+
+/// 画面区右半区的电视控制卡（v0.3.43）：标题+徽标 / 播放控制组 / 进度条+时间行 / 分隔线 / 音量标签+音量组。
+/// 点击 / 拖动结果写进 `out`，由调用方在绘制闭包外统一落到 `App::cast_*`。
+fn draw_cast_overlay_card(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    pal: &theme::Palette,
+    video: Rect,
+    cc: &CastCardSnap,
+    out: &mut Option<CastIntent>,
+) {
+    let card = cast_card_rect(video, cc.has_volume);
+    let g = cast_card_geom(card, cc.has_volume);
+    let card_bg = Color32::from_rgb(17, 22, 34);
+    p.rect_filled(card, Rounding::same(14.0), card_bg);
+    p.rect_stroke(card, Rounding::same(14.0), Stroke::new(1.0, Color32::from_rgb(42, 52, 72)));
+
+    // ① 标题 + 状态徽标
+    p.text(
+        g.title,
+        egui::Align2::LEFT_TOP,
+        "电视控制",
+        egui::FontId::proportional(18.0),
+        pal.text,
+    );
+    let bcol = cast_badge_color(&cc.state, pal);
+    p.rect_filled(g.badge, Rounding::same(12.0), theme::mix(card_bg, bcol, 0.16));
+    p.rect_stroke(g.badge, Rounding::same(12.0), Stroke::new(1.0, theme::mix(card_bg, bcol, 0.55)));
+    p.circle_filled(Pos2::new(g.badge.left() + 13.0, g.badge.center().y), 3.0, bcol);
+    p.text(
+        Pos2::new(g.badge.left() + 22.0, g.badge.center().y),
+        egui::Align2::LEFT_CENTER,
+        cast_badge_label(&cc.state),
+        egui::FontId::proportional(11.5),
+        bcol,
+    );
+
+    // ② 播放控制组：后退 10 秒 / 暂停继续 / 前进 10 秒
+    let busy = cc.busy;
+    let can_skip = cc.can_seek && !busy;
+    let mut rb = ui.interact(g.play_row[0], ui.id().with("castc_back"), egui::Sense::click());
+    let mut rp = ui.interact(g.play_row[1], ui.id().with("castc_play"), egui::Sense::click());
+    let mut rf = ui.interact(g.play_row[2], ui.id().with("castc_fwd"), egui::Sense::click());
+    if can_skip {
+        rb = rb.on_hover_cursor(egui::CursorIcon::PointingHand);
+        rf = rf.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if !busy {
+        rp = rp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    draw_cast_card_btn(
+        p, pal, g.play_row[0], "-10秒", CastBtnIcon::SkipBack, false, false, can_skip,
+        rb.hovered() || rb.is_pointer_button_down_on(),
+    );
+    if can_skip && rb.clicked() {
+        *out = Some(CastIntent::SkipMs(-10_000));
+    }
+    let play_label = cast_play_btn_label(&cc.state);
+    let play_icon = if play_label == "暂停" { CastBtnIcon::Pause } else { CastBtnIcon::Play };
+    draw_cast_card_btn(
+        p, pal, g.play_row[1], play_label, play_icon, false, true, !busy,
+        rp.hovered() || rp.is_pointer_button_down_on(),
+    );
+    if !busy && rp.clicked() {
+        *out = Some(CastIntent::TogglePause);
+    }
+    draw_cast_card_btn(
+        p, pal, g.play_row[2], "+10秒", CastBtnIcon::SkipFwd, true, false, can_skip,
+        rf.hovered() || rf.is_pointer_button_down_on(),
+    );
+    if can_skip && rf.clicked() {
+        *out = Some(CastIntent::SkipMs(10_000));
+    }
+
+    // ③ 进度条 + ④ 时间行
+    let dur = cc.dur_ms.max(0);
+    let pos = if dur > 0 { cc.pos_ms.clamp(0, dur) } else { cc.pos_ms.max(0) };
+    let frac = if dur > 0 { (pos as f32 / dur as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let mut drag_frac: Option<f32> = None;
+    let mut dragging = false;
+    let mut seek_hover = false;
+    if cc.can_seek {
+        let r = ui
+            .interact(g.bar_hit, ui.id().with("castc_seek"), egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        seek_hover = r.hovered();
+        let holding = r.is_pointer_button_down_on() || r.dragged();
+        let finished = r.clicked() || r.drag_stopped();
+        if holding || finished {
+            if let Some(pt) = r.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+                let f = ((pt.x - g.bar.left()) / g.bar.width().max(1.0)).clamp(0.0, 1.0);
+                drag_frac = Some(f);
+                dragging = holding;
+                if finished {
+                    *out = Some(CastIntent::SeekMs((f as f64 * dur as f64).round() as i64));
+                }
+            }
+        }
+    }
+    let show_frac = drag_frac.unwrap_or(frac);
+    let thick = if dragging || seek_hover { 8.0 } else { 6.0 };
+    let bcy = g.bar.center().y;
+    let track = Rect::from_min_max(
+        Pos2::new(g.bar.left(), bcy - thick / 2.0),
+        Pos2::new(g.bar.right(), bcy + thick / 2.0),
+    );
+    p.rect_filled(track, Rounding::same(thick / 2.0), Color32::from_rgb(30, 39, 56));
+    let knob_x = g.bar.left() + g.bar.width() * show_frac;
+    if show_frac > 0.0 {
+        p.rect_filled(
+            Rect::from_min_max(track.min, Pos2::new(knob_x, track.max.y)),
+            Rounding::same(thick / 2.0),
+            if cc.can_seek { pal.accent } else { pal.dim },
+        );
+    }
+    if cc.can_seek {
+        p.circle_filled(
+            Pos2::new(knob_x, bcy),
+            if dragging || seek_hover { 9.0 } else { 8.0 },
+            pal.ring_strong,
+        );
+    }
+    let show_pos = drag_frac
+        .map(|f| (f as f64 * dur as f64).round() as i64)
+        .unwrap_or(pos);
+    let ty = g.time_row.center().y;
+    p.text(
+        Pos2::new(g.time_row.left(), ty),
+        egui::Align2::LEFT_CENTER,
+        if dur > 0 { crate::castrelay::fmt_ms(show_pos) } else { "直播".to_string() },
+        egui::FontId::proportional(12.0),
+        pal.text,
+    );
+    if dur > 0 {
+        p.text(
+            Pos2::new(g.time_row.right(), ty),
+            egui::Align2::RIGHT_CENTER,
+            crate::castrelay::fmt_ms(dur),
+            egui::FontId::proportional(12.0),
+            pal.dim,
+        );
+    }
+
+    // ⑤ 分隔线 + ⑥ 音量标签行 + ⑦ 音量控制组（设备支持 RenderingControl 时）
+    if let (Some(label_r), Some(row)) = (g.vol_label, g.vol_row) {
+        let sx0 = card.left() + CAST_CARD_PAD;
+        let sx1 = card.right() - CAST_CARD_PAD;
+        p.line_segment(
+            [Pos2::new(sx0, g.sep_y), Pos2::new(sx1, g.sep_y)],
+            Stroke::new(1.0, Color32::from_rgb(38, 49, 72)),
+        );
+        p.text(
+            Pos2::new(label_r.left(), label_r.center().y),
+            egui::Align2::LEFT_CENTER,
+            "音量",
+            egui::FontId::proportional(11.5),
+            pal.dim,
+        );
+        p.text(
+            Pos2::new(label_r.right(), label_r.center().y),
+            egui::Align2::RIGHT_CENTER,
+            if cc.muted { "已静音".to_string() } else { format!("{}%", cc.volume.min(100)) },
+            egui::FontId::proportional(12.0),
+            if cc.muted { pal.accent_soft } else { pal.content },
+        );
+        let r_minus = ui
+            .interact(row[0], ui.id().with("castc_vold"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r_mute = ui
+            .interact(row[1], ui.id().with("castc_mute"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r_plus = ui
+            .interact(row[2], ui.id().with("castc_volu"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        // 音量 −/+：按下立即步进一档，长按 0.45 秒后每 0.12 秒连发
+        let now_t = ui.input(|i| i.time);
+        let mut step: i32 = 0;
+        CAST_VOL_HOLD.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let pressed = if r_minus.is_pointer_button_down_on() {
+                -1i32
+            } else if r_plus.is_pointer_button_down_on() {
+                1i32
+            } else {
+                0i32
+            };
+            match (pressed, *st) {
+                (0, _) => *st = None,
+                (p, None) => {
+                    *st = Some((p, now_t + 0.45));
+                    step = p;
+                }
+                (p, Some((cur, next))) => {
+                    if cur != p {
+                        *st = Some((p, now_t + 0.45));
+                        step = p;
+                    } else if now_t >= next {
+                        *st = Some((cur, now_t + 0.12));
+                        step = p;
+                    }
+                }
+            }
+        });
+        if step != 0 {
+            let nv = (cc.volume as i32 + step * 5).clamp(0, 100) as u8;
+            *out = Some(CastIntent::SetVolume(nv));
+        }
+        if r_minus.is_pointer_button_down_on() || r_plus.is_pointer_button_down_on() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        let mute_label = if cc.muted { "取消静音" } else { "静音" };
+        draw_cast_card_btn(
+            p, pal, row[0], "-5%", CastBtnIcon::VolDown, false, false, true,
+            r_minus.hovered() || r_minus.is_pointer_button_down_on(),
+        );
+        draw_cast_card_btn(
+            p, pal, row[1], mute_label, CastBtnIcon::VolMute, false, cc.muted, true,
+            r_mute.hovered() || r_mute.is_pointer_button_down_on(),
+        );
+        draw_cast_card_btn(
+            p, pal, row[2], "+5%", CastBtnIcon::VolUp, true, false, true,
+            r_plus.hovered() || r_plus.is_pointer_button_down_on(),
+        );
+        if r_mute.clicked() {
+            *out = Some(CastIntent::ToggleMute);
+        }
     }
 }
 
@@ -3807,14 +4271,6 @@ struct CastSnap {
     ffmpeg_err: Option<String>,
     /// 本机转码中继状态（未启用时为 None）
     relay: Option<crate::castrelay::Status>,
-    /// v0.3.42：电视远程状态（播放状态 / 进度 / 音量）
-    remote_state: String,
-    has_volume: bool,
-    pos_ms: i64,
-    dur_ms: i64,
-    volume: u8,
-    muted: bool,
-    can_seek: bool,
 }
 
 enum CastIntent {
@@ -3915,13 +4371,21 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             ffmpeg_dl: app.comp.row(crate::components::CompId::Ffmpeg).progress,
             ffmpeg_err: app.comp.row(crate::components::CompId::Ffmpeg).last_err,
             relay: relay_status.clone(),
-            remote_state: app.cast.remote.state.clone(),
-            has_volume: cast_ctl_has_volume,
+        })
+    } else {
+        None
+    };
+    // v0.3.43：画面覆盖层右侧控制卡快照——投屏中且投屏面板未打开时显示（面板打开时由面板接管输入）
+    let cast_card = if app.cast.active.is_some() && !app.cast.open {
+        Some(CastCardSnap {
+            state: app.cast.remote.state.clone(),
             pos_ms: cast_ctl_pos_ms,
             dur_ms: cast_ctl_dur_ms,
             volume: app.cast.remote.volume.unwrap_or(0),
             muted: app.cast.remote.muted.unwrap_or(false),
+            has_volume: cast_ctl_has_volume,
             can_seek: cast_can_seek,
+            busy: app.cast.busy,
         })
     } else {
         None
@@ -4453,6 +4917,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     let mut clicked: Option<PlayerBtn> = None;
     let mut right_clicked: Option<PlayerBtn> = None;
     let mut ep_clicked = false;
+    // v0.3.43：画面覆盖层控制卡的点击 / 拖动结果（在下方 Area 闭包里写入，闭包外统一落到 App::cast_*）
+    let mut cast_card_intent: Option<CastIntent> = None;
     // v0.3.30：进度条悬停 / 拖动的时间气泡（独立分层浮窗，浮在视频之上，不被播放画面挡住）
     let mut time_bubble_view: Option<(Rect, String)> = None;
     egui::Area::new(egui::Id::new("tvbox_player_ui"))
@@ -4672,36 +5138,71 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
 
             // 视频信息卡片已改由独立浮窗显示（v0.3.21，见上方 sync_info_card）：egui 层不再绘制
 
-            // 画面区域中的状态提示
+            // 画面区域中的状态提示（v0.3.43：投屏中改为左右分栏——左半区保留原投屏信息，右半区是电视控制卡）
             if let Some(cn) = &snap.cast_name {
-                let c = video_rect.center();
-                p.circle_filled(c + Vec2::new(0.0, -34.0), 30.0, Color32::from_rgba_unmultiplied(255, 198, 64, 26));
-                theme::icon_cast(&p, c + Vec2::new(0.0, -34.0), 34.0, pal.accent);
-                theme::text_c(&p, c + Vec2::new(0.0, 14.0), &format!("正在投屏到 {}", cn), 20.0, pal.text);
-                if let Some(r) = &snap.cast_relay {
-                    let (line, color) = if !r.err.is_empty() {
-                        (relay_overlay_text(r), pal.bad)
-                    } else {
-                        (relay_overlay_text(r), pal.accent)
-                    };
-                    theme::text_c(&p, c + Vec2::new(0.0, 46.0), &line, 14.0, color);
-                    let hint = if let Some(sw) = snap.cast_switch.as_deref() {
-                        sw
-                    } else if r.err.is_empty() && !r.client && r.had_client && !r.finished {
-                        "电视连接中断：正在按当前位置自动续播，请稍候…（若长时间无反应，点「投屏中」重新连接）"
-                    } else {
-                        "老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」"
-                    };
-                    let hint_col = if snap.cast_switch.is_some() { pal.accent } else { pal.dim };
-                    theme::text_c(&p, c + Vec2::new(0.0, 74.0), hint, 12.5, hint_col);
-                } else {
+                if let Some(cc) = &cast_card {
+                    let cx = video_rect.left() + video_rect.width() * 0.25;
+                    let cy = video_rect.center().y;
+                    let maxw = (video_rect.width() * 0.5 - 72.0).max(200.0);
+                    p.circle_filled(
+                        Pos2::new(cx, cy - 54.0),
+                        30.0,
+                        Color32::from_rgba_unmultiplied(255, 198, 64, 26),
+                    );
+                    theme::icon_cast(&p, Pos2::new(cx, cy - 54.0), 34.0, pal.accent);
+                    let title = format!("正在投屏到 {}", cn);
                     theme::text_c(
                         &p,
-                        c + Vec2::new(0.0, 46.0),
-                        "电视 / 盒子上正在播放；点「投屏中」可切换设备或断开，断开后本机接着播",
-                        13.5,
-                        pal.dim,
+                        Pos2::new(cx, cy - 2.0),
+                        &theme::truncate(&title, maxw, 20.0),
+                        20.0,
+                        pal.text,
                     );
+                    if let Some(r) = &snap.cast_relay {
+                        let (line, color) = if !r.err.is_empty() {
+                            (relay_overlay_text(r), pal.bad)
+                        } else {
+                            (relay_overlay_text(r), pal.accent)
+                        };
+                        theme::text_c(
+                            &p,
+                            Pos2::new(cx, cy + 26.0),
+                            &theme::truncate(&line, maxw, 14.0),
+                            14.0,
+                            color,
+                        );
+                        let hint = if let Some(sw) = snap.cast_switch.as_deref() {
+                            sw
+                        } else if r.err.is_empty() && !r.client && r.had_client && !r.finished {
+                            "电视连接中断：正在按当前位置自动续播，请稍候…（若长时间无反应，点「投屏中」重新连接）"
+                        } else {
+                            "老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」"
+                        };
+                        let hint_col = if snap.cast_switch.is_some() { pal.accent } else { pal.dim };
+                        centered_wrapped(&p, cx, cy + 44.0, maxw, hint, 12.5, hint_col, 2);
+                    } else {
+                        centered_wrapped(
+                            &p,
+                            cx,
+                            cy + 44.0,
+                            maxw,
+                            "电视 / 盒子上正在播放；点「投屏中」可切换设备或断开，断开后本机接着播",
+                            13.5,
+                            pal.dim,
+                            2,
+                        );
+                    }
+                    // 中间淡竖分隔线
+                    let mid_x = video_rect.center().x;
+                    p.line_segment(
+                        [
+                            Pos2::new(mid_x, video_rect.top() + 48.0),
+                            Pos2::new(mid_x, video_rect.bottom() - 48.0),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 136, 168, 26)),
+                    );
+                    // 右半区电视控制卡：标题+徽标 / 播放组 / 进度条+时间 / 分隔线 / 音量标签 / 音量组
+                    draw_cast_overlay_card(ui, &p, &pal, video_rect, cc, &mut cast_card_intent);
                 }
             } else {
                 match snap.status {
@@ -4788,6 +5289,19 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 }
             }
         });
+
+    // v0.3.43：画面覆盖层控制卡的点击 / 拖动结果（暂停继续 / 跳转 / ±10 秒 / 音量 / 静音）
+    if let Some(intent) = cast_card_intent {
+        match intent {
+            CastIntent::TogglePause => app.cast_toggle_pause(),
+            CastIntent::SeekMs(ms) => app.cast_seek_ms(ms),
+            CastIntent::SkipMs(delta) => app.cast_skip_ms(delta),
+            CastIntent::SetVolume(v) => app.cast_set_volume(v),
+            CastIntent::ToggleMute => app.cast_toggle_mute(),
+            _ => {}
+        }
+        ctx.request_repaint();
+    }
 
     // 进度条时间气泡浮窗（v0.3.30）：浮在视频之上、鼠标穿透；不显示时收起
     #[cfg(windows)]
@@ -5573,16 +6087,10 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
     let w = 566.0f32.min(screen.width() - 40.0);
     let rows = s.devices.len().min(6);
     let row_h = 44.0f32;
-    let active = s.active.is_some();
     // v0.3.39（方案 A · 单行动作栏）：78（标题+状态） + 列表 + 14 + 36（动作栏：老设备兼容开关 | 重新搜索 …… 断开投屏）
     // + 10 + 16（一行短状态） + 12（下边距）；缺 ffmpeg 不再多占一行（状态行原地变琥珀色警示）
-    // v0.3.42：投屏中（active）时列表区域换成遥控面板（进度条 / 暂停继续 / ±10 秒 / 音量），面板高度随有无音量变化
-    let (h, list_top_rel, btn_y_rel, hint_y_rel) = if active {
-        let (h, btn_y, hint_y) = cast_active_metrics(s.has_volume);
-        (h, 0.0, btn_y, hint_y)
-    } else {
-        cast_panel_metrics(rows)
-    };
+    // v0.3.43：投屏面板恢复 v0.3.41 原样（设备列表 / 动作栏 / 状态行不变），电视控制在画面覆盖层右侧（见 draw_cast_overlay_card）
+    let (h, list_top_rel, btn_y_rel, hint_y_rel) = cast_panel_metrics(rows);
     let card = Rect::from_center_size(screen.center(), Vec2::new(w, h));
     let list_top = card.top() + list_top_rel;
     let btn_y = card.top() + btn_y_rel;
@@ -5642,20 +6150,11 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             } else if let Some(r) = s.relay.as_ref().filter(|r| !r.err.is_empty()) {
                 (format!("本机转码出错：{}", r.err), pal.bad)
             } else if let Some(a) = &s.active {
-                // v0.3.42：投屏中显示电视真实状态（播放中 / 已暂停 / 缓冲中 / 已停止 …）
                 let mut t = format!("已投屏到：{}", a);
-                let st = cast_state_label(&s.remote_state);
-                t.push_str(" · ");
-                t.push_str(if st.is_empty() { "投屏中" } else { st });
-                if s.compat {
-                    t.push_str(" · 本机转码");
+                if let Some(r) = &s.relay {
+                    t.push_str(&format!(" · 本机{}", relay_progress(r)));
                 }
-                let col = match s.remote_state.as_str() {
-                    "PAUSED_PLAYBACK" | "PAUSED_RECORDING" => pal.accent_soft,
-                    "STOPPED" | "NO_MEDIA_PRESENT" => pal.warn,
-                    _ => pal.ok,
-                };
-                (t, col)
+                (t, pal.ok)
             } else if s.scanning {
                 (
                     format!("正在搜索局域网里的投屏设备{}", ".".repeat(dots)),
@@ -5682,10 +6181,8 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 scolor,
             );
 
-            // 设备列表（空闲时）：与设置页订阅源统一的「选项列表」样式——一个圆角矩形容器 + 行间细分隔线；
+            // 设备列表：与设置页订阅源统一的「选项列表」样式——一个圆角矩形容器 + 行间细分隔线；
             // 悬停行变色（card_hi），选中 / 已投屏行另一种颜色（accent_deep）且右侧打勾。
-            // v0.3.42：投屏中（active）列表区换成遥控面板（进度条 / 暂停继续 / ±10 秒 / 音量）。
-            if !active {
             let list_rect = Rect::from_min_size(
                 Pos2::new(card.left() + 20.0, list_top),
                 Vec2::new(w - 40.0, rows.max(1) as f32 * row_h),
@@ -5790,192 +6287,6 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             }
             // 容器描边最后重描一遍，保证行填充不压住边线
             p.rect_stroke(list_rect, Rounding::same(theme::R_LIST), Stroke::new(1.0, pal.line));
-            } else {
-                // v0.3.42：投屏中遥控面板——进度条（可点击 / 拖动）、时间、暂停/继续、±10 秒、音量 / 静音
-                let g = cast_controls_geom(card, s.has_volume);
-                let dur = s.dur_ms.max(0);
-                let pos = if dur > 0 { s.pos_ms.clamp(0, dur) } else { s.pos_ms.max(0) };
-                let time_y = card.top() + 78.0;
-                p.text(
-                    Pos2::new(card.left() + 24.0, time_y),
-                    egui::Align2::LEFT_TOP,
-                    if dur > 0 { crate::castrelay::fmt_ms(pos) } else { "直播".to_string() },
-                    egui::FontId::proportional(12.0),
-                    pal.dim,
-                );
-                if dur > 0 {
-                    p.text(
-                        Pos2::new(card.right() - 24.0, time_y),
-                        egui::Align2::RIGHT_TOP,
-                        crate::castrelay::fmt_ms(dur),
-                        egui::FontId::proportional(12.0),
-                        pal.dim,
-                    );
-                }
-                // 进度条：悬停 / 拖动加粗；点击或拖动结束发 SeekMs（按比例换算到时长）
-                let frac = if dur > 0 {
-                    (pos as f32 / dur as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let mut drag_frac: Option<f32> = None;
-                let mut dragging = false;
-                let mut seek_hover = false;
-                if s.can_seek {
-                    let r = ui
-                        .interact(g.seek_hit, ui.id().with("cast_seek"), egui::Sense::click_and_drag())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    seek_hover = r.hovered();
-                    let holding = r.is_pointer_button_down_on() || r.dragged();
-                    let finished = r.clicked() || r.drag_stopped();
-                    if holding || finished {
-                        let pt = r
-                            .interact_pointer_pos()
-                            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-                        if let Some(pt) = pt {
-                            let f = ((pt.x - g.seek_bar.left()) / g.seek_bar.width().max(1.0))
-                                .clamp(0.0, 1.0);
-                            drag_frac = Some(f);
-                            dragging = holding;
-                            if finished {
-                                intent = Some(CastIntent::SeekMs(
-                                    (f as f64 * dur as f64).round() as i64,
-                                ));
-                            }
-                        }
-                    }
-                }
-                let show_frac = drag_frac.unwrap_or(frac);
-                let thick = if dragging || seek_hover { 6.0 } else { 4.0 };
-                let bar_rect = Rect::from_min_max(
-                    Pos2::new(g.seek_bar.left(), g.seek_bar.center().y - thick / 2.0),
-                    Pos2::new(g.seek_bar.right(), g.seek_bar.center().y + thick / 2.0),
-                );
-                p.rect_filled(bar_rect, Rounding::same(thick / 2.0), Color32::from_rgb(40, 46, 60));
-                let knob_x = g.seek_bar.left() + g.seek_bar.width() * show_frac;
-                if show_frac > 0.0 {
-                    p.rect_filled(
-                        Rect::from_min_max(bar_rect.min, Pos2::new(knob_x, bar_rect.max.y)),
-                        Rounding::same(thick / 2.0),
-                        pal.accent,
-                    );
-                }
-                if s.can_seek {
-                    p.circle_filled(
-                        Pos2::new(knob_x, g.seek_bar.center().y),
-                        if dragging || seek_hover { 7.0 } else { 5.0 },
-                        pal.accent,
-                    );
-                }
-
-                // 夹具：次要按钮（±10 秒 / 静音）禁用态灰底灰字；主按钮「暂停 / 继续 / 播放」强调色填充
-                let draw_ctl_btn = |ui: &mut egui::Ui,
-                                     p: &egui::Painter,
-                                     r: Rect,
-                                     label: &str,
-                                     primary: bool,
-                                     enabled: bool,
-                                     id: (&'static str, usize)|
-                 -> bool {
-                    let resp = theme::hit(ui, r, id);
-                    if enabled {
-                        theme::draw_button_with(p, &pal, r, false, resp.hovered(), label, primary);
-                        resp.clicked()
-                    } else {
-                        p.rect_filled(r, Rounding::same(theme::R_BTN), Color32::from_rgb(24, 29, 42));
-                        p.rect_stroke(
-                            r,
-                            Rounding::same(theme::R_BTN),
-                            Stroke::new(1.0, Color32::from_rgb(42, 50, 68)),
-                        );
-                        p.text(
-                            r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            label,
-                            egui::FontId::proportional(13.0),
-                            pal.faint,
-                        );
-                        false
-                    }
-                };
-                let can_skip = s.can_seek && !s.busy;
-                if draw_ctl_btn(ui, &p, g.skip_back, "-10秒", false, can_skip, ("cast_skip", 0)) {
-                    intent = Some(CastIntent::SkipMs(-10_000));
-                }
-                if draw_ctl_btn(
-                    ui,
-                    &p,
-                    g.play_pause,
-                    cast_play_btn_label(&s.remote_state),
-                    true,
-                    !s.busy,
-                    ("cast_play", 0),
-                ) {
-                    intent = Some(CastIntent::TogglePause);
-                }
-                if draw_ctl_btn(ui, &p, g.skip_fwd, "+10秒", false, can_skip, ("cast_skip", 1)) {
-                    intent = Some(CastIntent::SkipMs(10_000));
-                }
-
-                // 音量行（设备提供 RenderingControl 时）：静音切换 + 可点击 / 拖动滑块 + 百分比
-                if let (Some(mute_r), Some(vbar), Some(vhit)) = (g.mute, g.vol_bar, g.vol_hit) {
-                    let label = if s.muted { "取消静音" } else { "静音" };
-                    if draw_ctl_btn(ui, &p, mute_r, label, s.muted, true, ("cast_mute", 0)) {
-                        intent = Some(CastIntent::ToggleMute);
-                    }
-                    let vol_frac = (s.volume.min(100) as f32) / 100.0;
-                    let vr = ui
-                        .interact(vhit, ui.id().with("cast_vol"), egui::Sense::click_and_drag())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let holding = vr.is_pointer_button_down_on() || vr.dragged();
-                    let finished = vr.clicked() || vr.drag_stopped();
-                    let mut vdrag: Option<f32> = None;
-                    let mut vdragging = false;
-                    if holding || finished {
-                        let pt = vr
-                            .interact_pointer_pos()
-                            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-                        if let Some(pt) = pt {
-                            let f = ((pt.x - vbar.left()) / vbar.width().max(1.0)).clamp(0.0, 1.0);
-                            vdrag = Some(f);
-                            vdragging = holding;
-                            if finished {
-                                intent = Some(CastIntent::SetVolume((f * 100.0).round() as u8));
-                            }
-                        }
-                    }
-                    let vshow = vdrag.unwrap_or(vol_frac);
-                    let vthick = if vdragging || vr.hovered() { 6.0 } else { 4.0 };
-                    let vrect = Rect::from_min_max(
-                        Pos2::new(vbar.left(), vbar.center().y - vthick / 2.0),
-                        Pos2::new(vbar.right(), vbar.center().y + vthick / 2.0),
-                    );
-                    p.rect_filled(vrect, Rounding::same(vthick / 2.0), Color32::from_rgb(40, 46, 60));
-                    let vknob_x = vbar.left() + vbar.width() * vshow;
-                    if vshow > 0.0 {
-                        p.rect_filled(
-                            Rect::from_min_max(vrect.min, Pos2::new(vknob_x, vrect.max.y)),
-                            Rounding::same(vthick / 2.0),
-                            if s.muted { pal.dim } else { pal.accent },
-                        );
-                    }
-                    p.circle_filled(
-                        Pos2::new(vknob_x, vbar.center().y),
-                        if vdragging || vr.hovered() { 7.0 } else { 5.0 },
-                        if s.muted { pal.dim } else { pal.accent },
-                    );
-                    let pct = vdrag
-                        .map(|f| (f * 100.0).round() as i32)
-                        .unwrap_or(s.volume as i32);
-                    p.text(
-                        Pos2::new(card.right() - 24.0, vbar.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        format!("{}%", pct),
-                        egui::FontId::proportional(12.0),
-                        if s.muted { pal.faint } else { pal.dim },
-                    );
-                }
-            }
 
             // ── 动作栏（v0.3.39 方案 A / v0.3.40 调整）：左「老设备兼容」开关芯片；右侧「重新搜索」「断开投屏」──
             // 芯片是开关不是普通按钮：勾选态不整体标黄，保持卡片底色，只把勾选框填成强调色 + 文字变 `accent_soft`
@@ -6068,12 +6379,9 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 }
                 enabled && resp.clicked()
             };
-            // v0.3.42：投屏中列表区已换成遥控面板，不再显示「重新搜索」（断开后才能换设备）
-            if !active {
-                let rs_label = if s.scanning { "搜索中…" } else { "重新搜索" };
-                if mk_btn(ui, &p, rs_r, rs_label, false, !s.scanning, ("scan", 0)) {
-                    intent = Some(CastIntent::Scan);
-                }
+            let rs_label = if s.scanning { "搜索中…" } else { "重新搜索" };
+            if mk_btn(ui, &p, rs_r, rs_label, false, !s.scanning, ("scan", 0)) {
+                intent = Some(CastIntent::Scan);
             }
             if let Some(dc_r) = dc_r {
                 if mk_btn(ui, &p, dc_r, "断开投屏", false, true, ("stop", 0)) {
@@ -7410,76 +7718,92 @@ mod tests {
     }
 
     #[test]
-    fn cast_active_metrics_adds_control_block_and_optional_volume_row() {
-        // v0.3.42：投屏中面板 = 78 标题/状态 + 控制区（无音量 88 / 有音量 130）+ 14 + 动作栏 36 + 10 + 状态行 28
-        let (h0, b0, s0) = cast_active_metrics(false);
-        assert_eq!((h0, b0, s0), (254.0, 180.0, 226.0));
-        let (h1, b1, s1) = cast_active_metrics(true);
-        assert_eq!((h1, b1, s1), (296.0, 222.0, 268.0));
-        // 内联下载按钮（极端：投屏中缺 ffmpeg）在控制面板下仍放得下且不压底部
-        let card = Rect::from_center_size(Pos2::new(640.0, 360.0), Vec2::new(566.0, h1));
-        let hy = card.top() + s1;
-        let (tw, b) = cast_hint_row(card, hy, true);
-        assert!(tw > 300.0);
-        assert!(b.unwrap().bottom() <= card.bottom() - 8.0);
-        assert!(hy + 22.0 <= card.bottom() - 6.0);
-        // 投屏中比找设备空闲面板（2 台 254 高）多出控制区时，有音量 296 高仍在 720 屏内居中
-        assert!(card.top() > 0.0 && card.bottom() < 360.0 * 2.0);
-    }
-
-    #[test]
-    fn cast_controls_geometry_is_inside_card_and_does_not_overlap() {
-        for has_vol in [false, true] {
-            let (h, btn_y, _) = cast_active_metrics(has_vol);
-            let card = Rect::from_center_size(Pos2::new(640.0, 360.0), Vec2::new(566.0, h));
-            let g = cast_controls_geom(card, has_vol);
-            // 进度条在卡片左右内边距之间，命中区比轨道大
-            assert_eq!(g.seek_bar.left(), card.left() + 24.0);
-            assert_eq!(g.seek_bar.right(), card.right() - 24.0);
-            assert!(g.seek_bar.width() > 500.0);
-            assert!(g.seek_hit.contains(g.seek_bar.left_top()));
-            assert!(g.seek_hit.contains(g.seek_bar.right_bottom()));
-            // 按钮行在进度条下方、动作栏上方，三个按钮中线对齐且互不重叠
-            let row_top = card.top() + 78.0 + 52.0;
-            assert_eq!(g.play_pause.top(), row_top);
-            assert_eq!(g.play_pause.size(), Vec2::new(84.0, 36.0));
-            assert_eq!(g.skip_back.right(), g.play_pause.left() - 12.0);
-            assert_eq!(g.skip_fwd.left(), g.play_pause.right() + 12.0);
-            assert_eq!(g.skip_back.size(), Vec2::new(64.0, 36.0));
-            assert_eq!(g.skip_fwd.size(), Vec2::new(64.0, 36.0));
-            assert!(row_top >= g.seek_hit.bottom() - 0.01);
-            assert!(g.play_pause.bottom() <= card.top() + btn_y);
-            assert!(g.skip_back.left() >= card.left() + 24.0 - 0.01);
-            assert!(g.skip_fwd.right() <= card.right() - 24.0 + 0.01);
-            if has_vol {
-                let mute = g.mute.unwrap();
-                let vb = g.vol_bar.unwrap();
-                let vh = g.vol_hit.unwrap();
-                assert_eq!(mute.left(), card.left() + 24.0);
-                assert_eq!(mute.size(), Vec2::new(80.0, 32.0));
-                assert_eq!(vb.left(), mute.right() + 12.0);
-                assert_eq!(vb.right(), card.right() - 68.0);
-                assert!(vb.width() > 300.0);
-                assert!(vh.contains(vb.left_top()));
-                assert!(vh.contains(vb.right_bottom()));
-                assert!(mute.top() > g.play_pause.bottom());
-                assert!(mute.bottom() <= card.top() + btn_y);
-                assert!(vb.center().y == mute.center().y);
-            } else {
-                assert!(g.mute.is_none() && g.vol_bar.is_none() && g.vol_hit.is_none());
-            }
+    fn cast_card_geometry_matches_design_rows_and_alignment() {
+        // v0.3.43：控制卡 452 宽（内容列 388 = 452 − 32×2）；有音量 342 高 / 无音量 216 高
+        assert_eq!(cast_card_height(false), 216.0);
+        assert_eq!(cast_card_height(true), 342.0);
+        let card = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(CAST_CARD_W, cast_card_height(true)));
+        let g = cast_card_geom(card, true);
+        let left = card.left() + 32.0;
+        let right = card.right() - 32.0;
+        assert_eq!(right - left, 388.0);
+        // 行自上而下：标题 32 / 播放组 80 / 进度条 150 / 时间 166 / 分隔线 212 / 音量标签 236 / 音量组 264
+        assert_eq!(g.title, Pos2::new(left, card.top() + 32.0));
+        assert_eq!(g.badge.right(), right);
+        assert_eq!(g.badge.top(), card.top() + 32.0);
+        assert_eq!(g.play_row[0].top(), card.top() + 80.0);
+        assert_eq!(g.play_row[0].height(), 46.0);
+        // 三格宽 118 / 124 / 118、间隔 14，整行左右对齐到内容列
+        assert_eq!(g.play_row[0].left(), left);
+        assert_eq!(g.play_row[2].right(), right);
+        assert!((g.play_row[0].width() - 118.0).abs() < 0.01);
+        assert!((g.play_row[1].width() - 124.0).abs() < 0.01);
+        assert!((g.play_row[2].width() - 118.0).abs() < 0.01);
+        assert!((g.play_row[1].left() - g.play_row[0].right() - 14.0).abs() < 0.01);
+        assert!((g.play_row[2].left() - g.play_row[1].right() - 14.0).abs() < 0.01);
+        // 进度条通栏、时间行通栏
+        assert_eq!(g.bar.left(), left);
+        assert_eq!(g.bar.right(), right);
+        assert_eq!(g.bar.top(), card.top() + 150.0);
+        assert_eq!(g.bar.height(), 6.0);
+        assert_eq!(g.time_row.left(), left);
+        assert_eq!(g.time_row.right(), right);
+        assert_eq!(g.time_row.top(), card.top() + 166.0);
+        // 分隔线在时间行下 28；音量标签行 + 音量按钮行与播放组同列同宽
+        assert_eq!(g.sep_y, card.top() + 212.0);
+        let vl = g.vol_label.unwrap();
+        assert_eq!(vl.left(), left);
+        assert_eq!(vl.right(), right);
+        assert_eq!(vl.top(), card.top() + 236.0);
+        let vr = g.vol_row.unwrap();
+        for i in 0..3 {
+            assert_eq!(vr[i], g.play_row[i].translate(Vec2::new(0.0, 184.0)));
         }
+        assert_eq!(vr[0].bottom() + 32.0, card.bottom());
+        // 进度条命中区覆盖轨道且不小于轨道
+        assert!(g.bar_hit.contains(g.bar.left_top()) && g.bar_hit.contains(g.bar.right_bottom()));
+        // 无音量：不画分隔线、音量行整体消失，卡片到时间行下 32 收底
+        let card0 = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(CAST_CARD_W, cast_card_height(false)));
+        let g0 = cast_card_geom(card0, false);
+        assert!(g0.vol_label.is_none() && g0.vol_row.is_none());
+        assert_eq!(g0.time_row.bottom() + 32.0, card0.bottom());
     }
 
     #[test]
-    fn cast_state_and_play_labels_cover_tv_states() {
-        assert_eq!(cast_state_label("PLAYING"), "播放中");
-        assert_eq!(cast_state_label("PAUSED_PLAYBACK"), "已暂停");
-        assert_eq!(cast_state_label("STOPPED"), "已停止");
-        assert_eq!(cast_state_label("TRANSITIONING"), "缓冲中");
-        assert_eq!(cast_state_label("NO_MEDIA_PRESENT"), "无媒体");
-        assert_eq!(cast_state_label(""), "");
-        assert_eq!(cast_state_label("WEIRD"), "");
+    fn cast_card_sits_in_right_half_of_video_area() {
+        // 1280×720 画面区：卡片落在右半区正中（x 中心 = 960），垂直居中
+        let video = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let card = cast_card_rect(video, true);
+        assert_eq!(card.width(), CAST_CARD_W);
+        assert_eq!(card.height(), 342.0);
+        assert!((card.center().x - 960.0).abs() < 0.01);
+        assert!((card.center().y - 360.0).abs() < 0.01);
+        assert!(card.left() > video.center().x);
+        assert!(card.right() < video.right());
+        // 窄窗口（900 宽）：卡片收窄但仍在右半区内
+        let video_n = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let card_n = cast_card_rect(video_n, false);
+        assert!(card_n.width() < CAST_CARD_W && card_n.width() >= 320.0);
+        assert!(card_n.left() >= video_n.center().x);
+        assert!(card_n.right() <= video_n.right());
+        assert_eq!(card_n.height(), 216.0);
+    }
+
+    #[test]
+    fn cast_badge_and_play_labels_cover_tv_states() {
+        assert_eq!(cast_badge_label("PLAYING"), "播放中");
+        assert_eq!(cast_badge_label("PAUSED_PLAYBACK"), "已暂停");
+        assert_eq!(cast_badge_label("PAUSED_RECORDING"), "已暂停");
+        assert_eq!(cast_badge_label("STOPPED"), "已停止");
+        assert_eq!(cast_badge_label("TRANSITIONING"), "缓冲中");
+        assert_eq!(cast_badge_label("NO_MEDIA_PRESENT"), "无媒体");
+        // 未知 / 空状态按「投屏中」显示
+        assert_eq!(cast_badge_label(""), "投屏中");
+        assert_eq!(cast_badge_label("WEIRD"), "投屏中");
+        let pal = theme::DARK_PAL;
+        assert_eq!(cast_badge_color("PLAYING", &pal), pal.ok);
+        assert_eq!(cast_badge_color("PAUSED_PLAYBACK", &pal), pal.accent_soft);
+        assert_eq!(cast_badge_color("STOPPED", &pal), pal.warn);
         // 主按钮：暂停中 → 继续；停止 → 播放；播放中 / 未知 → 暂停
         assert_eq!(cast_play_btn_label("PAUSED_PLAYBACK"), "继续");
         assert_eq!(cast_play_btn_label("PAUSED_RECORDING"), "继续");

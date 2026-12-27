@@ -1933,14 +1933,12 @@ impl App {
         }
     }
 
-    /// v0.3.42：投屏面板打开且正在投屏时，定时轮询电视的播放状态 / 进度 / 音量（约 1 秒一次）。
-    /// 关闭面板即停止轮询；同一时刻最多一个在途请求。结果经 `Msg::CastStatus` 回传。
+    /// v0.3.42：投屏中定时轮询电视的播放状态 / 进度 / 音量（约 0.9 秒一轮）；同一时刻最多一个在途请求。
+    /// v0.3.43：画面覆盖层右侧控制卡常驻显示进度与状态，投屏期间一直轮询（不再依赖投屏面板是否打开）；
+    /// 结果经 `Msg::CastStatus` 回传。
     pub fn poll_cast_remote(&mut self, ctx: &egui::Context) {
         let Some(dev) = self.cast.active.clone() else { return };
-        if !self.cast.open {
-            return;
-        }
-        // 面板打开期间保持定时重绘（播放中进度条平滑推进、暂停 / 状态变化及时刷新）
+        // 投屏期间保持定时重绘（播放中进度条平滑推进、暂停 / 状态变化及时刷新）
         ctx.request_repaint_after(Duration::from_millis(250));
         if self.cast.status_inflight {
             return;

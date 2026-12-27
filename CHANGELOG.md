@@ -6,6 +6,32 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.43] - 2026-12-27
+
+### 新增
+
+- **投屏画面常驻「电视控制」卡（左右分栏覆盖层）**：投屏中且投屏面板未打开时，播放画面改为左右两栏——左半区保留原投屏信息（`icon_cast` 34px 圆底 +「正在投屏到 设备名」20px + 中继状态行 / 提示行，长文居中折行 `centered_wrapped`），中间一条淡竖线，右半区是「电视控制」卡片（宽 452、内边距 32、内容列 388；设备声明 RenderingControl 时高 342，否则 216；1280×616 画面下卡 `(734,137)-(1186,479)`）。卡片自上而下：
+  - **标题行 + 状态徽标**：左「电视控制」18px；右 84×24 圆角徽标（3px 状态圆点 + 11.5px 文案）按电视回报状态显示「播放中 / 已暂停 / 缓冲中 / 已停止 / 无媒体 / 投屏中」，状态色 `ok` / `accent_soft` / `accent` / `warn`（`cast_badge_label` / `cast_badge_color`）。
+  - **播放控制组**：三格按内容列 118 : 124 : 118 比例（间隔 14、高 46）——左「-10秒」（双三角快退图标在左）、中主按钮（播放中「暂停」+ 双竖条，已暂停「继续」/ 已停止「播放」+ 播放三角，`cast_play_btn_label`）、右「+10秒」（图标在右）；图标 18px + 间隔 8 + 14px 文字整体居中。
+  - **进度条**：轨道 6px 圆角（`rgb(30,39,56)`）+ `accent` 填充 + 圆柄 `ring_strong`（半径 8；悬停 / 拖动加粗到 8px、半径 9）；点击 / 拖动松手才发 `SeekMs`，拖动中时间行实时预览；不可 Seek（直播 / 未知时长 / `busy` / 兼容模式无中继）时不接收指针、只读显示。
+  - **时间行**：左当前播放位置（`pal.text`）/ 右总时长（`pal.dim`），12px；总时长未知显示「直播」。
+  - **分隔线 + 音量区**（仅设备声明 RenderingControl；无则整组隐藏，卡高 342 → 216）：1px 分隔线；「音量」标签行右侧「{vol}%」或「已静音」（`accent_soft`）；音量控制组与播放组同宽同列——左「-5%」（喇叭 + 文字）、中「静音 / 取消静音」（喇叭 + 斜线，已静音时主按钮强调色）、右「+5%」（文字 + 喇叭）；−/+ 按下立即步进 5%，长按 0.45 秒后每 0.12 秒连发一档（`CAST_VOL_HOLD`）。
+  - 按钮视觉统一：主按钮 `accent` 底 + `accent_text` 图标文字（悬停提亮 10%）；次按钮 `rgb(21,27,41)` 底 + `rgb(46,58,82)` 描边（悬停 `rgb(31,40,60)` + 偏强调色描边）；禁用 `rgb(22,27,40)` 底 + `rgb(36,44,60)` 描边 + `faint`；圆角 10。控件经 `CastIntent` 统一分发到 `cast_toggle_pause / cast_seek_ms / cast_skip_ms / cast_set_volume / cast_toggle_mute`。
+- **投屏中键盘控制**：投屏时空格 / 回车 = 电视暂停 / 继续；`←/→` = 电视 ±10 秒（老设备兼容且有中继仍走中继平滑切换 `cast_seek_to`，普通投屏走 `cast_skip_ms`）；本机点画面仍不暂停。
+- **状态轮询常驻**：`poll_cast_remote` 不再要求投屏面板打开——只要 `cast.active` 非空就每约 0.9 秒轮询电视状态（`GetTransportInfo` → `GetPositionInfo` → 有 RenderingControl 再 `GetVolume` / `GetMute`，同一时刻最多一个在途）并约 250ms 重绘一次，覆盖层控制卡实时跟随电视。
+
+### 变更
+
+- **投屏面板恢复 v0.3.41 原样**：删除 v0.3.42 的「投屏中遥控面板」（进度条 / 按钮 / 音量滑块）；投屏中打开面板仍是设备列表（已投屏行 `accent_deep` + 勾 +「已投屏」），动作栏恢复「重新搜索」+「断开投屏」（右侧从右往左，间隔 10），状态行恢复「已投屏到：{设备}〔 · 本机{中继进度}〕」（`ok`），面板高度始终 `166 + 行数 × 44`。投屏中的电视控制统一由画面右侧控制卡（+ 键盘）承担。
+- 绘制层（`src/gui/player.rs`）：删除 `cast_active_metrics`、`CastCtlGeom`、`cast_controls_geom`、`cast_state_label` 与 v0.3.42 面板遥控单测；新增 `CAST_CARD_W / CAST_CARD_PAD / CAST_CARD_BTN_H / CAST_CARD_GAP`、`cast_card_height / cast_card_rect / cast_card_geom`（`CastCardGeom`）、`CastBtnIcon / draw_cast_btn_icon / draw_cast_card_btn`、`centered_wrapped`、`CastCardSnap / draw_cast_overlay_card`；`CastSnap` 只留面板与覆盖层所需字段；`CastIntent` 继续作为统一意图枚举供面板与外层分发共用。
+- v0.3.42 的 DLNA 控制能力（`Pause / Seek / GetTransportInfo / GetPositionInfo / RenderingControl`、`CastRemote`、`cast_*` 动作、过期回包 `status_seq / ctl_seq` 对账）全部保留，只是入口从投屏面板换成「电视控制」卡 + 键盘。
+
+### 测试
+
+- `cargo test --release` → **148 passed / 0 failed / 1 ignored**（删除 v0.3.42 面板 3 项，新增 `cast_card_geometry_matches_design_rows_and_alignment`、`cast_card_sits_in_right_half_of_video_area`、`cast_badge_and_play_labels_cover_tv_states`）。
+- 真窗口回归 `.tools/drive_v343.py` **47 项全 PASS**（`.tools/cast_mock.py` 有状态假 DLNA）：空闲投屏面板为 v0.3.41 设备列表 → 点设备直投（`SetAVTransportURI` + `Play`）→ 面板关闭（`cast.open=false`）后仍持续轮询 → 覆盖层右半区出现控制卡（卡底 `rgb(17,22,34)`）、左半区无卡、左半区图标 +「正在投屏到 设备」+ 提示行居中（x 中心 ≈ 320）；主按钮强调色填充、两侧次按钮暗底、徽标绿色「播放中」、进度条近起点、时间行左右对齐、分隔线、音量标签行、音量三按钮；点「暂停」→ `Pause` → 轮询 `PAUSED_PLAYBACK` → 主按钮文案变化 / 徽标 `accent_soft` / 位置冻结 → 「继续」→ `Play` 回 `PLAYING`；点进度条 50% → `Seek ≈ 00:10:00`、填充列差 ≤ 30、轮询位置 ≈ 600s；拖到 75% → `Seek 880000..920000`；`+10秒` / `-10秒` 相对 Seek（约 ±10s）；`+5%` → `SetVolume 55`、`-5%` → `SetVolume 50`、长按 `+5%` 1300ms 连发递增（≥3 次、每次 +5）、音量标签更新；「静音」→ `SetMute 1` → 中间按钮变强调色、百分比处显示 `accent_soft`「已静音」→ 再点 `SetMute 0`；空格暂停 / 继续、`→` / `←` 相对最新 `GetPositionInfo` 位置约 ±10 秒；`C` 打开面板为设备列表（与空闲同布局 / 行数）、「断开投屏」→ `Stop` → 面板回设备列表、关闭后控制卡消失。
+- 截图：`.tools/v343_idle_panel.png`、`v343_cast_overlay.png`、`v343_overlay_playing.png`、`v343_overlay_paused.png`、`v343_overlay_seek.png`、`v343_overlay_vol.png`、`v343_overlay_muted.png`、`v343_panel_while_casting.png`、`v343_after_disconnect.png`、`v343_after_disconnect_closed.png`。
+
 ## [v0.3.42] - 2026-12-27
 
 ### 新增
