@@ -3705,6 +3705,14 @@ pub(crate) const CAST_CARD_PAD: f32 = 32.0;
 pub(crate) const CAST_CARD_BTN_H: f32 = 46.0;
 pub(crate) const CAST_CARD_GAP: f32 = 14.0;
 
+/// v0.3.44：音量 −/+ 按钮单步（百分比；v0.3.43 为 5，现改为 1）。
+pub(crate) const CAST_VOL_STEP: i32 = 1;
+
+/// 音量步进：`dir` = -1 / +1，结果夹在 0–100。
+pub(crate) fn cast_vol_step(vol: u8, dir: i32) -> u8 {
+    (vol as i32 + dir * CAST_VOL_STEP).clamp(0, 100) as u8
+}
+
 /// 控制卡高度：有音量组 342（内边距 32 + 标题 24 + 24 + 播放组 46 + 24 + 进度条 6 + 10 + 时间行 18
 /// + 28 + 分隔线 + 24 + 音量标签行 18 + 10 + 音量组 46 + 底部内边距 32）；无音量组 216（时间行下直接收底）。
 pub(crate) fn cast_card_height(has_volume: bool) -> f32 {
@@ -4227,7 +4235,7 @@ fn draw_cast_overlay_card(
             }
         });
         if step != 0 {
-            let nv = (cc.volume as i32 + step * 5).clamp(0, 100) as u8;
+            let nv = cast_vol_step(cc.volume, step);
             *out = Some(CastIntent::SetVolume(nv));
         }
         if r_minus.is_pointer_button_down_on() || r_plus.is_pointer_button_down_on() {
@@ -4235,7 +4243,7 @@ fn draw_cast_overlay_card(
         }
         let mute_label = if cc.muted { "取消静音" } else { "静音" };
         draw_cast_card_btn(
-            p, pal, row[0], "-5%", CastBtnIcon::VolDown, false, false, true,
+            p, pal, row[0], "-1%", CastBtnIcon::VolDown, false, false, true,
             r_minus.hovered() || r_minus.is_pointer_button_down_on(),
         );
         draw_cast_card_btn(
@@ -4243,7 +4251,7 @@ fn draw_cast_overlay_card(
             r_mute.hovered() || r_mute.is_pointer_button_down_on(),
         );
         draw_cast_card_btn(
-            p, pal, row[2], "+5%", CastBtnIcon::VolUp, true, false, true,
+            p, pal, row[2], "+1%", CastBtnIcon::VolUp, true, false, true,
             r_plus.hovered() || r_plus.is_pointer_button_down_on(),
         );
         if r_mute.clicked() {
@@ -7811,6 +7819,17 @@ mod tests {
         assert_eq!(cast_play_btn_label("NO_MEDIA_PRESENT"), "播放");
         assert_eq!(cast_play_btn_label("PLAYING"), "暂停");
         assert_eq!(cast_play_btn_label(""), "暂停");
+    }
+
+    #[test]
+    fn cast_volume_buttons_step_one_percent_and_clamp() {
+        assert_eq!(CAST_VOL_STEP, 1);
+        assert_eq!(cast_vol_step(50, 1), 51);
+        assert_eq!(cast_vol_step(50, -1), 49);
+        assert_eq!(cast_vol_step(0, 1), 1);
+        assert_eq!(cast_vol_step(0, -1), 0);
+        assert_eq!(cast_vol_step(100, -1), 99);
+        assert_eq!(cast_vol_step(100, 1), 100);
     }
 
     #[test]
