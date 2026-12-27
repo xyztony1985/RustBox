@@ -55,8 +55,9 @@ pub enum PlayerBtn {
 }
 
 /// v0.3.48：下载速率估算器（进度条右下方「↓ 12.3 MB/s」）。
-/// 按最近 `WINDOW` 秒做时间加权滑动平均（不是指数平滑）：既过滤瞬时抖动，
-/// 又能在下载停止 / 缓存填满后约 1.5 秒内干净地回落到 0（不会拖出长长的假速率尾巴）。
+/// 采样照常跟随轮询（约 120ms 一次），但界面读数每 `REFRESH` 秒才刷新一次（1Hz，数字不跳动）：
+/// 每次刷新取最近 `WINDOW` 秒的时间加权滑动平均（既过滤瞬时抖动，又能在下载停止 / 缓存填满后
+/// 一两个刷新周期内干脆回落到 0，不拖长长的假速率尾巴）。
 /// mpv 直接推 `cache-speed` 瞬时样本；只有累计量的来源（投屏中继已转出字节）用 `sample_total`
 /// 取相邻两次的增量 ÷ 时间差。从未收到过样本时 `known() == false`，界面不显示速率
 /// （本地文件 / WebView2 直连 mp4 等无法测量的情况）。
@@ -64,16 +65,20 @@ pub enum PlayerBtn {
 pub(crate) struct RateTracker {
     /// (采样时刻, 从该时刻起生效的速率 字节/秒)，按时间升序，只保留最近 WINDOW 秒左右
     samples: VecDeque<(Instant, f64)>,
-    /// 最近一次算出的窗口平均速率（字节/秒）
-    bps: f64,
+    /// 界面显示用的速率（字节/秒）：每 REFRESH 秒按 WINDOW 秒窗口平均刷新一次
+    shown: f64,
+    /// 上次刷新界面读数的时刻
+    shown_at: Option<Instant>,
     known: bool,
     /// 累计量来源：上一次的（累计字节, 时刻）
     prev_total: Option<(f64, Instant)>,
 }
 
 impl RateTracker {
-    /// 时间加权平均的窗口长度（秒）
-    const WINDOW: f64 = 1.5;
+    /// 滑动平均窗口长度（秒）
+    const WINDOW: f64 = 1.0;
+    /// 界面读数刷新周期（秒）：每秒只更新一次
+    const REFRESH: f64 = 1.0;
 
     /// 推入瞬时速率样本（字节/秒）；非法 / 负值按 0（空闲）处理
     pub(crate) fn sample(&mut self, bps: f64, now: Instant) {
@@ -87,21 +92,34 @@ impl RateTracker {
         if let Some(last) = self.samples.back_mut() {
             if last.0 == now {
                 last.1 = s;
-                self.bps = self.window_rate(now);
+                self.maybe_refresh(now);
                 return;
             }
         }
         self.samples.push_back((now, s));
-        // 丢弃窗口外的旧样本（至少留一个紧邻窗口左缘的样本，让窗口左端也有速率可用）
+        // 丢弃窗口外的旧样本：保留「窗口左缘之前最后一个样本」作为锚点（窗口左端到下一个样本之间
+        // 仍按它的速率计），其余早于窗口左缘的丢弃
         while self.samples.len() >= 2 {
-            let oldest = self.samples[0].0;
-            if now.saturating_duration_since(oldest).as_secs_f64() > Self::WINDOW {
+            let second = self.samples[1].0;
+            if now.saturating_duration_since(second).as_secs_f64() > Self::WINDOW {
                 self.samples.pop_front();
             } else {
                 break;
             }
         }
-        self.bps = self.window_rate(now);
+        self.maybe_refresh(now);
+    }
+
+    /// 到达刷新周期（距上次刷新 ≥ 1 秒，或还没刷新过）才更新界面读数
+    fn maybe_refresh(&mut self, now: Instant) {
+        let due = self
+            .shown_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64() >= Self::REFRESH)
+            .unwrap_or(true);
+        if due {
+            self.shown = self.window_rate(now);
+            self.shown_at = Some(now);
+        }
     }
 
     /// 推入累计量样本（字节，单调递增）：按相邻两次增量 ÷ 时间差得到速率样本。
@@ -127,7 +145,8 @@ impl RateTracker {
                     // 累计量重置：清空窗口立即归零
                     self.samples.clear();
                     self.samples.push_back((now, 0.0));
-                    self.bps = 0.0;
+                    self.shown = 0.0;
+                    self.shown_at = Some(now);
                 } else {
                     self.sample(delta / dt, now);
                 }
@@ -163,9 +182,9 @@ impl RateTracker {
         (acc / span).max(0.0)
     }
 
-    /// 窗口平均速率（字节/秒；未知 / 空闲为 0）
+    /// 界面显示的速率（字节/秒；每秒刷新一次，未知 / 空闲为 0）
     pub(crate) fn bps(&self) -> f64 {
-        self.bps
+        self.shown
     }
 
     /// 是否收到过样本（false = 该来源无法测量，不显示速率）
@@ -7441,19 +7460,26 @@ mod tests {
         rt.sample(1_000_000.0, t0);
         assert!(rt.known());
         assert!((rt.bps() - 1_000_000.0).abs() < 1e-6);
-        // 降到 0 后随 1.5 秒窗口滑动衰减：有读数但已低于原值
+        // 1 秒刷新周期内样本变化不改变界面读数（每秒只刷一次，数字不跳动）
         rt.sample(0.0, t0 + Duration::from_millis(300));
         rt.sample(0.0, t0 + Duration::from_millis(600));
+        rt.sample(0.0, t0 + Duration::from_millis(900));
+        assert!((rt.bps() - 1_000_000.0).abs() < 1e-6, "1 秒内不刷新: {}", rt.bps());
+        // 到达刷新周期（+1.1 秒）才更新：窗口滑过 0.1~0.3 秒那段有速率的时段 → 明显下降但非 0
+        rt.sample(0.0, t0 + Duration::from_millis(1100));
         assert!(rt.bps() < 1_000_000.0 && rt.bps() > 100_000.0, "bps={}", rt.bps());
-        // 持续 0 样本：窗口滑过最后一段有速率的时段后干净归零（不出现负值 / 长尾假速率）
-        let mut t = t0 + Duration::from_millis(600);
+        let after_first = rt.bps();
+        rt.sample(0.0, t0 + Duration::from_millis(1400));
+        assert!((rt.bps() - after_first).abs() < 1e-6, "刷新周期内再次保持不变");
+        // 持续 0 样本：窗口内不再有速率后刷新为 0（不出现负值 / 长尾假速率）
+        let mut t = t0 + Duration::from_millis(1400);
         for _ in 0..8 {
             t += Duration::from_millis(300);
             rt.sample(0.0, t);
         }
-        assert_eq!(rt.bps(), 0.0, "空闲超过 1.5 秒后应归零");
+        assert_eq!(rt.bps(), 0.0, "停读约 1 秒窗口滑过后应归零");
         // 非法样本按 0 处理
-        rt.sample(f64::NAN, t + Duration::from_millis(120));
+        rt.sample(f64::NAN, t + Duration::from_millis(1200));
         assert_eq!(rt.bps(), 0.0);
         // 累计量：首次只记基线；第二次按增量 ÷ 时间差得到速率
         let mut cum = RateTracker::default();
@@ -7461,16 +7487,15 @@ mod tests {
         assert!(cum.known() && cum.bps() == 0.0);
         cum.sample_total(2_000_000.0, t0 + Duration::from_secs(1));
         assert!((cum.bps() - 2_000_000.0).abs() < 1e-3, "bps={}", cum.bps());
-        // 停止增长：随窗口滑动衰减，约 1.5 秒后归零
+        // 停止增长：刷新周期内读数保持，约 1 秒窗口滑过后归零
         cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1200));
         cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1500));
-        cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1800));
-        assert!(cum.bps() > 0.0 && cum.bps() < 2_000_000.0, "bps={}", cum.bps());
+        assert!((cum.bps() - 2_000_000.0).abs() < 1e-3, "刷新周期内保持: {}", cum.bps());
         for i in 2..8 {
             cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1800 + i * 300));
         }
         assert_eq!(cum.bps(), 0.0);
-        // 累计量回退（新会话 / 重新转码）：清零重算
+        // 累计量回退（新会话 / 重新转码）：清零重算、立即生效
         cum.sample_total(100.0, t0 + Duration::from_millis(4200));
         assert_eq!(cum.bps(), 0.0);
         // 间隔过短（< 50ms）忽略，不产生尖峰
