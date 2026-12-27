@@ -6,7 +6,7 @@ use super::sites::{self, ProbeState, SiteLabel, SortMode};
 use super::theme::{self, Act, Palette, ThemePref};
 use super::{
     sources_displayed, App, DetailState, ListState, Load, Route, SearchHit, ID_SETTINGS_INPUT,
-    ID_SITE_FILTER, SOURCES_CAP,
+    ID_SITE_FILTER, SEARCH_HIST_MAX, SOURCES_CAP,
 };
 use crate::cms::VideoItem;
 
@@ -1472,7 +1472,7 @@ impl App {
             }
 
             let hits = self.search.hits.clone();
-            let hist: Vec<String> = self.native.search_hist.iter().take(8).cloned().collect();
+            let hist: Vec<String> = self.native.search_hist.iter().take(SEARCH_HIST_MAX).cloned().collect();
             let loading = self.search.loading;
             let done = self.search.done;
             let finished = self.search.finished;

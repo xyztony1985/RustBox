@@ -6,6 +6,24 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.37] - 2026-12-27
+
+### 变更
+
+- **最近搜索记录**：每次发起搜索（顶栏回车、点「搜索」、点击搜索页最近搜索芯片）都把关键词去首尾空白后记入 `native.json` 的 `search_hist`（去重置顶，最多 `SEARCH_HIST_MAX = 8` 条，纯函数 `push_search_history`）。
+- **搜索历史浮窗**：光标焦点在顶栏搜索框时，在其正下方 `6px` 弹出「最近搜索」浮窗（`draw_search_history_popup`），复用统一选项列表视觉：
+  - 宽度与搜索条同宽（下限 `264`，水平夹在窗口左右各 `8px`、垂直不越过窗口底部 `8px`），圆角 `R_LIST = 12`、`card` 底 + 1px `line` 描边 + `float_shadow` 浮窗投影；
+  - 顶部 `30px` 标题行左「最近搜索」（12.5px `dim`）、右「点击即可搜索」（11.5px `faint`），下方 1px `line` 分隔线；每条记录行高 `38px`：左侧 12.5px 放大镜（常态 `dim`、悬停 `accent`）+ 14px 关键词（截断），行间 1px `line` 细分隔线（左右内缩 14px），悬停整行填 `card_hi`；条数随记录在 1～8 行间伸缩，无记录时不弹；
+  - 点击任一记录后用该关键词立即聚合搜索并收起浮窗（`Act::UseSearchHistory`），该词同时移到最近搜索最前；`Esc`、回车、点浮窗外或输入框失焦即收起浮窗；
+  - 点击条目导致输入框失焦时，凭上一帧浮窗矩形在按住 / 松开期间保持浮窗可见，点击不丢；浮窗层覆盖整块区域，不穿透点击到下方页面；播放界面不显示浮窗。
+- 搜索页正文原有的「最近搜索」芯片继续保留（与浮窗共用同一份 ≤8 条记录）。
+
+### 测试
+
+- `cargo test --release` → **129 passed / 0 failed / 1 ignored**（新增 `search_history_dedupes_moves_to_front_trims_and_caps`、`search_popup_sits_below_anchor_and_stays_inside_screen`）。
+- 真窗口回归 `.tools/drive_v337.py` 25 项全 PASS：深 / 浅主题下搜索框聚焦弹出浮窗（容器底 / 描边、标题行与记录文字、标题分隔线、行间分隔线），悬停记录行变 `card_hi` 且放大镜变 `accent`；点击「庆余年」发起搜索请求（`wd=庆余年`）、记录置顶去重为 `["庆余年","三体"]`、浮窗收起并展示搜索结果；追加输入并按回车后新词 `庆余年beta` 记入 `search_hist` 最前，再次聚焦浮窗扩展为 3 行；`Esc` 收起浮窗；浅色主题下点击「三体」搜索并保持顺序。
+- 文档按约定直接改写正文（`docs/DESIGN.md` §2.2 / §3.1 / §5 / §7、`README.md`）；版本号 `0.3.37`。
+
 ## [v0.3.36] - 2026-12-27
 
 ### 变更

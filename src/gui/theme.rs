@@ -591,6 +591,17 @@ pub fn soft_shadow(p: &egui::Painter, rect: Rect, radius: f32) {
     }
 }
 
+/// 浮窗投影（下拉 / 弹出卡片用）：比 `soft_shadow` 略强，三层向下半透明圆角，让浮窗与页面内容分开层次。
+pub fn float_shadow(p: &egui::Painter, rect: Rect, radius: f32) {
+    let dark = is_dark();
+    for i in 1..=3 {
+        let a: u8 = if dark { 26 - i * 6 } else { 22 - i * 5 };
+        let g = i as f32;
+        let r = rect.translate(Vec2::new(0.0, g * 1.5)).expand(g * 0.5);
+        p.rect_filled(r, Rounding::same(radius + g * 0.5), Color32::from_black_alpha(a));
+    }
+}
+
 /// 卡片 / 面板底色 + 焦点描边。
 pub fn panel_box(p: &egui::Painter, rect: Rect, fill: Color32, focused: bool, radius: f32) {
     let pal = palette();

@@ -41,6 +41,44 @@ pub const ID_SETTINGS_INPUT: &str = "rb_settings_input";
 /// 最多保存 / 列表展示的配置源数量
 pub const SOURCES_CAP: usize = 12;
 
+/// 最近搜索最多保留 / 浮窗展示的条数
+pub(crate) const SEARCH_HIST_MAX: usize = 8;
+/// 搜索历史浮窗与搜索条之间的间距
+pub(crate) const SEARCH_POP_GAP: f32 = 6.0;
+/// 搜索历史浮窗标题行高度（「最近搜索」+ 右侧「点击即可搜索」）
+pub(crate) const SEARCH_POP_HEAD_H: f32 = 30.0;
+/// 搜索历史浮窗条目行高
+pub(crate) const SEARCH_POP_ROW_H: f32 = 38.0;
+/// 搜索历史浮窗最小宽度（搜索条更窄时按此宽度展示）
+pub(crate) const SEARCH_POP_MIN_W: f32 = 264.0;
+
+/// 把一次搜索词记入最近搜索：去掉首尾空白、去重、最新在前，最多 `SEARCH_HIST_MAX` 条（纯函数便于测试）。
+pub(crate) fn push_search_history(hist: &mut Vec<String>, word: &str) {
+    let w = word.trim();
+    if w.is_empty() {
+        return;
+    }
+    hist.retain(|x| x != w);
+    hist.insert(0, w.to_string());
+    hist.truncate(SEARCH_HIST_MAX);
+}
+
+/// 搜索历史浮窗矩形：位于顶栏搜索条正下方 `SEARCH_POP_GAP`，宽度同搜索条（下限 `SEARCH_POP_MIN_W`），
+/// 高度 = 标题行 + 条目行；水平夹在窗口左右各 8px 内，垂直不越过窗口底部 8px（纯函数便于测试）。
+pub(crate) fn search_popup_rect(anchor: Rect, screen: Rect, rows: usize) -> Rect {
+    let w = anchor.width().max(SEARCH_POP_MIN_W);
+    let h = SEARCH_POP_HEAD_H + rows as f32 * SEARCH_POP_ROW_H;
+    let mut left = anchor.left();
+    if left + w > screen.right() - 8.0 {
+        left = screen.right() - 8.0 - w;
+    }
+    if left < screen.left() + 8.0 {
+        left = screen.left() + 8.0;
+    }
+    let top = (anchor.bottom() + SEARCH_POP_GAP).min(screen.bottom() - h - 8.0).max(screen.top() + 8.0);
+    Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h))
+}
+
 /// 设置页「配置」列表的展示顺序：当前启用的配置永远置顶，其余按保存顺序（最新在前）；去重。
 pub(crate) fn sources_displayed(active: Option<&ConfigSource>, saved: &[ConfigSource]) -> Vec<ConfigSource> {
     let mut out: Vec<ConfigSource> = Vec::new();
@@ -688,6 +726,12 @@ pub struct App {
     pub focus: Focus,
     pub pending: Option<Act>,
     pub toast: Option<(String, Instant)>,
+    /// 顶栏搜索条整组矩形（最近一帧；搜索历史浮窗定位用）
+    top_search_rect: Option<Rect>,
+    /// 搜索历史浮窗是否展开（焦点在搜索框，或按住浮窗条目尚未松开时保持）
+    search_popup_open: bool,
+    /// 上一帧搜索历史浮窗矩形（判断按压 / 松开是否落在浮窗内）
+    search_popup_rect: Option<Rect>,
 
     pub site_idx: usize,
     pub home: Option<ListPage>,
@@ -866,6 +910,9 @@ impl App {
             focus: Focus::new(),
             pending: None,
             toast: None,
+            top_search_rect: None,
+            search_popup_open: false,
+            search_popup_rect: None,
             site_idx,
             home: None,
             home_load: Load::Idle,
@@ -1212,10 +1259,8 @@ impl App {
             }
             self.route = Route::Search;
         }
-        // 记住搜索词（最新在前，去重，最多 8 条）
-        self.native.search_hist.retain(|x| x != &wd);
-        self.native.search_hist.insert(0, wd.clone());
-        self.native.search_hist.truncate(8);
+        // 记住搜索词（最新在前，去重，最多 SEARCH_HIST_MAX 条）
+        push_search_history(&mut self.native.search_hist, &wd);
         self.save_native();
 
         if self.sites.is_empty() {
@@ -3549,6 +3594,7 @@ impl App {
             Pos2::new(group_rect.left() + 1.0, group_rect.top() + 1.0),
             Vec2::new(group_rect.width() - btn_w - 8.0, group_h - 2.0),
         );
+        self.top_search_rect = Some(group_rect);
         theme::draw_field_group(&p, group_rect, false);
         theme::icon_search(
             &p,
@@ -3683,6 +3729,142 @@ impl App {
                 egui::FontId::proportional(player::TOAST_FONT),
                 fade(pal.text),
             );
+        }
+    }
+
+    /// 搜索历史浮窗（v0.3.37）：光标焦点在顶栏搜索框时，在其正下方弹出「最近搜索」浮窗——
+    /// 复用统一选项列表视觉（圆角容器 `draw_list_frame` + 标题行 + 条目间 1px `line` 细分隔线 + 悬停 `card_hi`），
+    /// 点击任一记录即用该词聚合搜索并收起浮窗。
+    /// 点击浮窗条目时 egui 会先把焦点从输入框移走：按住 / 松开期间凭上一帧浮窗矩形保持浮窗可见，保证点击不丢。
+    fn draw_search_history_popup(&mut self, ctx: &egui::Context) {
+        let Some(anchor) = self.top_search_rect else {
+            self.search_popup_open = false;
+            return;
+        };
+        let hist: Vec<String> = self
+            .native
+            .search_hist
+            .iter()
+            .take(SEARCH_HIST_MAX)
+            .cloned()
+            .collect();
+        let te_id = egui::Id::new(ID_TOP_SEARCH);
+        let te_focus = ctx.memory(|m| m.focused()) == Some(te_id);
+        let (pointer, pointer_active) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.any_down() || i.pointer.any_released(),
+            )
+        });
+        let inside_old = match (pointer, self.search_popup_rect) {
+            (Some(pt), Some(r)) => r.contains(pt),
+            _ => false,
+        };
+        let keep = self.search_popup_open && inside_old && pointer_active;
+        let show = !hist.is_empty() && (te_focus || keep);
+        if !show {
+            self.search_popup_open = false;
+            if !te_focus {
+                self.search_popup_rect = None;
+            }
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let rect = search_popup_rect(anchor, screen, hist.len());
+        self.search_popup_open = true;
+        self.search_popup_rect = Some(rect);
+        let pal = theme::palette();
+        let mut chosen: Option<String> = None;
+        egui::Area::new(egui::Id::new("rb_search_history_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .movable(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let p = ui.painter().clone();
+                // 占位整块浮窗：让本层覆盖整块区域（拦截下方页面的悬停 / 点击）
+                let _ = ui.allocate_exact_size(rect.size(), egui::Sense::hover());
+                theme::float_shadow(&p, rect, theme::R_LIST);
+                theme::draw_list_frame(&p, rect, &pal);
+                let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), SEARCH_POP_HEAD_H));
+                p.text(
+                    Pos2::new(head.left() + 14.0, head.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "最近搜索",
+                    egui::FontId::proportional(12.5),
+                    pal.dim,
+                );
+                p.text(
+                    Pos2::new(head.right() - 14.0, head.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "点击即可搜索",
+                    egui::FontId::proportional(11.5),
+                    pal.faint,
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(rect.left() + 14.0, head.bottom()),
+                        Pos2::new(rect.right() - 14.0, head.bottom()),
+                    ],
+                    Stroke::new(1.0, pal.line),
+                );
+                let n = hist.len();
+                for (i, word) in hist.iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        Pos2::new(
+                            rect.left(),
+                            head.bottom() + i as f32 * SEARCH_POP_ROW_H,
+                        ),
+                        Vec2::new(rect.width(), SEARCH_POP_ROW_H),
+                    );
+                    let resp = ui
+                        .interact(r, ui.id().with(("search_hist_row", i)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hov = resp.hovered();
+                    let mut rnd = theme::list_row_rounding(i, n, theme::R_LIST);
+                    // 上方是标题行：首个条目不带上圆角，仅末条保留下圆角
+                    rnd.nw = 0.0;
+                    rnd.ne = 0.0;
+                    if hov {
+                        p.rect_filled(r, rnd, pal.card_hi);
+                    }
+                    theme::icon_search(
+                        &p,
+                        Pos2::new(r.left() + 24.0, r.center().y),
+                        12.5,
+                        if hov { pal.accent } else { pal.dim },
+                    );
+                    let text = theme::truncate(word, r.width() - 54.0, 14.0);
+                    p.text(
+                        Pos2::new(r.left() + 42.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &text,
+                        egui::FontId::proportional(14.0),
+                        if hov { pal.text } else { pal.chip_text },
+                    );
+                    if i + 1 < n {
+                        p.line_segment(
+                            [
+                                Pos2::new(rect.left() + 14.0, r.bottom()),
+                                Pos2::new(rect.right() - 14.0, r.bottom()),
+                            ],
+                            Stroke::new(1.0, pal.line),
+                        );
+                    }
+                    if resp.clicked() {
+                        chosen = Some(word.clone());
+                    }
+                }
+            });
+        if let Some(word) = chosen {
+            self.search_popup_open = false;
+            self.search_popup_rect = None;
+            ctx.memory_mut(|m| {
+                m.surrender_focus(te_id);
+                m.stop_text_input();
+            });
+            self.pending = Some(Act::UseSearchHistory(word));
+            ctx.request_repaint();
         }
     }
 
@@ -3857,6 +4039,13 @@ impl eframe::App for App {
             }
         }
 
+        // 搜索历史浮窗（v0.3.37）：光标焦点在顶栏搜索框时弹出；播放界面不显示
+        if self.player.is_none() {
+            self.draw_search_history_popup(ctx);
+        } else {
+            self.search_popup_open = false;
+        }
+
         if self.player.is_some() {
             let (btn, rbtn) = player::draw_player(self, ctx);
             if let Some(btn) = btn {
@@ -3965,6 +4154,49 @@ mod tests {
             service: String::new(),
             udn: udn.into(),
         }
+    }
+
+    #[test]
+    fn search_history_dedupes_moves_to_front_trims_and_caps() {
+        let mut h: Vec<String> = Vec::new();
+        push_search_history(&mut h, "  庆余年  ");
+        push_search_history(&mut h, "三体");
+        assert_eq!(h, vec!["三体", "庆余年"]);
+        // 重复关键词：去重并移到最前
+        push_search_history(&mut h, "庆余年");
+        assert_eq!(h, vec!["庆余年", "三体"]);
+        // 空 / 纯空白忽略
+        push_search_history(&mut h, "   ");
+        assert_eq!(h.len(), 2);
+        // 超过上限只保留最近 8 条
+        for i in 0..12 {
+            push_search_history(&mut h, &format!("词{i}"));
+        }
+        assert_eq!(h.len(), SEARCH_HIST_MAX);
+        assert_eq!(h[0], "词11");
+        assert_eq!(h[7], "词4");
+    }
+
+    #[test]
+    fn search_popup_sits_below_anchor_and_stays_inside_screen() {
+        let screen = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+        let anchor = Rect::from_min_size(Pos2::new(828.0, 10.0), Vec2::new(386.0, 38.0));
+        let r = search_popup_rect(anchor, screen, 3);
+        assert_eq!(r.left(), 828.0);
+        assert_eq!(r.top(), anchor.bottom() + SEARCH_POP_GAP);
+        assert_eq!(r.width(), 386.0);
+        assert_eq!(r.height(), SEARCH_POP_HEAD_H + 3.0 * SEARCH_POP_ROW_H);
+        // 搜索条比最小宽度窄时用下限宽度
+        let narrow = Rect::from_min_size(Pos2::new(928.0, 10.0), Vec2::new(256.0, 38.0));
+        let rn = search_popup_rect(narrow, screen, 1);
+        assert_eq!(rn.width(), SEARCH_POP_MIN_W);
+        assert!(rn.right() <= screen.right() - 8.0 && rn.left() >= 8.0);
+        assert_eq!(rn.height(), SEARCH_POP_HEAD_H + SEARCH_POP_ROW_H);
+        // 贴右缘时左移回屏内；底部空间不足时上移夹在窗口内
+        let edge = Rect::from_min_size(Pos2::new(1200.0, 680.0), Vec2::new(80.0, 38.0));
+        let re = search_popup_rect(edge, screen, SEARCH_HIST_MAX);
+        assert!(re.left() >= 8.0 && re.right() <= screen.right() - 8.0);
+        assert!(re.bottom() <= screen.bottom() - 8.0 && re.top() >= 8.0);
     }
 
     #[test]
