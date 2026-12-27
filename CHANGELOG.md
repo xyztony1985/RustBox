@@ -6,6 +6,24 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.39] - 2026-12-27
+
+### 变更
+
+- **投屏面板底部整理（方案 A · 单行动作栏）**：把原来「列表下方一整行老设备兼容复选框 + 单独一行按钮 + 多行提示」收成两行：
+  - **单行动作栏**（高 36）：左侧「老设备兼容」开关芯片（122×36；开 = `accent_deep` 底 + `accent` 描边 + 16×16 勾选小方框，关 = 次级按钮外观，未开启且缺 ffmpeg 时置灰但可点、按既有逻辑 toast 提示缺组件）+ 紧跟其右的「重新搜索」；已投屏时右侧仍是「断开投屏」——三者同一行。
+  - **兼容开关悬停提示**：首句加一句不技术化的白话「旧设备投屏失败才打开这个选项」，空一行保留技术说明（开启后由本机把片流转成电视能播的格式再发送：不支持 HLS（m3u8）或片源有防盗链时用、可拖进度、首次使用防火墙点「允许访问」），缺 ffmpeg 时追加组件说明。
+  - **动作栏下方只留一行 12px 短状态**：默认 `faint`「同一局域网 · 电视需能直接访问片源」；开兼容 `dim`「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」；开兼容但缺 ffmpeg 琥珀色 `warn`「缺少转码组件 ffmpeg.exe · 请放到 rustbox.exe 同目录（自动下载暂未实现）」；原两行警告与长提示全部收进芯片悬停提示。
+  - 面板高度改为 `166 + 行数 × 44`（原 `201 + 行数 × 44`，缺 ffmpeg 再 +18）：4 台设备时由 377px 降到 342px，开兼容 / 缺组件都不再加高。
+  - 新增纯函数 `cast_panel_metrics`、`cast_hint`（含 `CastHintTone`）、`cast_compat_tip`；投屏逻辑本身未改。
+- 同步更新 `docs/DESIGN.md`（§2.5 / §3.6 / §5）与 `README.md` 的投屏面板说明（「勾选老设备兼容」改为「投屏失败再打开开关」）。
+
+### 测试
+
+- `cargo test --release` → **132 passed / 0 failed / 1 ignored**（新增 `cast_panel_metrics_single_action_row_and_one_status_line`、`cast_hint_is_one_short_line_with_three_states`、`cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`）。
+- 真窗口回归 `.tools/drive_v339.py` 27 项全 PASS：面板高 342px（= 166 + 4×44）且上下边界正确；兼容芯片在动作栏左侧（关态 `card` 底 + 未勾选方框；悬停 `card_hi` 并弹出提示，提示首句为「旧设备投屏失败才打开这个选项」）；「重新搜索」在芯片右侧间隔 10、空闲时右侧无「断开投屏」；底部仅一行短状态（默认 `faint` / 开兼容 `dim` 中继说明）；点芯片开 → `accent_deep` 底 + `accent` 勾 + 状态行切 `dim`、面板高度不变，再点关 → 恢复 `card` 底与默认提示；点 mock 设备连接（`SetAVTransportURI`）后重开面板：选中行 `accent_deep` + 右侧勾，「断开投屏」出现在同一动作栏右侧，底部状态行仍在。
+- 截图：`.tools/v339_cast_rest.png`、`v339_cast_on.png`、`v339_cast_connected.png`、`v339_tip_crop.png`。
+
 ## [v0.3.38] - 2026-12-27
 
 ### 变更

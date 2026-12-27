@@ -2,7 +2,7 @@
 
 > **文档约定**
 >
-> - 本文是 RustBox **唯一的设计文档**，正文只记录截至当前版本（**v0.3.38**）的**最新完整需求与设计**：同一需求多次提出、冲突、反复或被取代时，正文只保留**最终生效的口径**。
+> - 本文是 RustBox **唯一的设计文档**，正文只记录截至当前版本（**v0.3.39**）的**最新完整需求与设计**：同一需求多次提出、冲突、反复或被取代时，正文只保留**最终生效的口径**。
 > - 界面布局与交互细节（坐标、尺寸、颜色、行为）以本文「界面布局规范」「本机播放器」「投屏」为准；实现若与本文不符，视为缺陷。
 > - 改了什么、为什么改记录在独立的 [`CHANGELOG.md`](../CHANGELOG.md)；文末「改动记录」小节给出链接。
 > - 影响全局的坑点集中在「坑点清单」；开发规则见 [`AGENTS.md`](../AGENTS.md)。
@@ -100,9 +100,9 @@
 - 按本机每个 IPv4 网卡接口逐接口 SSDP 发现（`M-SEARCH` 同时发 `upnp:rootdevice` 与 `MediaRenderer:1`），多网卡 / 虚拟机 / VPN 环境也能找到真实电视；发现结果含名称、型号、地址，最近投屏过的设备排在最前（`cast_recent`，≤8，持久化）。
 - 投屏面板（点控制栏「投屏」或按 `C`；布局见 §3.6）：
   - 打开时**默认不选中任何一项**，点哪一行就直接选中该行并开始连接（选中行强调色 + 右侧勾 +「连接中…」立即出现）；键盘 `↑/↓` 选中、`Enter` 连接选中项；
-  - 底部按钮为左下「重新搜索」、已投屏时右下「断开投屏」；点右上角 × / 空白 / `Esc` 关闭面板；
+  - 底部为单行动作栏（v0.3.39 方案 A）：左侧「老设备兼容」开关芯片 +「重新搜索」并排，已投屏时右侧「断开投屏」；动作栏下方仅一行 12px 短状态（默认「同一局域网 · 电视需能直接访问片源」/ 开启兼容「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」/ 缺 ffmpeg 琥珀色「缺少转码组件 ffmpeg.exe …」），长说明全收进兼容开关的悬停提示；点右上角 × / 空白 / `Esc` 关闭面板；
   - 片源探测、中继启动、预热、向电视下发全部在后台线程进行，界面不冻结（可继续悬停 / 关面板 / 断开），过期结果丢弃；
-  - 设备列表下方「老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）」复选框：默认不勾选，每次切换立即写入 `cast_compat` 记住状态；勾选但缺 ffmpeg 时面板底部两行警告 + 勾选时 toast。
+  - 「老设备兼容」开关芯片：默认关闭，每次切换立即写入 `cast_compat` 记住状态；悬停提示首句白话「旧设备投屏失败才打开这个选项」，空一行接技术说明，缺 ffmpeg 时追加组件说明；未开启且缺 ffmpeg 时芯片置灰（仍可点，点击按既有逻辑 toast 提示缺组件）；已开启但缺 ffmpeg 时底部状态行变琥珀色警示。
 - 连接流程：`Stop → SetAVTransportURI → 等状态脱离 TRANSITIONING → Play`（对 701 / 705 等重试）；换集 / 换线路 / 换台自动同步到电视；投屏中由电视控制播放（本机点画面不暂停）；断开 / 退出 / 失败即 `Stop` 并释放资源。
 - 断开投屏（老设备兼容）后本机回到电视播到的位置继续播并提示「已回到上次播放位置 mm:ss」；普通投屏不获取电视进度，回到本机上次播到的位置。
 - 普通投屏（未勾选老设备兼容）：电视直接拉片源地址，从片源开头播，不可拖动进度，不支持自动跳片头片尾；要求电视能直接访问片源（防盗链 / 仅本机可达 / 不支持 HLS 的片源需用老设备兼容）。
@@ -270,16 +270,22 @@
 
 ### 3.6 投屏面板（`draw_cast_modal`）
 
-- 前景模态层（egui `Area`，`Order::Foreground`）；整屏遮罩 `Color32::from_black_alpha(150)`，点卡片外空白关闭。卡片居中：宽 `566.min(屏宽 − 40)`，高 `201 + list_h + ff_warn?18:0`，其中 `list_h = max(min(设备数, 6), 1) × 44`（行高 44、无行间距），`ff_warn = compat && ffmpeg_missing`。卡片圆角 16、底 `rgb(18,22,33)`、1px 描边 `rgb(54,64,86)`，下方偏移 6 的黑色 alpha 70 圆角 18 阴影。
-- 纵向布局（相对卡片顶）：标题/状态区 → `list_top = 78`（列表，行高 44、步进 44）→ `toggle_y = list_top + list_h + 8`（兼容开关行高 30）→ `btn_y = toggle_y + 40`（底部按钮高 36）→ 提示行 `btn_y + 45`。
+- 前景模态层（egui `Area`，`Order::Foreground`）；整屏遮罩 `Color32::from_black_alpha(150)`，点卡片外空白关闭。卡片居中：宽 `566.min(屏宽 − 40)`，高 `166 + list_h`（v0.3.39 方案 A「单行动作栏」；`list_h = max(min(设备数, 6), 1) × 44`，行高 44、无行间距；缺 ffmpeg 不再额外加高）。卡片圆角 16、底 `rgb(18,22,33)`、1px 描边 `rgb(54,64,86)`，下方偏移 6 的黑色 alpha 70 圆角 18 阴影。
+- 纵向布局（相对卡片顶，纯函数 `cast_panel_metrics`）：标题 / 状态区 → `list_top = 78`（列表，行高 44、步进 44）→ `btn_y = list_top + list_h + 14`（单行动作栏，高 36）→ `hint_y = btn_y + 36 + 10`（一行 12px 短状态）→ 下边距 12。
 - **标题**：18px `pal.text` 于 `(left + 24, top + 18)`「投屏到电视 / 盒子」。**关闭按钮**：30×30 于 `(right − 48, top + 12)`，悬停圆底半径 15 `rgb(34,42,60)`，`icon_close` 12（悬停 `pal.text`，常态 `pal.dim`），手型光标，tooltip「关闭（Esc）」。
 - **状态行**：13px、`(left + 24, top + 50)`、截断 `宽 − 48`，按优先级：`err` 非空 → 错误文字（`bad`）；中继出错 → 「本机转码出错：{err}」（`bad`）；已投屏 → 「已投屏到：{设备}〔 · 本机{转码进度}〕」（`ok`）；搜索中 → 「正在搜索局域网里的投屏设备{dots}」（`dim`，每 380ms 一点）；无设备 → 「未发现投屏设备，可点击「重新搜索」」（`dim`）；多于 6 台 → 「发现 N 台设备（显示前 6 台），点击设备或按 Enter 连接」（`dim`）；否则 → 「发现 N 台设备，点击设备或按 Enter 连接」（`dim`）。
 - **设备列表**（`left + 20`、宽 `w − 40`，采用 §3.3「选项列表」统一规范：一个圆角矩形容器 `R_LIST = 12`、`card` 底 + 1px `line` 描边；列表自身截断，不单独给每行画圆角卡）：
   - 空：容器高 44，居中 13.5px「搜索中…」（`dim`）或「暂无可用投屏设备」（`faint`）。
   - 行 i：`list_top + i × 44`，高 44、横向铺满、手型光标；`picked = s.sel == Some(i) || active == 设备名`：选中 / 已投屏行填 `accent_deep`（悬停 `mix(accent_deep, accent, 0.10)`），其余行悬停填 `card_hi`、常态显示容器 `card` 底；行间 1px `line` 细分隔线（左右各内缩 14px；首行上方、末行下方不画），首行 / 末行高亮按 `R_LIST` 裁圆角（`list_row_rounding`）。左侧 `icon_cast` 20px 于 `(left + 24, 行中心)`（选中 `accent_soft`，否则 `accent`）；名称 14.5px 起于 `(left + 46, top + 5)`、副行 11.5px `dim` 起于 `(left + 46, top + 24)`（`{地址}` 或 `{地址} · {型号}`），选中行两行文字均为 `accent_soft`，截断宽 `行宽 − 46 − 112`。选中行右端：`icon_check` 20px `accent` 于 `(right − 24, 行中心)`；其左侧 18px 处右对齐 11.5px `accent_soft` 状态文字——已连接「已投屏」、`busy && selected` 时「连接中…」，其余不显示。点击且非 `busy`、非 `scanning` → 选中该行并连接（连接成功后投屏面板自动关闭）。
-- **老设备兼容开关行**（`toggle_y`，高 30）：悬停底 `rgb(25,31,47)` 圆角 8；复选框 18×18 圆角 5（`left + 6`，垂直居中）：选中 `accent` 底 + 2px 白色勾；未选 `rgb(22,27,40)` 底 + 1.2px `rgb(70,84,112)` 描边；文字 13px（`left + 32`，垂直居中，截断 行宽 − 44）「老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）」（开 `pal.text` / 关 `pal.dim`）；tooltip「旧电视不支持 HLS（m3u8）或片源有防盗链时勾选：由本机 ffmpeg 分块转成 MPEG-TS，边转边播」；点击且非 `busy` 立即切换并写 `cast_compat`。
-- **底部按钮**：高 36、宽 104、圆角 `R_BTN`。左「重新搜索」（扫描中显示「搜索中…」且禁用）：`(left + 20, btn_y)`；右下「断开投屏」：`(right − 124, btn_y)`，仅已投屏时显示。禁用态：底 `rgb(24,29,42)`、1px `rgb(42,50,68)` 描边、14px `faint` 居中。
-- **提示行**（`left + 24`、`btn_y + 45`、11.5px、截断 `宽 − 48`）：勾选兼容但缺 ffmpeg → 两行 `accent`：「已开启老设备兼容，但未找到转码组件 ffmpeg.exe（请放到 rustbox.exe 同目录）」+（+16）「自动下载为该功能的预留项，暂未实现。」；否则勾选兼容 → `dim`「已开启老设备兼容：本机转码为 MPEG-TS 边转边播（支持 HLS / 防盗链片源）；首次使用请在 Windows 防火墙弹窗点「允许访问」。」；否则 `faint`「电视与电脑需在同一局域网，且电视能直接访问片源地址（部分有防盗链的片源无法投屏）；旧电视不支持 HLS 可勾选上方「老设备兼容」。」。
+- **单行动作栏**（`btn_y`，高 36，从左到右同一行）：
+  - **「老设备兼容」开关芯片**（左 `left + 20`，122×36，圆角 `R_BTN = 10`，手型光标）：开 → 底 `accent_deep`（悬停 `mix(accent_deep, accent, 0.14)`）+ 1px `accent` 描边 + 文字 `accent_soft`；关 → 底 `card` + 1px `line` 描边 + 文字 `dim`（悬停 `card_hi` + 描边 `mix(line, accent, 0.5)` + 文字 `text`）；关且缺 ffmpeg → 置灰（底 `rgb(24,29,42)`、描边 `rgb(42,50,68)`、文字 `faint`，仍可点击）。左侧 16×16 小方框（`left + 12`，垂直居中，圆角 4）：开 = `accent` 底 + 1.8px `accent_text` 勾；关 = `rgb(22,27,40)` 底 + 1.2px `rgb(70,84,112)` 描边（置灰时 `rgb(54,64,86)`）。文字 13.5px 于 `(left + 36, 中心)`「老设备兼容」——开关只留短名，长说明收进悬停提示。
+  - **悬停提示**（纯函数 `cast_compat_tip`）：首句白话「旧设备投屏失败才打开这个选项」，空一行接技术说明「开启后由本机把片流转成电视能播的格式再发送：电视不支持 HLS（m3u8）或片源有防盗链时使用，可拖动进度；首次使用请在 Windows 防火墙弹窗点「允许访问」。」；缺 ffmpeg 时追加「未找到转码组件 ffmpeg.exe：请放到 rustbox.exe 同目录。」。点击且非 `busy` → 立即切换并写 `cast_compat`（单测 `cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`）。
+  - **「重新搜索」**（次按钮样式，104×36）：`(芯片右缘 + 10, btn_y)`；扫描中显示「搜索中…」且禁用（禁用态：底 `rgb(24,29,42)`、1px `rgb(42,50,68)` 描边、14px `faint` 居中）。
+  - **「断开投屏」**（次按钮样式，104×36）：`(right − 20 − 104, btn_y)`，仅已投屏时显示。
+- **一行短状态**（`left + 24`、`hint_y`、12px、截断 `宽 − 48`，纯函数 `cast_hint`，单测 `cast_hint_is_one_short_line_with_three_states`）：
+  - 已开兼容但缺 ffmpeg → `warn` 琥珀色「缺少转码组件 ffmpeg.exe · 请放到 rustbox.exe 同目录（自动下载暂未实现）」；
+  - 已开兼容 → `dim`「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」；
+  - 默认 → `faint`「同一局域网 · 电视需能直接访问片源」。
 
 ### 3.7 主题与配色
 
@@ -314,9 +320,10 @@
 
 ## 5. 测试与验证
 
-- **单元与集成测试**：`cargo test --release` → **129 项全部通过**（另有 1 项 `#[ignore]` 的手动局域网发现测试 `manual_lan_discover`）。`castrelay::tests` 20 项（真实 ffmpeg 直拷 / 转码 / 起点偏移 / HLS 快速路径只抓目标分片 / 帧率探测 / HLS 播放列表缓存复用，`bin/ffmpeg.exe` 不存在时自动跳过）；`gui::mod::tests` 含平滑切换目标替换 / 下发阶段排队（`cast_switch_prefers_latest_goal_and_queues_while_pushing`）、订阅源去重置顶与上限（`remember_source_dedupes_caps_and_display_keeps_active_on_top`）、最近搜索去重置顶 / 忽略空词 / 上限 8 条 / 单条删除（`search_history_dedupes_moves_to_front_trims_and_caps`）、搜索历史浮窗位于搜索条正下方并夹在窗口内（`search_popup_sits_below_anchor_and_stays_inside_screen`）；`gui::theme::tests` 含列表行圆角只裁容器首末行（`list_row_rounding_only_rounds_container_edges`）；`gui::views::tests` 含配置卡片高度与警告行布局（`cfg_card_metrics_computes_height_for_rows_and_warning`）；`gui::player::tests` 含进度条满宽与时间标签位置、按钮行右对齐（含小窗按钮）、时间气泡浮窗样式、更多菜单项与悬停展开、选集胶囊放大、选集浮窗几何与滚动、信息卡片复制按钮布局、菜单行说明文案与浮窗几何、小窗几何与底部按钮布局（`mini_card_geom_sits_bottom_right_with_16x9_video`、`mini_footer_buttons_sit_inside_and_leave_room_for_title`）、toast 时长 / 折行 / 位置 / 动画 / 浮窗绘制指令；`win::tests` 含复制按钮命中换算。
+- **单元与集成测试**：`cargo test --release` → **132 项全部通过**（另有 1 项 `#[ignore]` 的手动局域网发现测试 `manual_lan_discover`）。`castrelay::tests` 20 项（真实 ffmpeg 直拷 / 转码 / 起点偏移 / HLS 快速路径只抓目标分片 / 帧率探测 / HLS 播放列表缓存复用，`bin/ffmpeg.exe` 不存在时自动跳过）；`gui::mod::tests` 含平滑切换目标替换 / 下发阶段排队（`cast_switch_prefers_latest_goal_and_queues_while_pushing`）、订阅源去重置顶与上限（`remember_source_dedupes_caps_and_display_keeps_active_on_top`）、最近搜索去重置顶 / 忽略空词 / 上限 8 条 / 单条删除（`search_history_dedupes_moves_to_front_trims_and_caps`）、搜索历史浮窗位于搜索条正下方并夹在窗口内（`search_popup_sits_below_anchor_and_stays_inside_screen`）；`gui::theme::tests` 含列表行圆角只裁容器首末行（`list_row_rounding_only_rounds_container_edges`）；`gui::views::tests` 含配置卡片高度与警告行布局（`cfg_card_metrics_computes_height_for_rows_and_warning`）；`gui::player::tests` 含进度条满宽与时间标签位置、按钮行右对齐（含小窗按钮）、时间气泡浮窗样式、更多菜单项与悬停展开、选集胶囊放大、选集浮窗几何与滚动、信息卡片复制按钮布局、菜单行说明文案与浮窗几何、小窗几何与底部按钮布局（`mini_card_geom_sits_bottom_right_with_16x9_video`、`mini_footer_buttons_sit_inside_and_leave_room_for_title`）、投屏面板单行动作栏布局 `cast_panel_metrics_single_action_row_and_one_status_line` / 一行短状态三态 `cast_hint_is_one_short_line_with_three_states` / 兼容芯片悬停提示首句白话 `cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`、toast 时长 / 折行 / 位置 / 动画 / 浮窗绘制指令；`win::tests` 含复制按钮命中换算。
 - **真实片源端到端验证**（公网 HLS 点播，46:10，第 30 分钟起播）：`relay_start took ≈ 3.1s start_ms=1798492 dur_ms=2770612 live=false trimmed=true`，ffmpeg 0.4ms 取走 27339 字节裁剪列表并直接抓目标分片，`wait_ready(256_000, 2000)` ≈ 5.5s，电视取流首字节 12ms。
 - **真窗口回归**（脚本放仓库外 `.tools/`，不上传；用 mock 站点 + 真实窗口驱动脚本校验坐标、颜色、剪贴板与自动收起）：
+  - 投屏面板方案 A 单行动作栏（v0.3.39，`.tools/drive_v339.py` 27 项通过）：面板高 = 166 + 行数 × 44（4 台设备 342px，比旧版矮 35px，开兼容 / 缺组件均不再加高）；兼容芯片在动作栏左侧（关 = `card` 底 + 未勾选方框；悬停变 `card_hi` 并弹出提示，提示首句「旧设备投屏失败才打开这个选项」）；「重新搜索」紧随芯片右侧间隔 10，空闲时右侧无「断开投屏」；底部只有一行短状态（默认 `faint` / 开兼容 `dim` 中继说明 / 文字色切换、琥珀色仅缺组件）；点芯片开 → `accent_deep` 底 + `accent` 勾 + 状态行变 `dim`，再点关 → 恢复 `card` 底 + 默认提示；点 mock 设备连接（`SetAVTransportURI`）后重开面板：选中行 `accent_deep` + 右侧勾，右侧同一行出现「断开投屏」，底部状态行仍在；
   - 搜索记录删除（v0.3.38，`.tools/drive_v338.py` 16 项通过）：浮窗条目右侧 × 常态 `dim`、悬停变 `bad` 且整行保持常态底色；点击 × 从 `native.json` 删除对应记录、浮窗保持展开并随条数收缩（3→2→1 行），删最后一条后浮窗收起；搜索页无结果时「最近搜索」右侧显示「清空」、胶囊芯片右键删除单条、点「清空」后全部记录清除且该区消失；
   - 搜索历史浮窗（v0.3.37，`.tools/drive_v337.py` 25 项通过）：深 / 浅主题下搜索框聚焦弹出圆角浮窗（容器底 / 描边、标题行与记录文字、标题分隔线、行间分隔线），悬停记录行变 `card_hi` 且放大镜变 `accent`；点击「庆余年」发起搜索请求（`wd=庆余年`）、`search_hist` 置顶去重为 `["庆余年","三体"]`、浮窗收起并显示搜索结果；追加输入回车后新词 `庆余年beta` 记入最前，再次聚焦浮窗扩展 3 行；`Esc` 收起浮窗；浅色主题点击「三体」搜索并保持顺序；
   - 统一选项列表与投屏面板（v0.3.36，`.tools/drive_v336.py` 46 项通过）：深 / 浅主题下设置页订阅源列表为圆角容器（`card` 底 + `line` 边线），当前启用行 `accent_deep` 底 + 右侧 `accent` 勾选、非启用行常态 `card` 底 + 右侧 ×、行间细分隔线；悬停非当前行变 `card_hi`；进入设置页焦点落在「加载」主按钮，输入框聚焦时仅输入条 2px `accent` 描边、列表行 / 加载按钮无额外焦点环；加载本地 JSON 路径为第二条订阅源后置顶启用并写入 `sources.json`，点击非当前行切回原订阅源后置顶互换，删除非当前订阅源后列表收缩且当前订阅源不变；投屏面板设备列表同为圆角容器 + 行间细分隔线，悬停变 `card_hi`、`↓` 选中行 `accent_deep` + 右侧勾、`Enter` 连接 mock 设备（`SetAVTransportURI`）并显示「已投屏」+ 勾；

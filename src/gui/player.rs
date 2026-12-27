@@ -5302,20 +5302,67 @@ fn draw_mini_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, O
 
 // ───────────────────────────── 投屏面板 ─────────────────────────────
 
+/// 投屏面板状态行色调（v0.3.39 方案 A 单行短状态）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CastHintTone {
+    Faint,
+    Dim,
+    Warn,
+}
+
+/// 投屏面板纵向布局（v0.3.39 方案 A「单行动作栏」）：相对卡片顶返回
+/// `(卡片高, 列表顶, 动作栏顶, 短状态行顶)`；`rows` 为已截到 ≤6 的设备行数。
+/// 动作栏高 36（兼容开关芯片 + 重新搜索 + 断开投屏同一行），其下只有一行 12px 短状态（缺 ffmpeg 不再加高）。
+pub(crate) fn cast_panel_metrics(rows: usize) -> (f32, f32, f32, f32) {
+    let rows = if rows == 0 { 1 } else { rows.min(6) };
+    let list_h = rows as f32 * 44.0;
+    let list_top = 78.0;
+    let btn_y = list_top + list_h + 14.0;
+    let hint_y = btn_y + 36.0 + 10.0;
+    (166.0 + list_h, list_top, btn_y, hint_y)
+}
+
+/// 投屏面板底部一行短状态（v0.3.39 方案 A）：缺组件（琥珀警示）/ 已开兼容（中继说明）/ 默认（局域网提示）。
+pub(crate) fn cast_hint(compat: bool, ffmpeg_missing: bool) -> (&'static str, CastHintTone) {
+    if compat && ffmpeg_missing {
+        (
+            "缺少转码组件 ffmpeg.exe · 请放到 rustbox.exe 同目录（自动下载暂未实现）",
+            CastHintTone::Warn,
+        )
+    } else if compat {
+        (
+            "本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」",
+            CastHintTone::Dim,
+        )
+    } else {
+        ("同一局域网 · 电视需能直接访问片源", CastHintTone::Faint)
+    }
+}
+
+/// 「老设备兼容」开关芯片的悬停提示（v0.3.39 方案 A）：首句是不技术化的白话（旧设备投屏失败才打开），
+/// 空一行后是原技术说明；缺转码组件时再追加一句。长说明不再铺在面板底部。
+pub(crate) fn cast_compat_tip(ffmpeg_missing: bool) -> String {
+    let mut t = String::from(
+        "旧设备投屏失败才打开这个选项\n\n开启后由本机把片流转成电视能播的格式再发送：电视不支持 HLS（m3u8）或片源有防盗链时使用，可拖动进度；首次使用请在 Windows 防火墙弹窗点「允许访问」。",
+    );
+    if ffmpeg_missing {
+        t.push_str("\n未找到转码组件 ffmpeg.exe：请放到 rustbox.exe 同目录。");
+    }
+    t
+}
+
 fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<CastIntent> {
     let pal = theme::PLAYER_PAL;
     let w = 566.0f32.min(screen.width() - 40.0);
     let rows = s.devices.len().min(6);
     let row_h = 44.0f32;
-    let list_h = rows.max(1) as f32 * row_h;
-    // 78（标题+状态） + 列表 + 8 + 30（老设备兼容开关） + 10 + 36（按钮） + 9 + 16（提示） + 14（下边距）
-    // 缺 ffmpeg 时的警告分两行显示，面板加高一行的量
-    let ff_warn = s.compat && s.ffmpeg_missing;
-    let h = 201.0 + list_h + if ff_warn { 18.0 } else { 0.0 };
+    // v0.3.39（方案 A · 单行动作栏）：78（标题+状态） + 列表 + 14 + 36（动作栏：老设备兼容开关 | 重新搜索 …… 断开投屏）
+    // + 10 + 16（一行短状态） + 12（下边距）；缺 ffmpeg 不再多占一行（状态行原地变琥珀色警示）
+    let (h, list_top_rel, btn_y_rel, hint_y_rel) = cast_panel_metrics(rows);
     let card = Rect::from_center_size(screen.center(), Vec2::new(w, h));
-    let list_top = card.top() + 78.0;
-    let toggle_y = list_top + list_h + 8.0;
-    let btn_y = toggle_y + 30.0 + 10.0;
+    let list_top = card.top() + list_top_rel;
+    let btn_y = card.top() + btn_y_rel;
+    let hint_y = card.top() + hint_y_rel;
     let mut intent: Option<CastIntent> = None;
 
     egui::Area::new(egui::Id::new("rb_cast_modal"))
@@ -5509,49 +5556,73 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             // 容器描边最后重描一遍，保证行填充不压住边线
             p.rect_stroke(list_rect, Rounding::same(theme::R_LIST), Stroke::new(1.0, pal.line));
 
-            // 老设备兼容开关（列表下方）：先由本机转码为 MPEG-TS 再发给电视
-            let trow = Rect::from_min_size(
-                Pos2::new(card.left() + 20.0, toggle_y),
-                Vec2::new(w - 40.0, 30.0),
+            // ── 动作栏（v0.3.39 方案 A）：左侧「老设备兼容」开关芯片 + 「重新搜索」，投屏中右侧「断开投屏」──
+            // 芯片是开关不是普通按钮：开 = accent_deep 底 + accent 描边 + 强调色小勾方框；关 = 次级按钮外观；
+            // 未开启且缺 ffmpeg 时置灰（仍可点，点了按既有逻辑 toast 提示缺组件）。长说明全收进悬停提示。
+            let chip_w = 122.0f32;
+            let chip_r = Rect::from_min_size(
+                Pos2::new(card.left() + 20.0, btn_y),
+                Vec2::new(chip_w, 36.0),
             );
-            let tr = ui
-                .interact(trow, ui.id().with("cast_compat"), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("旧电视不支持 HLS（m3u8）或片源有防盗链时勾选：由本机 ffmpeg 分块转成 MPEG-TS，边转边播");
-            if tr.hovered() {
-                p.rect_filled(trow, Rounding::same(8.0), Color32::from_rgb(25, 31, 47));
-            }
             let on = s.compat;
+            let muted = !on && s.ffmpeg_missing;
+            let cr = ui
+                .interact(chip_r, ui.id().with("cast_compat"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(cast_compat_tip(s.ffmpeg_missing));
+            let chov = cr.hovered();
+            let (cfill, cstroke, ctext) = if on {
+                (
+                    if chov { theme::mix(pal.accent_deep, pal.accent, 0.14) } else { pal.accent_deep },
+                    pal.accent,
+                    pal.accent_soft,
+                )
+            } else if muted {
+                (Color32::from_rgb(24, 29, 42), Color32::from_rgb(42, 50, 68), pal.faint)
+            } else if chov {
+                (pal.card_hi, theme::mix(pal.line, pal.accent, 0.5), pal.text)
+            } else {
+                (pal.card, pal.line, pal.dim)
+            };
+            p.rect_filled(chip_r, Rounding::same(theme::R_BTN), cfill);
+            p.rect_stroke(chip_r, Rounding::same(theme::R_BTN), Stroke::new(1.0, cstroke));
             let cb = Rect::from_min_size(
-                Pos2::new(trow.left() + 6.0, trow.center().y - 9.0),
-                Vec2::new(18.0, 18.0),
+                Pos2::new(chip_r.left() + 12.0, chip_r.center().y - 8.0),
+                Vec2::new(16.0, 16.0),
             );
             if on {
-                p.rect_filled(cb, Rounding::same(5.0), pal.accent);
+                p.rect_filled(cb, Rounding::same(4.0), pal.accent);
                 p.line_segment(
-                    [Pos2::new(cb.left() + 4.5, cb.center().y + 0.5), Pos2::new(cb.left() + 8.0, cb.center().y + 4.0)],
-                    Stroke::new(2.0, Color32::WHITE),
+                    [Pos2::new(cb.left() + 4.0, cb.center().y + 0.5), Pos2::new(cb.left() + 7.0, cb.center().y + 3.5)],
+                    Stroke::new(1.8, pal.accent_text),
                 );
                 p.line_segment(
-                    [Pos2::new(cb.left() + 8.0, cb.center().y + 4.0), Pos2::new(cb.left() + 13.5, cb.center().y - 3.5)],
-                    Stroke::new(2.0, Color32::WHITE),
+                    [Pos2::new(cb.left() + 7.0, cb.center().y + 3.5), Pos2::new(cb.left() + 12.0, cb.center().y - 3.0)],
+                    Stroke::new(1.8, pal.accent_text),
                 );
             } else {
-                p.rect_filled(cb, Rounding::same(5.0), Color32::from_rgb(22, 27, 40));
-                p.rect_stroke(cb, Rounding::same(5.0), Stroke::new(1.2, Color32::from_rgb(70, 84, 112)));
+                p.rect_filled(cb, Rounding::same(4.0), Color32::from_rgb(22, 27, 40));
+                p.rect_stroke(
+                    cb,
+                    Rounding::same(4.0),
+                    Stroke::new(
+                        1.2,
+                        if muted { Color32::from_rgb(54, 64, 86) } else { Color32::from_rgb(70, 84, 112) },
+                    ),
+                );
             }
             p.text(
-                Pos2::new(trow.left() + 32.0, trow.center().y),
+                Pos2::new(chip_r.left() + 36.0, chip_r.center().y),
                 egui::Align2::LEFT_CENTER,
-                &theme::truncate("老设备兼容：本机转码后投屏（电视不支持 HLS 时勾选）", trow.width() - 44.0, 13.0),
-                egui::FontId::proportional(13.0),
-                if on { pal.text } else { pal.dim },
+                "老设备兼容",
+                egui::FontId::proportional(13.5),
+                ctext,
             );
-            if tr.clicked() && !s.busy {
+            if cr.clicked() && !s.busy {
                 intent = Some(CastIntent::ToggleCompat);
             }
 
-            // 底部按钮（v0.3.23）：左侧「重新搜索」；右侧原「关闭」按钮的位置改放「断开投屏」（投屏中才显示）。
+            // 动作栏其余按钮：「重新搜索」紧跟兼容芯片右侧；右侧原「关闭」按钮的位置放「断开投屏」（投屏中才显示）。
             // 已去掉「连接所选」「关闭」按钮：点列表里的设备就直接连接，面板用右上角 × / 点空白处 / Esc 关闭。
             let mk_btn = |ui: &mut egui::Ui,
                           p: &egui::Painter,
@@ -5580,7 +5651,10 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 enabled && resp.clicked()
             };
             let rs_label = if s.scanning { "搜索中…" } else { "重新搜索" };
-            let rs_r = Rect::from_min_size(Pos2::new(card.left() + 20.0, btn_y), Vec2::new(104.0, 36.0));
+            let rs_r = Rect::from_min_size(
+                Pos2::new(chip_r.right() + 10.0, btn_y),
+                Vec2::new(104.0, 36.0),
+            );
             if mk_btn(ui, &p, rs_r, rs_label, false, !s.scanning, ("scan", 0)) {
                 intent = Some(CastIntent::Scan);
             }
@@ -5592,42 +5666,19 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 }
             }
 
-            // 提示
-            if ff_warn {
-                let hy = btn_y + 36.0 + 9.0;
-                p.text(
-                    Pos2::new(card.left() + 24.0, hy),
-                    egui::Align2::LEFT_TOP,
-                    theme::truncate("已开启老设备兼容，但未找到转码组件 ffmpeg.exe（请放到 rustbox.exe 同目录）", w - 48.0, 11.5),
-                    egui::FontId::proportional(11.5),
-                    pal.accent,
-                );
-                p.text(
-                    Pos2::new(card.left() + 24.0, hy + 16.0),
-                    egui::Align2::LEFT_TOP,
-                    "自动下载为该功能的预留项，暂未实现。",
-                    egui::FontId::proportional(11.5),
-                    pal.accent,
-                );
-            }
-            let (hint, hcolor) = if ff_warn {
-                ("", pal.accent)
-            } else if s.compat {
-                (
-                    "已开启老设备兼容：本机转码为 MPEG-TS 边转边播（支持 HLS / 防盗链片源）；首次使用请在 Windows 防火墙弹窗点「允许访问」。",
-                    pal.dim,
-                )
-            } else {
-                (
-                    "电视与电脑需在同一局域网，且电视能直接访问片源地址（部分有防盗链的片源无法投屏）；旧电视不支持 HLS 可勾选上方「老设备兼容」。",
-                    pal.faint,
-                )
+            // ── 一行短状态（v0.3.39 方案 A，12px，截断 宽 − 48）──
+            // 缺 ffmpeg → 琥珀色警示；开启兼容 → dim 中继说明；默认 → faint 一句话；详细说明都在兼容芯片的悬停提示里。
+            let (hint, tone) = cast_hint(s.compat, s.ffmpeg_missing);
+            let hcolor = match tone {
+                CastHintTone::Warn => pal.warn,
+                CastHintTone::Dim => pal.dim,
+                CastHintTone::Faint => pal.faint,
             };
             p.text(
-                Pos2::new(card.left() + 24.0, btn_y + 36.0 + 9.0),
+                Pos2::new(card.left() + 24.0, hint_y),
                 egui::Align2::LEFT_TOP,
-                &theme::truncate(hint, w - 48.0, 11.5),
-                egui::FontId::proportional(11.5),
+                &theme::truncate(hint, w - 48.0, 12.0),
+                egui::FontId::proportional(12.0),
                 hcolor,
             );
         });
@@ -6797,4 +6848,60 @@ mod tests {
         assert_eq!(mini_title_max_w(tiny_foot, tiny_btn), 40.0);
     }
 
+    #[test]
+    fn cast_panel_metrics_single_action_row_and_one_status_line() {
+        // v0.3.39 方案 A：动作栏 = 列表下方 14px、高 36；状态行在动作栏下方 10px；卡片高不随缺 ffmpeg 变化
+        let (h0, list0, btn0, hint0) = cast_panel_metrics(0);
+        assert_eq!(list0, 78.0);
+        assert_eq!(btn0, 78.0 + 44.0 + 14.0);
+        assert_eq!(hint0, btn0 + 36.0 + 10.0);
+        assert_eq!(h0, 166.0 + 44.0);
+        // 12px 状态行在卡片内、离底至少 12px
+        assert!(hint0 + 16.0 <= h0 - 12.0);
+        // 3 行 / 超过 6 行：按 min(rows, 6) × 44 增高，动作栏与状态行跟随下移
+        let (h3, l3, b3, s3) = cast_panel_metrics(3);
+        assert_eq!(
+            (h3, l3, b3, s3),
+            (166.0 + 132.0, 78.0, 78.0 + 132.0 + 14.0, 78.0 + 132.0 + 14.0 + 46.0)
+        );
+        let (h9, ..) = cast_panel_metrics(9);
+        assert_eq!(h9, 166.0 + 6.0 * 44.0);
+        // 旧版 201 + list_h（独立的兼容开关行 + 两行错误提示）并入动作栏后，面板矮 35px
+        assert_eq!(h3, 201.0 + 132.0 - 35.0);
+    }
+
+    #[test]
+    fn cast_hint_is_one_short_line_with_three_states() {
+        let (def, t0) = cast_hint(false, false);
+        assert_eq!(def, "同一局域网 · 电视需能直接访问片源");
+        assert_eq!(t0, CastHintTone::Faint);
+        let (on, t1) = cast_hint(true, false);
+        assert!(on.contains("本机转码中继") && on.contains("防火墙"));
+        assert_eq!(t1, CastHintTone::Dim);
+        let (warn, t2) = cast_hint(true, true);
+        assert!(warn.contains("缺少转码组件 ffmpeg.exe"));
+        assert_eq!(t2, CastHintTone::Warn);
+        // 缺 ffmpeg 但未开兼容：仍是默认提示（开关置灰由芯片负责）
+        assert_eq!(cast_hint(false, true), (def, t0));
+        // 三种状态都是单行短句（≤ 52 字；中英混排在 12px 下仍远小于可用宽 518）
+        for (s, _) in [cast_hint(false, false), cast_hint(true, false), cast_hint(true, true)] {
+            assert!(s.chars().count() <= 52, "{s}");
+            assert!(!s.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail() {
+        let tip = cast_compat_tip(false);
+        let plain = "旧设备投屏失败才打开这个选项";
+        assert!(tip.starts_with(plain), "{tip}");
+        assert!(tip.contains("\n\n"));
+        assert!(tip.contains("HLS") && tip.contains("防盗链") && tip.contains("防火墙"));
+        assert!(!tip.contains("ffmpeg.exe"));
+        // 缺组件时追加组件说明
+        let tip2 = cast_compat_tip(true);
+        assert!(tip2.starts_with(plain));
+        assert!(tip2.contains("转码组件 ffmpeg.exe"));
+        assert!(tip2.len() > tip.len());
+    }
 }
