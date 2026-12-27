@@ -523,14 +523,21 @@ pub fn approx_mb(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / 1_000_000.0)
 }
 
-/// 速度文本：`6_100_000` → `6.1 MB/s`，`512_000` → `512 KB/s`
+/// 速度文本（v0.3.48 起播放界面右下角下载速率复用）：`6_100_000` → `6.1 MB/s`，`512_000` → `512 KB/s`，
+/// `1_250` → `1.3 KB/s`，`900` → `900 B/s`；0 / 非法 → `0 KB/s`。按 1000 进制，小数值只在 1~10 KB/s 时保留一位。
 pub fn fmt_speed(bps: f64) -> String {
     if !bps.is_finite() || bps <= 0.0 {
         "0 KB/s".to_string()
+    } else if bps >= 1_000_000_000.0 {
+        format!("{:.2} GB/s", bps / 1_000_000_000.0)
     } else if bps >= 1_000_000.0 {
         format!("{:.1} MB/s", bps / 1_000_000.0)
-    } else {
+    } else if bps >= 10_000.0 {
         format!("{:.0} KB/s", bps / 1_000.0)
+    } else if bps >= 1_000.0 {
+        format!("{:.1} KB/s", bps / 1_000.0)
+    } else {
+        format!("{:.0} B/s", bps.max(1.0))
     }
 }
 
@@ -983,6 +990,15 @@ mod tests {
         assert_eq!(fmt_speed(6_100_000.0), "6.1 MB/s");
         assert_eq!(fmt_speed(512_000.0), "512 KB/s");
         assert_eq!(fmt_speed(0.0), "0 KB/s");
+        // v0.3.48：友好化分段——1 GB/s / 10 MB 级保留一位、1~10 KB/s 一位小数、低于 1 KB/s 用 B/s
+        assert_eq!(fmt_speed(1_250_000_000.0), "1.25 GB/s");
+        assert_eq!(fmt_speed(12_340_000.0), "12.3 MB/s");
+        assert_eq!(fmt_speed(12_340.0), "12 KB/s");
+        assert_eq!(fmt_speed(1_250.0), "1.2 KB/s");
+        assert_eq!(fmt_speed(900.0), "900 B/s");
+        assert_eq!(fmt_speed(0.2), "1 B/s");
+        assert_eq!(fmt_speed(f64::NAN), "0 KB/s");
+        assert_eq!(fmt_speed(-5.0), "0 KB/s");
         let p = Progress {
             phase: Phase::Downloading,
             got: 16_000_000,

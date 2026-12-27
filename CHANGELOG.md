@@ -6,6 +6,20 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.48] - 2026-12-27
+
+### 新增
+
+- **播放控制条：进度条右下方显示当前下载速率**（与左侧时间标签同一行、右对齐进度条右缘；格式 `↓ 6.1 MB/s`）：
+  - 友好化单位（`components::fmt_speed` 重写）：自适应 `B/s` / `KB/s` / `MB/s` / `GB/s`（1000 进制）——`900 B/s`、`1.2 KB/s`（1~10 KB/s 保留一位小数）、`60 KB/s`、`512 KB/s`、`6.1 MB/s`、`1.25 GB/s`；空闲 / 非法值统一 `0 KB/s`；低于 100 B/s 视作空闲（不显示忽大忽小的个位字节）。
+  - 速率来源（`RateTracker`，1.5 秒时间加权滑动平均）：mpv 引擎取 `cache-speed`（读入缓存的 I/O 速率），并用 `demuxer-cache-idle` 判空闲——缓存填满 / 整集下完停读后 `cache-speed` 会停在最后一次读数，空闲时按 0 处理，约 1.5 秒内回落到 `↓ 0 KB/s`（不拖假速率尾巴）；WebView2 引擎由 `web/wv.js` 上报 hls.js 带宽估计 `bandwidthEstimate / 8`（量不到时 `null`，不显示）；老设备兼容投屏按中继已转出字节 `produced` 的增量估算（直连投屏是电视自己拉片源、本机无下载，不显示）；本地文件 / 尚未起播不显示。
+  - 布局：`progress_speed_pos` = `(轨道右缘, cy + 17)`，`RIGHT_CENTER`，字号窗口 12.5 / 全屏 13，色 `pal.dim`；轨道宽不足 280px 时让位不画（避免与时间标签挤在一起）。
+
+### 测试
+
+- `cargo test --release` → **167 passed / 0 failed / 1 ignored**（新增 `gui::player::tests` 3 项：`speed_label_sits_right_below_progress_bar_on_time_row`、`speed_label_is_friendly_and_context_aware`、`rate_tracker_averages_window_and_measures_totals`；`components::tests` 补齐 `fmt_speed` 各档位断言）。
+- 真窗口实测（`.tools/speed_mock.py` 限速 60KB/s 片源 + `.tools/drive_v348.py`）**9/9 通过**：第 1 集边下边播时控制条右下角显示 `↓ 60 KB/s`（与左侧 `00:03 / 00:20` 同一行、右对齐轨道右缘）；切到秒下完的第 2 集约 3 秒后回落为 `↓ 0 KB/s`；速率区文字像素随速率变化（213 像素差），无 panic。截图 `.tools/v348_speed_slow.png`、`v348_speed_fast.png`（放大裁剪 `v348_speed_slow_crop.png`、`v348_speed_fast_crop.png`）。
+
 ## [v0.3.47] - 2026-12-27
 
 ### 修复

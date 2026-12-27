@@ -1,5 +1,6 @@
 //! 播放器：解析 → 交给 libmpv 嵌入子窗口播放 → 进度轮询 → 失败/换集/换线路/换解析。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,126 @@ pub enum PlayerBtn {
     Mini,
 }
 
+/// v0.3.48：下载速率估算器（进度条右下方「↓ 12.3 MB/s」）。
+/// 按最近 `WINDOW` 秒做时间加权滑动平均（不是指数平滑）：既过滤瞬时抖动，
+/// 又能在下载停止 / 缓存填满后约 1.5 秒内干净地回落到 0（不会拖出长长的假速率尾巴）。
+/// mpv 直接推 `cache-speed` 瞬时样本；只有累计量的来源（投屏中继已转出字节）用 `sample_total`
+/// 取相邻两次的增量 ÷ 时间差。从未收到过样本时 `known() == false`，界面不显示速率
+/// （本地文件 / WebView2 直连 mp4 等无法测量的情况）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RateTracker {
+    /// (采样时刻, 从该时刻起生效的速率 字节/秒)，按时间升序，只保留最近 WINDOW 秒左右
+    samples: VecDeque<(Instant, f64)>,
+    /// 最近一次算出的窗口平均速率（字节/秒）
+    bps: f64,
+    known: bool,
+    /// 累计量来源：上一次的（累计字节, 时刻）
+    prev_total: Option<(f64, Instant)>,
+}
+
+impl RateTracker {
+    /// 时间加权平均的窗口长度（秒）
+    const WINDOW: f64 = 1.5;
+
+    /// 推入瞬时速率样本（字节/秒）；非法 / 负值按 0（空闲）处理
+    pub(crate) fn sample(&mut self, bps: f64, now: Instant) {
+        let s = if bps.is_finite() && bps > 0.0 {
+            bps.min(1.0e12)
+        } else {
+            0.0
+        };
+        self.known = true;
+        // 同一时刻重复推入（多帧同一瞬间）：覆盖最后一个样本
+        if let Some(last) = self.samples.back_mut() {
+            if last.0 == now {
+                last.1 = s;
+                self.bps = self.window_rate(now);
+                return;
+            }
+        }
+        self.samples.push_back((now, s));
+        // 丢弃窗口外的旧样本（至少留一个紧邻窗口左缘的样本，让窗口左端也有速率可用）
+        while self.samples.len() >= 2 {
+            let oldest = self.samples[0].0;
+            if now.saturating_duration_since(oldest).as_secs_f64() > Self::WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.bps = self.window_rate(now);
+    }
+
+    /// 推入累计量样本（字节，单调递增）：按相邻两次增量 ÷ 时间差得到速率样本。
+    /// 累计量回退（换会话 / 重转）时清零重算；间隔过短（< 50ms）忽略，避免除出尖峰。
+    pub(crate) fn sample_total(&mut self, total: f64, now: Instant) {
+        if !total.is_finite() || total < 0.0 {
+            return;
+        }
+        match self.prev_total {
+            None => {
+                // 首次只记基线：起算需要两个点
+                self.prev_total = Some((total, now));
+                self.known = true;
+            }
+            Some((prev, t)) => {
+                let dt = now.saturating_duration_since(t).as_secs_f64();
+                if dt < 0.05 {
+                    return;
+                }
+                let delta = total - prev;
+                self.prev_total = Some((total, now));
+                if delta < 0.0 {
+                    // 累计量重置：清空窗口立即归零
+                    self.samples.clear();
+                    self.samples.push_back((now, 0.0));
+                    self.bps = 0.0;
+                } else {
+                    self.sample(delta / dt, now);
+                }
+            }
+        }
+    }
+
+    /// 最近 WINDOW 秒（或自首个样本以来，若不足 WINDOW 秒）的时间加权平均速率
+    fn window_rate(&self, now: Instant) -> f64 {
+        let Some(&(t0, _)) = self.samples.front() else {
+            return 0.0;
+        };
+        let win_start = now
+            .checked_sub(Duration::from_secs_f64(Self::WINDOW))
+            .unwrap_or(t0);
+        let start = if t0 > win_start { t0 } else { win_start };
+        let span = now.saturating_duration_since(start).as_secs_f64();
+        if span <= 1e-6 {
+            // 只有一个刚推入的样本：直接采用其速率
+            return self.samples.back().map(|x| x.1).unwrap_or(0.0);
+        }
+        let mut acc = 0.0;
+        let n = self.samples.len();
+        for i in 0..n {
+            let (ts, rate) = self.samples[i];
+            let te = if i + 1 < n { self.samples[i + 1].0 } else { now };
+            let a = if ts > start { ts } else { start };
+            let b = if te < now { te } else { now };
+            if b > a {
+                acc += rate * b.saturating_duration_since(a).as_secs_f64();
+            }
+        }
+        (acc / span).max(0.0)
+    }
+
+    /// 窗口平均速率（字节/秒；未知 / 空闲为 0）
+    pub(crate) fn bps(&self) -> f64 {
+        self.bps
+    }
+
+    /// 是否收到过样本（false = 该来源无法测量，不显示速率）
+    pub(crate) fn known(&self) -> bool {
+        self.known
+    }
+}
+
 pub struct PlayerState {
     pub kind: PlayerKind,
     pub title: String,
@@ -85,6 +206,8 @@ pub struct PlayerState {
     /// v0.3.25：已缓冲 / 已提前缓存到的绝对位置（秒，片源时间）：mpv 的 time-pos + demuxer-cache-time、
     /// WebView2 的 buffered 末尾、投屏中继的已转出末尾（start_ms + out_ms）/ 1000；<= time 表示无可见缓冲
     pub buf_end: f64,
+    /// v0.3.48：下载速率估算（进度条右下方显示；mpv `cache-speed` / 投屏中继已转出字节）
+    pub speed: RateTracker,
     pub paused: bool,
     /// 小窗播放（画中画）：视频缩到主界面右下角继续播、主界面可照常浏览；点小窗回整屏播放器
     pub mini: bool,
@@ -349,6 +472,7 @@ pub fn play_from_detail(app: &mut App) {
         time: 0.0,
         dur: 0.0,
         buf_end: 0.0,
+        speed: RateTracker::default(),
         paused: false,
         mini: false,
         btn_focus: false,
@@ -415,6 +539,7 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         time: 0.0,
         dur: 0.0,
         buf_end: 0.0,
+        speed: RateTracker::default(),
         paused: false,
         mini: false,
         btn_focus: false,
@@ -590,6 +715,7 @@ pub fn start_current(app: &mut App) {
         p.time = 0.0;
         p.dur = 0.0;
         p.buf_end = 0.0;
+        p.speed = RateTracker::default();
         p.paused = false;
         p.via.clear();
         p.resolved.clear();
@@ -909,6 +1035,8 @@ pub fn on_webview_msg(app: &mut App, raw: &str) {
             let d = v.get("d").and_then(|x| x.as_f64()).unwrap_or(0.0);
             // v0.3.25：播放页上报的已缓冲末尾（HTMLMediaElement.buffered），进度条浅色缓冲条用
             let b = v.get("b").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            // v0.3.48：播放页估算的下载速率（HLS 带宽估计，字节/秒；null / 缺省 = 量不到，不采样）
+            let s = v.get("s").and_then(|x| x.as_f64());
             if let Some(p) = app.player.as_mut() {
                 if t.is_finite() && t >= 0.0 {
                     p.time = t;
@@ -918,6 +1046,11 @@ pub fn on_webview_msg(app: &mut App, raw: &str) {
                 }
                 if b.is_finite() && b > 0.0 {
                     p.buf_end = b.max(p.time);
+                }
+                if let Some(sp) = s {
+                    if sp.is_finite() && sp >= 0.0 {
+                        p.speed.sample(sp, Instant::now());
+                    }
                 }
             }
         }
@@ -1729,6 +1862,7 @@ pub fn poll_player(app: &mut App) {
         return;
     }
     let now = Instant::now();
+    let casting = app.cast.active.is_some();
     let mut want_info = false;
     let mut want_save = false;
     if let Some(m) = &mpv {
@@ -1737,6 +1871,15 @@ pub fn poll_player(app: &mut App) {
         let paused = m.get_prop_flag("pause");
         // v0.3.25：已缓冲到的位置 = 当前播放位置 + mpv 前向缓存时长（demuxer-cache-time），进度条上以浅色显示
         let cache_ahead = m.get_prop_f64("demuxer-cache-time").unwrap_or(0.0);
+        // v0.3.48：mpv 的 I/O 读取速度（字节/秒，读入缓存的速度），作为进度条右下方的下载速率；投屏中本机不播时不取。
+        // mpv 的 `cache-speed` 在缓存填满 / 下载完毕停读后会停在最后一次读数上（不归零），
+        // 因此配合 `demuxer-cache-idle`（缓存已满 / 已读完 / 无需再读）判空闲：空闲时推 0 样本，速率随窗口回落。
+        let cache_idle = if casting { None } else { m.get_prop_flag("demuxer-cache-idle") };
+        let cache_speed = if casting || cache_idle == Some(true) {
+            None
+        } else {
+            m.get_prop_f64("cache-speed")
+        };
         if let Some(p) = app.player.as_mut() {
             if let Some(t) = time {
                 if t.is_finite() && t >= 0.0 {
@@ -1754,13 +1897,25 @@ pub fn poll_player(app: &mut App) {
             if let Some(pa) = paused {
                 p.paused = pa;
             }
+            if cache_idle == Some(true) {
+                p.speed.sample(0.0, now);
+            } else if let Some(s) = cache_speed {
+                p.speed.sample(s, now);
+            }
         }
     }
     // WebView2 引擎的进度 / 时长 / 暂停状态由播放页事件（on_webview_msg）直接写入 PlayerState，
     // 这里只做两种引擎共用的信息刷新判定与 5 秒定时存进度。
+    // v0.3.48：WebView2 暂停时页面不再上报 time 事件，持续推 0 样本让速率随窗口回落到 0
+    if is_webview && !casting {
+        if let Some(p) = app.player.as_mut() {
+            if p.paused {
+                p.speed.sample(0.0, now);
+            }
+        }
+    }
     if let Some(p) = app.player.as_mut() {
         if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
-            let casting = app.cast.active.is_some();
             // 信息面板：刚起播 / 每秒半刷新一次（编码等属性在 FileLoaded 后才陆续就绪；仅 MPV 引擎需要）
             if mpv.is_some()
                 && !casting
@@ -3436,6 +3591,49 @@ pub(crate) fn progress_time_pos(screen: Rect, fullscreen: bool, bar_top: f32) ->
     Pos2::new(track.left(), progress_bar_cy(bar_top) + 17.0)
 }
 
+/// 进度条下载速率标签位置（v0.3.48：进度条右下方，右对齐轨道右缘，与时间标签同一行）。
+pub(crate) fn progress_speed_pos(screen: Rect, fullscreen: bool, bar_top: f32) -> Pos2 {
+    let track = progress_track_rect(screen, fullscreen, bar_top);
+    Pos2::new(track.right(), progress_time_pos(screen, fullscreen, bar_top).y)
+}
+
+/// v0.3.48：进度条右下方的下载速率文本（`Some("↓ 6.1 MB/s")`；`None` = 不显示）。
+/// - 未起播（解析中 / 加载中 / 失败）不显示
+/// - 投屏直连（电视自己拉片源，没有本机下载）不显示；老设备兼容中继显示本机转出速率
+/// - 本机播放仅 http(s) 地址显示（本地文件没有「下载」可言）
+/// - 来源量不到速率（`known == false`）不显示；低于 100 B/s 视作空闲显示 `0 KB/s`
+pub(crate) fn speed_label(
+    status: PlayStatus,
+    casting: bool,
+    has_relay: bool,
+    url: &str,
+    known: bool,
+    speed_bps: f64,
+) -> Option<String> {
+    if !matches!(status, PlayStatus::Playing) {
+        return None;
+    }
+    if casting {
+        if !has_relay {
+            return None;
+        }
+    } else {
+        let u = url.trim().to_ascii_lowercase();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return None;
+        }
+    }
+    if !known {
+        return None;
+    }
+    let bps = if speed_bps.is_finite() && speed_bps >= 100.0 {
+        speed_bps
+    } else {
+        0.0
+    };
+    Some(format!("↓ {}", crate::components::fmt_speed(bps)))
+}
+
 /// 进度条目标时间气泡（`cy` = 进度条中心线，`px` = 预览位置对应的 x）。
 /// 64×24 小浮层，中心在预览位置上方 `cy - 25`（浮在控制条上方的画面区），
 /// 水平方向夹在轨道两端各内缩 32px 内；轨道过窄（< 64px）时居中。
@@ -4474,6 +4672,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         dur: f64,
         /// v0.3.25：已缓冲 / 已预缓到的绝对位置（秒），进度条浅色缓冲条
         buf_end: f64,
+        /// v0.3.48：进度条右下方下载速率文本（None = 不显示）
+        speed_text: Option<String>,
         paused: bool,
         btn_focus: bool,
         btn_idx: usize,
@@ -4535,6 +4735,20 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         let mark = skip_mark_key(p)
             .and_then(|k| app.native.skip_marks.get(&k).copied())
             .unwrap_or_default();
+        // v0.3.48：进度条右下方的下载速率（本机 http(s) 播放 / 老设备兼容投屏本机转出）
+        let surl = if p.resolved.trim().is_empty() {
+            p.raw_url.as_str()
+        } else {
+            p.resolved.as_str()
+        };
+        let speed_text = speed_label(
+            p.status,
+            cast_name.is_some(),
+            relay_status.is_some(),
+            surl,
+            p.speed.known(),
+            p.speed.bps(),
+        );
         Snap {
             kind: p.kind,
             title: p.title.clone(),
@@ -4550,6 +4764,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             time: p.time,
             dur: p.dur,
             buf_end: p.buf_end,
+            speed_text,
             paused: p.paused,
             btn_focus: p.btn_focus,
             btn_idx: p.btn_idx,
@@ -5200,6 +5415,19 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                     egui::FontId::proportional(if fullscreen { 13.0 } else { 12.5 }),
                     pal.dim,
                 );
+                // v0.3.48：下载速率显示在进度条右下方（右对齐轨道右缘，与时间标签同一行）；
+                // 轨道过窄（窗口很窄）时让位给时间标签，不画以免两者挤在一起
+                if let Some(slabel) = &snap.speed_text {
+                    if track.width() >= 280.0 {
+                        p.text(
+                            progress_speed_pos(screen, fullscreen, bar_top),
+                            egui::Align2::RIGHT_CENTER,
+                            slabel,
+                            egui::FontId::proportional(if fullscreen { 13.0 } else { 12.5 }),
+                            pal.dim,
+                        );
+                    }
+                }
             }
 
             // 视频信息卡片已改由独立浮窗显示（v0.3.21，见上方 sync_info_card）：egui 层不再绘制
@@ -7130,6 +7358,124 @@ mod tests {
             assert!(row_cy + bh / 2.0 <= sc.bottom() + 0.01);
             assert!(row_cy - bh / 2.0 >= bar_top);
         }
+    }
+
+    #[test]
+    fn speed_label_sits_right_below_progress_bar_on_time_row() {
+        // v0.3.48：下载速率在进度条右下方，右对齐轨道右缘，与时间标签同一行，同样不碰按钮行
+        for &(fs, bar_h) in &[(false, BAR_H_WIN), (true, BAR_H_FS)] {
+            let sc = screen();
+            let bar_top = sc.bottom() - bar_h;
+            let track = progress_track_rect(sc, fs, bar_top);
+            let tpos = progress_time_pos(sc, fs, bar_top);
+            let spos = progress_speed_pos(sc, fs, bar_top);
+            assert!((spos.x - track.right()).abs() < 0.01, "fs={} 速率标签右对齐进度条右缘", fs);
+            assert!((spos.y - tpos.y).abs() < 0.01, "fs={} 速率与时间同一行", fs);
+            assert!(spos.y > track.center().y && spos.y < sc.bottom());
+            let bh = if fs { 34.0 } else { 42.0 };
+            let row_cy = if fs { bar_top + BAR_ROW_FS } else { bar_top + BAR_ROW_WIN };
+            let btn_top = row_cy - bh / 2.0;
+            assert!(spos.y + 6.5 <= btn_top + 0.01, "fs={} 速率行不与按钮行重叠", fs);
+            // 常规窗口宽度下时间标签与速率标签左右分开不重叠（时间约 130px、速率约 90px）
+            assert!(track.width() >= 280.0, "fs={} 轨道宽 {}", fs, track.width());
+        }
+    }
+
+    #[test]
+    fn speed_label_is_friendly_and_context_aware() {
+        let http = "https://example.com/a.m3u8";
+        // 正常播放：带 ↓ 前缀 + 友好单位（B/s / KB/s / MB/s / GB/s，自适应）
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, 6_100_000.0).as_deref(),
+            Some("↓ 6.1 MB/s")
+        );
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, 1_250.0).as_deref(),
+            Some("↓ 1.2 KB/s")
+        );
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, 512_000.0).as_deref(),
+            Some("↓ 512 KB/s")
+        );
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, 1_250_000_000.0).as_deref(),
+            Some("↓ 1.25 GB/s")
+        );
+        // 空闲 / 极小值 / 非法值：统一显示 0 KB/s
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, 0.0).as_deref(),
+            Some("↓ 0 KB/s")
+        );
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, 60.0).as_deref(),
+            Some("↓ 0 KB/s")
+        );
+        assert_eq!(
+            speed_label(PlayStatus::Playing, false, false, http, true, f64::NAN).as_deref(),
+            Some("↓ 0 KB/s")
+        );
+        // 量不到速率不显示
+        assert_eq!(speed_label(PlayStatus::Playing, false, false, http, false, 6_100_000.0), None);
+        // 未起播不显示
+        for st in [PlayStatus::Resolving, PlayStatus::Starting, PlayStatus::Failed] {
+            assert_eq!(speed_label(st, false, false, http, true, 6_100_000.0), None, "{:?}", st);
+        }
+        // 本地文件没有下载速率
+        assert_eq!(speed_label(PlayStatus::Playing, false, false, r"D:\movie.mp4", true, 6_100_000.0), None);
+        assert_eq!(speed_label(PlayStatus::Playing, false, false, "file:///C:/a.mp4", true, 6_100_000.0), None);
+        // 投屏直连（无本机中继）不显示；老设备兼容中继显示本机转出速率
+        assert_eq!(speed_label(PlayStatus::Playing, true, false, http, true, 6_100_000.0), None);
+        assert_eq!(
+            speed_label(PlayStatus::Playing, true, true, "", true, 2_500_000.0).as_deref(),
+            Some("↓ 2.5 MB/s")
+        );
+    }
+
+    #[test]
+    fn rate_tracker_averages_window_and_measures_totals() {
+        // 初始未知
+        let mut rt = RateTracker::default();
+        assert!(!rt.known() && rt.bps() == 0.0);
+        let t0 = Instant::now();
+        // 第一个样本直接采用（立刻有读数）
+        rt.sample(1_000_000.0, t0);
+        assert!(rt.known());
+        assert!((rt.bps() - 1_000_000.0).abs() < 1e-6);
+        // 降到 0 后随 1.5 秒窗口滑动衰减：有读数但已低于原值
+        rt.sample(0.0, t0 + Duration::from_millis(300));
+        rt.sample(0.0, t0 + Duration::from_millis(600));
+        assert!(rt.bps() < 1_000_000.0 && rt.bps() > 100_000.0, "bps={}", rt.bps());
+        // 持续 0 样本：窗口滑过最后一段有速率的时段后干净归零（不出现负值 / 长尾假速率）
+        let mut t = t0 + Duration::from_millis(600);
+        for _ in 0..8 {
+            t += Duration::from_millis(300);
+            rt.sample(0.0, t);
+        }
+        assert_eq!(rt.bps(), 0.0, "空闲超过 1.5 秒后应归零");
+        // 非法样本按 0 处理
+        rt.sample(f64::NAN, t + Duration::from_millis(120));
+        assert_eq!(rt.bps(), 0.0);
+        // 累计量：首次只记基线；第二次按增量 ÷ 时间差得到速率
+        let mut cum = RateTracker::default();
+        cum.sample_total(0.0, t0);
+        assert!(cum.known() && cum.bps() == 0.0);
+        cum.sample_total(2_000_000.0, t0 + Duration::from_secs(1));
+        assert!((cum.bps() - 2_000_000.0).abs() < 1e-3, "bps={}", cum.bps());
+        // 停止增长：随窗口滑动衰减，约 1.5 秒后归零
+        cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1200));
+        cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1500));
+        cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1800));
+        assert!(cum.bps() > 0.0 && cum.bps() < 2_000_000.0, "bps={}", cum.bps());
+        for i in 2..8 {
+            cum.sample_total(2_000_000.0, t0 + Duration::from_millis(1800 + i * 300));
+        }
+        assert_eq!(cum.bps(), 0.0);
+        // 累计量回退（新会话 / 重新转码）：清零重算
+        cum.sample_total(100.0, t0 + Duration::from_millis(4200));
+        assert_eq!(cum.bps(), 0.0);
+        // 间隔过短（< 50ms）忽略，不产生尖峰
+        cum.sample_total(1_000_000.0, t0 + Duration::from_millis(4220));
+        assert_eq!(cum.bps(), 0.0);
     }
 
     #[test]

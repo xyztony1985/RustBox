@@ -64,13 +64,24 @@
     } catch (e) { return 0; }
   }
 
+  // 下载速率估算（v0.3.48）：HLS 用 hls.js 的带宽估计（bit/s → 字节/秒）；其他情况量不到返回 null
+  function speedBps() {
+    try {
+      if (hls && isFinite(hls.bandwidthEstimate) && hls.bandwidthEstimate > 0) {
+        return hls.bandwidthEstimate / 8;
+      }
+    } catch (e) {}
+    return null;
+  }
+
   function postTime() {
     if (!cur) return;
     post({
       e: 'time',
       t: v.currentTime || 0,
       d: isFinite(v.duration) && v.duration > 0 ? v.duration : 0,
-      b: bufferedEnd()
+      b: bufferedEnd(),
+      s: speedBps()
     });
   }
 

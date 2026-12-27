@@ -1862,6 +1862,10 @@ impl App {
                 self.toast(format!("本机转码出错：{}", st.err));
             }
             if active && self.cast.compat {
+                // v0.3.48：老设备兼容中继的转出字节增量 → 进度条右下方的下载速率（本机边下边转的速率）
+                if let Some(p) = self.player.as_mut() {
+                    p.speed.sample_total(st.produced as f64, now);
+                }
                 if let Some(sw) = self.cast.switch.as_ref() {
                     // v0.3.29 平滑切换准备 / 下发期间：电视仍在播旧中继；界面停在目标位置，
                     // 缓冲条显示待命中继已预转到的位置（准备阶段至少到目标位置）
