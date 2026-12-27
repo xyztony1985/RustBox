@@ -189,6 +189,10 @@ pub enum Msg {
     },
     /// 投屏：停止指令的结果
     CastStopped { seq: u64, res: Result<(), String> },
+    /// 投屏（v0.3.42）：状态轮询结果（播放状态 / 进度 / 音量）；`ctl_seq` 用于丢弃动作前发起的过期回包
+    CastStatus { seq: u64, ctl_seq: u64, res: Result<crate::dlna::RemoteStatus, String> },
+    /// 投屏（v0.3.42）：暂停 / 继续 / 拖动 / 音量 / 静音指令结果
+    CastCtlDone { seq: u64, label: &'static str, res: Result<(), String> },
     /// 可选组件（v0.3.41）：后台 SHA-256 校验完成
     CompVerified { id: crate::components::CompId, res: Result<bool, String> },
 }
@@ -303,6 +307,46 @@ impl CastSwitch {
     }
 }
 
+/// 投屏中电视回报的远程状态（v0.3.42）：投屏面板状态行 / 进度 / 播放控制用。
+#[derive(Clone, Debug, Default)]
+pub struct CastRemote {
+    /// `PLAYING` / `PAUSED_PLAYBACK` / `STOPPED` / `TRANSITIONING` / `NO_MEDIA_PRESENT`（空 = 尚未轮询到）
+    pub state: String,
+    /// 最近一次轮询到的位置（毫秒，相对 TV 本次媒体时间轴）
+    pub position_ms: i64,
+    /// 最近一次轮询到的媒体时长（毫秒；0 = 未知 / 直播）
+    pub duration_ms: i64,
+    /// 最近一次轮询结果的时刻（播放中据此平滑推进界面进度）
+    pub at: Option<Instant>,
+    pub volume: Option<u8>,
+    pub muted: Option<bool>,
+    pub updated_at: Option<Instant>,
+}
+
+impl CastRemote {
+    /// 播放中按经过的毫秒数向前推进（暂停 / 停止 / 未知状态不推进）。
+    pub fn position_with_elapsed(&self, elapsed_ms: i64) -> i64 {
+        let base = self.position_ms.max(0);
+        if self.state == "PLAYING" && elapsed_ms > 0 {
+            base.saturating_add(elapsed_ms)
+        } else {
+            base
+        }
+    }
+
+    pub fn position_at(&self, now: Instant) -> i64 {
+        let el = self
+            .at
+            .map(|t| now.saturating_duration_since(t).as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        self.position_with_elapsed(el)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self.state.as_str(), "PAUSED_PLAYBACK" | "PAUSED_RECORDING")
+    }
+}
+
 /// 投屏面板状态（v0.3.2）。
 #[derive(Default)]
 pub struct CastState {
@@ -357,6 +401,14 @@ pub struct CastState {
     pub switch_seq: u64,
     /// 当前中继开始向电视提供服务的时刻（v0.3.29：无连接防火墙提示从这时起算，不含新中继预热耗时）
     pub relay_serve_t0: Option<std::time::Instant>,
+    /// v0.3.42：电视远程状态（仅投屏面板打开时轮询）
+    pub remote: CastRemote,
+    /// v0.3.42：状态轮询代号 / 在途标记 / 上次发起时刻
+    pub status_seq: u64,
+    pub status_inflight: bool,
+    pub last_poll_at: Option<Instant>,
+    /// v0.3.42：控制指令代号（动作完成后强制刷新一次；动作前发起的轮询回包作废）
+    pub ctl_seq: u64,
 }
 
 #[derive(Clone)]
@@ -1606,6 +1658,10 @@ impl App {
     pub fn cast_open(&mut self) {
         self.cast.open = true;
         self.cast.err.clear();
+        // v0.3.42：投屏中打开面板：立刻刷新一次电视状态（不沿用关闭前的状态）
+        if self.cast.active.is_some() {
+            self.cast.last_poll_at = None;
+        }
         if self.cast.devices.is_empty() && !self.cast.scanning {
             self.cast_scan();
         } else {
@@ -1621,6 +1677,9 @@ impl App {
     pub fn cast_close(&mut self) {
         self.cast.open = false;
         self.cast.err.clear();
+        // v0.3.42：面板关闭后停止状态轮询，作废在途轮询回包
+        self.cast.status_seq = self.cast.status_seq.wrapping_add(1);
+        self.cast.status_inflight = false;
         // 投屏面板内联下载：关闭面板即取消，别让后台继续占带宽（临时文件由下载线程清理）
         if self.cast_inline_dl {
             self.cast_inline_dl = false;
@@ -1694,6 +1753,15 @@ impl App {
         }
     }
 
+    /// v0.3.42：清空电视远程状态并作废在途的状态轮询 / 控制指令（换设备 / 断开时调用）。
+    fn reset_cast_remote(&mut self) {
+        self.cast.remote = CastRemote::default();
+        self.cast.status_seq = self.cast.status_seq.wrapping_add(1);
+        self.cast.status_inflight = false;
+        self.cast.last_poll_at = None;
+        self.cast.ctl_seq = self.cast.ctl_seq.wrapping_add(1);
+    }
+
     /// 换代投屏目标前停掉旧中继，并清空本机转码会话状态（新目标从零开始）。
     fn reset_cast_session(&mut self) {
         self.cancel_cast_switch();
@@ -1706,6 +1774,7 @@ impl App {
         self.cast.pos_t0 = None;
         self.cast.relay_client = false;
         self.cast.relay_serve_t0 = None;
+        self.reset_cast_remote();
     }
 
     /// 后台启动本机转码中继（老设备兼容）：`ffmpeg -i` 探测片源最长 6 秒、扫描大 HLS 列表也要数秒，
@@ -1862,6 +1931,189 @@ impl App {
         if alive || self.cast.resume_at.is_some() || self.cast.busy || active || self.cast.switch.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
+    }
+
+    /// v0.3.42：投屏面板打开且正在投屏时，定时轮询电视的播放状态 / 进度 / 音量（约 1 秒一次）。
+    /// 关闭面板即停止轮询；同一时刻最多一个在途请求。结果经 `Msg::CastStatus` 回传。
+    pub fn poll_cast_remote(&mut self, ctx: &egui::Context) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        if !self.cast.open {
+            return;
+        }
+        // 面板打开期间保持定时重绘（播放中进度条平滑推进、暂停 / 状态变化及时刷新）
+        ctx.request_repaint_after(Duration::from_millis(250));
+        if self.cast.status_inflight {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .cast
+            .last_poll_at
+            .map(|t| now.duration_since(t) < Duration::from_millis(900))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.cast.last_poll_at = Some(now);
+        self.cast.status_seq = self.cast.status_seq.wrapping_add(1);
+        let seq = self.cast.status_seq;
+        let ctl_seq = self.cast.ctl_seq;
+        self.cast.status_inflight = true;
+        let want_vol = dev.has_rendering_control();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cast-status".into())
+            .spawn(move || {
+                let res = crate::dlna::query_status(&dev, want_vol);
+                let _ = tx.send(Msg::CastStatus { seq, ctl_seq, res });
+            });
+        if spawned.is_err() {
+            self.cast.status_inflight = false;
+        }
+    }
+
+    /// v0.3.42：投屏控制指令（暂停 / 继续 / 拖动 / 音量 / 静音）放后台线程发送，不阻塞界面；
+    /// 每次指令递增 `ctl_seq`，动作发出前已在途的状态轮询回包会被丢弃，避免旧状态覆盖界面。
+    fn spawn_cast_ctl<F>(&mut self, label: &'static str, dev: CastDevice, f: F)
+    where
+        F: FnOnce(&CastDevice) -> Result<(), String> + Send + 'static,
+    {
+        self.cast.ctl_seq = self.cast.ctl_seq.wrapping_add(1);
+        let seq = self.cast.ctl_seq;
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-ctl".into())
+            .spawn(move || {
+                let res = f(&dev);
+                let _ = tx.send(Msg::CastCtlDone { seq, label, res });
+            });
+    }
+
+    /// 投屏中可拖动 / 控制的媒体总时长（毫秒；0 = 直播或未知）。
+    pub(crate) fn cast_control_duration_ms(&self) -> i64 {
+        if self.cast.compat {
+            if let Some(r) = self.cast.relay.as_ref() {
+                let d = r.status().dur_ms;
+                if d > 0 {
+                    return d;
+                }
+            }
+            if let Some(p) = self.player.as_ref() {
+                if p.dur.is_finite() && p.dur > 0.0 {
+                    return (p.dur * 1000.0).round() as i64;
+                }
+            }
+            return self.cast.remote.duration_ms.max(0);
+        }
+        self.cast.remote.duration_ms.max(0)
+    }
+
+    /// 投屏中切换「暂停 / 继续」（v0.3.42）：暂停时冻结界面位置与本地续播估算，恢复时重新计时。
+    pub fn cast_toggle_pause(&mut self) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        if self.cast.busy {
+            return;
+        }
+        let now = Instant::now();
+        let paused = self.cast.remote.is_paused();
+        let stopped = matches!(self.cast.remote.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
+        let to_pause = !paused && !stopped;
+        let label = if to_pause {
+            "暂停"
+        } else if stopped {
+            "播放"
+        } else {
+            "继续"
+        };
+        let source_ms = if self.cast.compat {
+            (self.cast_watch_pos() * 1000.0).round().max(0.0) as i64
+        } else {
+            self.cast.remote.position_at(now).max(0)
+        };
+        if !self.cast.compat {
+            self.cast.remote.position_ms = source_ms;
+            self.cast.remote.at = Some(now);
+        }
+        self.cast.remote.state = if to_pause { "PAUSED_PLAYBACK" } else { "PLAYING" }.to_string();
+        if self.cast.compat && self.cast.relay.is_some() {
+            self.cast.pos_base_ms = source_ms;
+            self.cast.pos_t0 = if to_pause { None } else { Some(now) };
+        }
+        if to_pause {
+            self.spawn_cast_ctl(label, dev, |d| crate::dlna::pause(d));
+        } else {
+            self.spawn_cast_ctl(label, dev, |d| crate::dlna::resume(d));
+        }
+    }
+
+    /// 投屏中让电视按相对时间跳转（毫秒）：老设备兼容重建 / 平滑切换中继；普通投屏发 DLNA Seek。
+    pub fn cast_seek_ms(&mut self, target_ms: i64) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        let dur = self.cast_control_duration_ms();
+        let target = if dur > 0 {
+            target_ms.clamp(0, (dur - 1000).max(0))
+        } else {
+            target_ms.max(0)
+        };
+        if self.cast.compat && self.cast.relay.is_some() {
+            if let Some(p) = self.player.as_mut() {
+                p.time = target as f64 / 1000.0;
+            }
+            if self.cast_seek(target as f64 / 1000.0) {
+                // 重建 / 切换中继后会重新 SetAVTransportURI + Play，电视从新位置开始播放
+                self.cast.remote.state = "PLAYING".to_string();
+                self.cast.remote.at = Some(Instant::now());
+                return;
+            }
+        }
+        if self.cast.busy {
+            return;
+        }
+        self.cast.remote.position_ms = target;
+        self.cast.remote.at = Some(Instant::now());
+        self.spawn_cast_ctl("跳转进度", dev, move |d| crate::dlna::seek(d, target));
+    }
+
+    /// 投屏中快进 / 后退 `delta_ms` 毫秒（面板 ±10 秒按钮）。
+    pub fn cast_skip_ms(&mut self, delta_ms: i64) {
+        if self.cast.active.is_none() || self.cast.busy {
+            return;
+        }
+        let dur = self.cast_control_duration_ms();
+        if dur <= 0 {
+            return;
+        }
+        let cur = if self.cast.compat {
+            (self.cast_watch_pos() * 1000.0).round().max(0.0) as i64
+        } else {
+            self.cast.remote.position_at(Instant::now()).max(0)
+        };
+        let target = (cur.saturating_add(delta_ms)).clamp(0, (dur - 1000).max(0));
+        self.cast_seek_ms(target);
+    }
+
+    /// 投屏中调整音量（0–100，v0.3.42）：乐观更新界面，后台发 RenderingControl SetVolume。
+    pub fn cast_set_volume(&mut self, vol: u8) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        if !dev.has_rendering_control() {
+            return;
+        }
+        let v = vol.min(100);
+        self.cast.remote.volume = Some(v);
+        self.spawn_cast_ctl("调整音量", dev, move |d| crate::dlna::set_volume(d, v));
+    }
+
+    /// 投屏中切换静音（v0.3.42）。
+    pub fn cast_toggle_mute(&mut self) {
+        let Some(dev) = self.cast.active.clone() else { return };
+        if !dev.has_rendering_control() {
+            self.toast("该设备不支持音量控制");
+            return;
+        }
+        let muted = !self.cast.remote.muted.unwrap_or(false);
+        self.cast.remote.muted = Some(muted);
+        let label = if muted { "静音" } else { "取消静音" };
+        self.spawn_cast_ctl(label, dev, move |d| crate::dlna::set_mute(d, muted));
     }
 
     /// 老设备兼容「平滑切换」（v0.3.29）：保留当前旧中继继续给电视供流，后台启动新中继并预热；
@@ -2431,6 +2683,7 @@ impl App {
         let seq = self.cast.req_seq;
         self.cast.busy = false;
         self.cast.err.clear();
+        self.reset_cast_remote();
         let tx = self.tx.clone();
         let _ = std::thread::Builder::new()
             .name("cast-stop".into())
@@ -2527,6 +2780,7 @@ impl App {
         self.cast.resume_failed = false;
         self.cast.scan_seq = self.cast.scan_seq.wrapping_add(1);
         self.cast.req_seq = self.cast.req_seq.wrapping_add(1);
+        self.reset_cast_remote();
         if let Some(dev) = self.cast.active.take() {
             let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
                 let _ = crate::dlna::stop(&dev);
@@ -2763,6 +3017,7 @@ impl App {
                             self.cast.active = Some(dev.clone());
                             self.cast.err.clear();
                             self.cast.open = false;
+                            self.reset_cast_remote();
                             // 电视接管播放：本机停掉本地播放，界面切到「投屏中」提示
                             if let Some(m) = &self.mpv {
                                 m.stop();
@@ -3013,6 +3268,51 @@ impl App {
                         crate::castrelay::dbg_log(&format!("next_prefetch relay_err ep={} err={}", ep_idx, e));
                     }
                 }
+            }
+            Msg::CastStatus { seq, ctl_seq, res } => {
+                if seq != self.cast.status_seq {
+                    return;
+                }
+                self.cast.status_inflight = false;
+                if ctl_seq != self.cast.ctl_seq {
+                    // 这次轮询在最近一次控制动作之前发出：结果可能已是旧状态，作废并立刻重新轮询
+                    self.cast.last_poll_at = None;
+                    ctx.request_repaint();
+                    return;
+                }
+                if let Ok(st) = res {
+                    let now = Instant::now();
+                    let r = &mut self.cast.remote;
+                    r.state = st.state;
+                    r.position_ms = st.position_ms.max(0);
+                    r.duration_ms = st.duration_ms.max(0);
+                    r.at = Some(now);
+                    r.updated_at = Some(now);
+                    if let Some(v) = st.volume {
+                        r.volume = Some(v);
+                    }
+                    if let Some(m) = st.muted {
+                        r.muted = Some(m);
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Msg::CastCtlDone { seq, label, res } => {
+                if seq != self.cast.ctl_seq {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        // 动作成功后立刻轮询一次，确认电视真实状态 / 音量
+                        self.cast.last_poll_at = None;
+                    }
+                    Err(e) => {
+                        self.toast(format!("{}失败：{}", label, e));
+                        // 失败：马上重新轮询，用电视真实状态覆盖乐观更新
+                        self.cast.last_poll_at = None;
+                    }
+                }
+                ctx.request_repaint();
             }
             Msg::CastStopped { seq, res } => {
                 if seq == self.cast.req_seq {
@@ -4169,6 +4469,8 @@ impl eframe::App for App {
 
         player::poll_player(self);
         self.poll_cast_relay(ctx);
+        // v0.3.42：投屏面板打开时轮询电视远程状态（播放状态 / 进度 / 音量）
+        self.poll_cast_remote(ctx);
         // 可选组件（v0.3.41）：每帧收尾已完成 / 失败 / 取消的下载线程（完成时自动刷新已就绪状态并提示）
         let comp_evs = self.comp.poll();
         if !comp_evs.is_empty() {
@@ -4345,6 +4647,8 @@ mod tests {
             location: "http://192.168.3.10:9197/dmr".into(),
             control_url: ctl.into(),
             service: String::new(),
+            rc_control_url: String::new(),
+            rc_service: String::new(),
             udn: udn.into(),
         }
     }
@@ -4678,5 +4982,29 @@ mod tests {
         // 旧版 / 空文件缺少 items 字段时按空列表处理
         let empty: SavedSources = serde_json::from_str("{}").unwrap();
         assert!(empty.items.is_empty());
+    }
+
+    #[test]
+    fn cast_remote_position_interpolates_only_while_playing() {
+        let now = Instant::now();
+        let mut r = CastRemote {
+            state: "PLAYING".into(),
+            position_ms: 10_000,
+            at: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(r.position_with_elapsed(1500), 11_500);
+        assert_eq!(r.position_with_elapsed(0), 10_000);
+        // 负数 / 缺时刻不倒退、不前进
+        assert_eq!(r.position_with_elapsed(-500), 10_000);
+        assert_eq!(CastRemote::default().position_with_elapsed(999), 0);
+        assert!((r.position_at(now + Duration::from_millis(400)) - 10_400).abs() <= 20);
+        // 暂停 / 停止 / 过渡 / 未知状态：进度停住（界面用最近一次轮询值）
+        for st in ["PAUSED_PLAYBACK", "STOPPED", "TRANSITIONING", "NO_MEDIA_PRESENT", ""] {
+            r.state = st.to_string();
+            assert_eq!(r.position_with_elapsed(5000), 10_000, "{st}");
+        }
+        assert!(CastRemote { state: "PAUSED_PLAYBACK".into(), ..Default::default() }.is_paused());
+        assert!(!CastRemote { state: "PLAYING".into(), ..Default::default() }.is_paused());
     }
 }

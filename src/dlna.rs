@@ -26,8 +26,19 @@ pub struct CastDevice {
     pub control_url: String,
     /// AVTransport 服务类型（SOAPACTION 用）
     pub service: String,
+    /// RenderingControl 服务的控制 URL（音量 / 静音，v0.3.42；设备未提供时为空）
+    pub rc_control_url: String,
+    /// RenderingControl 服务类型（SOAPACTION 用；设备未提供时为空）
+    pub rc_service: String,
     /// 设备唯一标识
     pub udn: String,
+}
+
+impl CastDevice {
+    /// 设备是否提供 RenderingControl（音量 / 静音控制）；不少盒子只做 AVTransport。
+    pub fn has_rendering_control(&self) -> bool {
+        !self.rc_control_url.trim().is_empty()
+    }
 }
 
 // ───────────────────────────── SSDP 发现 ─────────────────────────────
@@ -303,20 +314,33 @@ pub fn parse_device_desc(xml: &str, location: &str) -> Option<CastDevice> {
         .unwrap_or_default();
     let udn = first_tag(xml, "UDN").map(|s| s.trim().to_string()).unwrap_or_default();
     let re = regex::Regex::new(r"(?is)<service\b[^>]*>(.*?)</service\s*>").ok()?;
-    let mut found: Option<(String, String)> = None;
+    let mut avt: Option<(String, String)> = None;
+    let mut rc: Option<(String, String)> = None;
     for cap in re.captures_iter(xml) {
         let block = &cap[1];
         let st = first_tag(block, "serviceType").unwrap_or_default();
-        if !st.contains("AVTransport") {
+        let is_avt = st.contains("AVTransport");
+        let is_rc = st.contains("RenderingControl");
+        if (!is_avt && !is_rc) || (is_avt && avt.is_some()) || (is_rc && rc.is_some()) {
             continue;
         }
         let cu = first_tag(block, "controlURL").unwrap_or_default();
         if let Some(abs) = resolve_url(location, &cu) {
-            found = Some((st.trim().to_string(), abs));
-            break;
+            let pair = (st.trim().to_string(), abs);
+            if is_avt {
+                avt = Some(pair);
+            } else {
+                rc = Some(pair);
+            }
         }
     }
-    let (service, control_url) = found?;
+    let (service, control_url) = avt?;
+    let (rc_service, rc_control_url) = rc.unwrap_or_default();
+    let rc_service = if rc_service.is_empty() && !rc_control_url.is_empty() {
+        "urn:schemas-upnp-org:service:RenderingControl:1".to_string()
+    } else {
+        rc_service
+    };
     Some(CastDevice {
         name,
         model,
@@ -328,6 +352,8 @@ pub fn parse_device_desc(xml: &str, location: &str) -> Option<CastDevice> {
         } else {
             service
         },
+        rc_control_url,
+        rc_service,
         udn,
     })
 }
@@ -500,7 +526,19 @@ fn esc(s: &str) -> String {
 }
 
 fn soap_action(dev: &CastDevice, action: &str, args: &str) -> Result<String, String> {
-    let svc = esc(&dev.service);
+    soap_call(&dev.control_url, &dev.service, action, args)
+}
+
+/// 调用 RenderingControl（音量 / 静音）。设备未提供该服务时直接报错，不发请求。
+fn rc_action(dev: &CastDevice, action: &str, args: &str) -> Result<String, String> {
+    if !dev.has_rendering_control() {
+        return Err("该设备不支持音量控制".to_string());
+    }
+    soap_call(&dev.rc_control_url, &dev.rc_service, action, args)
+}
+
+fn soap_call(control_url: &str, service: &str, action: &str, args: &str) -> Result<String, String> {
+    let svc = esc(service);
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
          <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
@@ -511,9 +549,9 @@ fn soap_action(dev: &CastDevice, action: &str, args: &str) -> Result<String, Str
     );
     let hdrs = [
         ("Content-Type", "text/xml; charset=\"utf-8\"".to_string()),
-        ("SOAPACTION", format!("\"{}#{}\"", dev.service, action)),
+        ("SOAPACTION", format!("\"{}#{}\"", service, action)),
     ];
-    let (status, resp) = http_request(&dev.control_url, "POST", &hdrs, &body)?;
+    let (status, resp) = http_request(control_url, "POST", &hdrs, &body)?;
     if (200..300).contains(&status) {
         Ok(resp)
     } else {
@@ -559,14 +597,80 @@ pub fn didl_meta(title: &str, url: &str) -> String {
     )
 }
 
-/// 查询设备当前传输状态（`STOPPED` / `PLAYING` / `TRANSITIONING` / `NO_MEDIA_PRESENT` …），失败返回空串。
-fn transport_state(dev: &CastDevice) -> String {
-    match soap_action(dev, "GetTransportInfo", "<InstanceID>0</InstanceID>") {
-        Ok(resp) => first_tag(&resp, "CurrentTransportState")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default(),
-        Err(_) => String::new(),
+/// 毫秒 → `HH:MM:SS`（DLNA Seek 的 REL_TIME / ABS_TIME 目标格式）。
+pub(crate) fn fmt_hms(ms: i64) -> String {
+    let total = (ms.max(0) / 1000) as u64;
+    format!("{:02}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
+}
+
+/// 解析 `HH:MM:SS` / `MM:SS`（可带小数秒）为毫秒；空串 / `NOT_IMPLEMENTED` / 非法值返回 None。
+pub(crate) fn parse_hms(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("NOT_IMPLEMENTED") {
+        return None;
     }
+    let parts: Vec<&str> = s.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let mut total = 0f64;
+    for (i, part) in parts.iter().enumerate() {
+        let v: f64 = part.trim().parse().ok()?;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        total += v * 60f64.powi((parts.len() - 1 - i) as i32);
+    }
+    Some((total * 1000.0).round() as i64)
+}
+
+fn tag_trim(resp: &str, tag: &str) -> String {
+    first_tag(resp, tag)
+        .map(|s| html_escape::decode_html_entities(s.trim()).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 查询设备当前传输状态（`STOPPED` / `PLAYING` / `PAUSED_PLAYBACK` / `TRANSITIONING` / `NO_MEDIA_PRESENT` …）。
+fn get_transport_state(dev: &CastDevice) -> Result<String, String> {
+    let resp = soap_action(dev, "GetTransportInfo", "<InstanceID>0</InstanceID>")?;
+    let st = tag_trim(&resp, "CurrentTransportState");
+    if st.is_empty() {
+        Err("设备未返回播放状态".to_string())
+    } else {
+        Ok(st)
+    }
+}
+
+/// 查询设备当前传输状态，失败返回空串。
+fn transport_state(dev: &CastDevice) -> String {
+    get_transport_state(dev).unwrap_or_default()
+}
+
+/// 查询 TV 报告的播放位置与媒体时长（毫秒，相对设备本次播放的媒体时间轴；未知为 0）。
+fn get_position_info(dev: &CastDevice) -> Result<(i64, i64), String> {
+    let resp = soap_action(dev, "GetPositionInfo", "<InstanceID>0</InstanceID>")?;
+    let pos = parse_hms(&tag_trim(&resp, "RelTime")).unwrap_or(0).max(0);
+    let dur = parse_hms(&tag_trim(&resp, "TrackDuration")).unwrap_or(0).max(0);
+    Ok((pos, dur))
+}
+
+/// 发送 `Play`（701 / 705 等「状态未就绪」类错误稍等重试）。
+fn send_play(dev: &CastDevice) -> Result<(), String> {
+    let mut last = String::new();
+    for i in 0..3 {
+        match soap_action(dev, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let retryable = e.contains("701") || e.contains("705");
+                last = e;
+                if !retryable {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300 + 250 * i as u64));
+            }
+        }
+    }
+    Err(last)
 }
 
 /// 让设备播放指定地址：Stop → SetAVTransportURI → 等设备脱离 TRANSITIONING → Play（701 等可重试错误重试）。
@@ -602,21 +706,100 @@ pub fn play(dev: &CastDevice, url: &str, title: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(120));
     }
     // 4) Play：701 / 705 等「状态未就绪」类错误稍等重试
-    let mut last = String::new();
-    for i in 0..3 {
-        match soap_action(dev, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                let retryable = e.contains("701") || e.contains("705");
-                last = e;
-                if !retryable {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(300 + 250 * i as u64));
-            }
-        }
+    send_play(dev)
+}
+
+/// 暂停播放（v0.3.42：投屏面板控制）。
+pub fn pause(dev: &CastDevice) -> Result<(), String> {
+    soap_action(dev, "Pause", "<InstanceID>0</InstanceID>").map(|_| ())
+}
+
+/// 继续播放（v0.3.42：暂停后恢复，不改地址；状态未就绪时自动重试）。
+pub fn resume(dev: &CastDevice) -> Result<(), String> {
+    send_play(dev)
+}
+
+/// 让设备按相对时间跳转到 `ms` 毫秒（v0.3.42：普通投屏的进度拖动；是否支持由电视决定）。
+pub fn seek(dev: &CastDevice, ms: i64) -> Result<(), String> {
+    let target = fmt_hms(ms.max(0));
+    let args = format!(
+        "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{}</Target>",
+        target
+    );
+    soap_action(dev, "Seek", &args).map(|_| ())
+}
+
+/// 设置主声道音量（0–100，v0.3.42）。
+pub fn set_volume(dev: &CastDevice, vol: u8) -> Result<(), String> {
+    let v = vol.min(100);
+    let args = format!(
+        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{}</DesiredVolume>",
+        v
+    );
+    rc_action(dev, "SetVolume", &args).map(|_| ())
+}
+
+/// 设置主声道静音开关（v0.3.42）。
+pub fn set_mute(dev: &CastDevice, mute: bool) -> Result<(), String> {
+    let args = format!(
+        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{}</DesiredMute>",
+        if mute { 1 } else { 0 }
+    );
+    rc_action(dev, "SetMute", &args).map(|_| ())
+}
+
+/// 读取主声道音量（0–100）。
+fn get_volume(dev: &CastDevice) -> Result<u8, String> {
+    let resp = rc_action(
+        dev,
+        "GetVolume",
+        "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+    )?;
+    let v: i64 = tag_trim(&resp, "CurrentVolume")
+        .parse()
+        .map_err(|_| "设备未返回音量".to_string())?;
+    Ok(v.clamp(0, 100) as u8)
+}
+
+/// 读取主声道静音开关。
+fn get_mute(dev: &CastDevice) -> Result<bool, String> {
+    let resp = rc_action(
+        dev,
+        "GetMute",
+        "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+    )?;
+    match tag_trim(&resp, "CurrentMute").to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err("设备未返回静音状态".to_string()),
     }
-    Err(last)
+}
+
+/// 投屏中电视回报的播放状态（v0.3.42：投屏面板状态行 / 进度 / 控制按钮）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteStatus {
+    pub state: String,
+    /// TV 报告的播放位置（毫秒，相对其本次媒体时间轴）
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub volume: Option<u8>,
+    pub muted: Option<bool>,
+}
+
+/// 一次轮询查询播放状态 / 进度 / 音量（v0.3.42）。状态查询失败视为设备无响应（Err）；
+/// 进度与音量属于附加信息，单项不支持时忽略。`with_volume=false` 时不访问 RenderingControl。
+pub fn query_status(dev: &CastDevice, with_volume: bool) -> Result<RemoteStatus, String> {
+    let state = get_transport_state(dev)?;
+    let (position_ms, duration_ms) = get_position_info(dev).unwrap_or((0, 0));
+    let volume = if with_volume { get_volume(dev).ok() } else { None };
+    let muted = if with_volume { get_mute(dev).ok() } else { None };
+    Ok(RemoteStatus {
+        state,
+        position_ms,
+        duration_ms,
+        volume,
+        muted,
+    })
 }
 
 /// 让设备停止播放（断开投屏时调用）。
@@ -658,10 +841,43 @@ mod tests {
         assert_eq!(d.name, "客厅电视 & 盒子", "实体应解码");
         assert_eq!(d.model, "TB-1");
         assert_eq!(d.udn, "uuid:1234-5678");
-        assert_eq!(d.service, "urn:schemas-upnp-org:service:AVTransport:1");
         // 相对 controlURL 应基于描述地址所在目录解析
         assert_eq!(d.control_url, "http://192.168.1.20:49152/avt/control");
+        assert_eq!(d.service, "urn:schemas-upnp-org:service:AVTransport:1");
+        // v0.3.42：同一份描述里的 RenderingControl 也一并解析（音量 / 静音）
+        assert_eq!(d.rc_service, "urn:schemas-upnp-org:service:RenderingControl:1");
+        assert_eq!(d.rc_control_url, "http://192.168.1.20:49152/rc/control");
+        assert!(d.has_rendering_control());
         assert_eq!(d.addr, "192.168.1.20:49152");
+    }
+
+    #[test]
+    fn parse_device_desc_without_rendering_control_leaves_rc_empty() {
+        let xml = r#"<root><device><friendlyName>老盒子</friendlyName><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+            <controlURL>/avt</controlURL></service></serviceList></device></root>"#;
+        let d = parse_device_desc(xml, "http://192.168.1.31:9197/dmr").unwrap();
+        assert_eq!(d.control_url, "http://192.168.1.31:9197/avt");
+        assert!(!d.has_rendering_control());
+        assert!(d.rc_control_url.is_empty() && d.rc_service.is_empty());
+    }
+
+    #[test]
+    fn hms_format_parse_roundtrip_and_tolerance() {
+        assert_eq!(fmt_hms(0), "00:00:00");
+        assert_eq!(fmt_hms(610_000), "00:10:10");
+        assert_eq!(fmt_hms(3_725_000), "01:02:05");
+        assert_eq!(fmt_hms(-5), "00:00:00");
+        assert_eq!(parse_hms("00:10:30"), Some(630_000));
+        assert_eq!(parse_hms("1:02:05"), Some(3_725_000));
+        assert_eq!(parse_hms("10:30"), Some(630_000));
+        assert_eq!(parse_hms(" 00:00:01.500 "), Some(1500));
+        assert_eq!(parse_hms("NOT_IMPLEMENTED"), None);
+        assert_eq!(parse_hms(""), None);
+        assert_eq!(parse_hms("abc"), None);
+        assert_eq!(parse_hms("-1:00:00"), None);
+        // 解析再格式化（Seek 目标）保持秒级一致
+        assert_eq!(fmt_hms(parse_hms("00:10:10").unwrap()), "00:10:10");
     }
 
     #[test]
@@ -759,6 +975,9 @@ mod tests {
         assert_eq!(d.service, "urn:schemas-upnp-org:service:AVTransport:1");
         assert_eq!(d.control_url, "http://192.168.3.23:9197/upnp/control/AVTransport1");
         assert_eq!(d.addr, "192.168.3.23:9197");
+        // 三星：RenderingControl 排在 AVTransport 之前，也要按站内绝对路径解析
+        assert_eq!(d.rc_service, "urn:schemas-upnp-org:service:RenderingControl:1");
+        assert_eq!(d.rc_control_url, "http://192.168.3.23:9197/upnp/control/RenderingControl1");
     }
 
     /// 设备响应带 Content-Length 但保持连接不关：应在读满正文后立刻返回，而不是等读超时。

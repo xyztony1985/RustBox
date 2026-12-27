@@ -6,6 +6,28 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.42] - 2026-12-27
+
+### 新增
+
+- **投屏中面板远程遥控（进度 / 暂停继续 / ±10 秒 / 音量 / 静音 / 状态轮询）**：投屏建立后打开投屏面板（点控制栏「投屏中」或按 `C`），原来的设备列表区替换为遥控面板（面板高 254；设备支持音量时多一行音量控制，面板高 296）：
+  - **进度显示与拖动 Seek**：顶部左当前播放位置、右总时长（未知 / 直播显示「直播」）；进度条可点击或拖动到任意位置（按住时显示拖动预览，松开才下发）；普通直投发 AVTransport `Seek`（`REL_TIME`，`HH:MM:SS`）；老设备兼容投屏走本机中继快速切位置（沿用平滑切换，新位置就绪后电视才切过去）。
+  - **暂停 / 继续 / 播放 按钮**：中间主按钮（84×36 强调色填充），文案按电视真实状态切换——播放中显示「暂停」（发 `Pause`）、已暂停显示「继续」（发 `Play`）、已停止 / 无媒体显示「播放」；两侧次按钮「-10秒」「+10秒」（64×36）按当前位置相对快退 / 快进 10 秒（夹在 `[0, 总时长−1 秒]`）；老设备兼容模式下同样可用（暂停冻结界面位置、继续恢复计时）。
+  - **音量与静音**：设备描述 `<serviceList>` 里声明了 `RenderingControl` 服务时显示音量行——左侧「静音 / 取消静音」按钮（80×32，已静音为主按钮强调色样式）+ 音量滑块（点击 / 拖动 0–100，静音时轨道变暗）+ 右侧百分比；分别发 `SetVolume` / `SetMute`；不支持 RenderingControl 的设备不显示该行（面板高 254），也不会发这些请求。
+  - **电视真实状态轮询**：面板打开且投屏中时每约 0.9 秒后台查询一次（同一时刻最多一个在途请求）：`GetTransportInfo`（播放状态）、`GetPositionInfo`（`RelTime` / `TrackDuration`）、`GetVolume` / `GetMute`（仅支持音量的设备）；状态行显示「已投屏到：{设备} · {播放中 / 已暂停 / 缓冲中 / 已停止 / 无媒体}」（播放中 `ok`、已暂停 `accent_soft`、已停止 / 无媒体 `warn`；老设备兼容追加「 · 本机转码」）；位置在 `PLAYING` 时按经过时间平滑推进；指令发出后递增 `ctl_seq`，旧的在途轮询回包丢弃并立即重新查询；失败的指令在顶部 toast 提示「{操作}失败：{原因}」后同样立即重新查询。
+  - **投屏中动作栏精简**：只保留左侧「老设备兼容」芯片与最右「断开投屏」；「重新搜索」仅空闲设备列表时显示。
+  - 面板打开期间保持重绘（约 250ms 一次），关闭面板即停止轮询；换设备 / 断开 / 退出投屏时清空遥控状态并作废在途结果。
+- **DLNA 控制能力扩展（`src/dlna.rs`）**：设备描述解析同时捕获 `RenderingControl` 服务（`CastDevice.rc_control_url` / `rc_service`、`has_rendering_control()`）；通用 `soap_call` / `rc_action`；新增 `pause` / `resume` / `seek(dev, ms)`（`Unit=REL_TIME`，`Target=HH:MM:SS`）/ `set_volume(dev, 0–100)` / `set_mute(dev, bool)` / `query_status(dev, with_volume)`（`RemoteStatus { state, position_ms, duration_ms, volume, muted }`）；`fmt_hms` / `parse_hms` 时间格式互转；`get_transport_state` / `get_position_info` 读取电视状态。
+
+### 变更
+
+- `CastState` 新增 `remote: CastRemote`（电视回报的状态 / 位置 / 总时长 / 音量 / 静音，位置按播放经过时间平滑插值，仅 `PLAYING` 推进）、`status_seq` / `status_inflight` / `last_poll_at` / `ctl_seq`；`Msg` 新增 `CastStatus`、`CastCtlDone`；`App` 新增 `poll_cast_remote` / `cast_control_duration_ms` / `cast_toggle_pause` / `cast_seek_ms` / `cast_skip_ms` / `cast_set_volume` / `cast_toggle_mute`，在 `update()` 中每帧调用 `poll_cast_remote`。
+- 投屏面板绘制（`src/gui/player.rs`）：`draw_cast_modal` 投屏中改画遥控面板，新增纯函数 `cast_active_metrics(has_volume)`（高度 / 动作栏 / 状态行位置）、`cast_controls_geom(card, has_volume)`（进度条 / 按钮 / 音量行几何）、`cast_state_label` / `cast_play_btn_label`（状态与按钮文案）；`CastSnap` 新增 `remote_state` / `has_volume` / `pos_ms` / `dur_ms` / `volume` / `muted` / `can_seek`，`CastIntent` 新增 `TogglePause` / `SeekMs` / `SkipMs` / `SetVolume` / `ToggleMute`。
+
+### 测试
+
+- `cargo test --release` → **148 passed / 0 failed / 1 ignored**（新增 `parse_device_desc_without_rendering_control_leaves_rc_empty`、`hms_format_parse_roundtrip_and_tolerance`、`cast_remote_position_interpolates_only_while_playing`、`cast_active_metrics_adds_control_block_and_optional_volume_row`、`cast_controls_geometry_is_inside_card_and_does_not_overlap`、`cast_state_and_play_labels_cover_tv_states`；`parse_device_desc_finds_avtransport_and_resolves_relative_url` 与 `parse_samsung_tv_description` 补充 RenderingControl 断言）。
+
 ## [v0.3.41] - 2026-12-27
 
 ### 新增
