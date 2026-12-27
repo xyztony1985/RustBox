@@ -1,6 +1,6 @@
 [package]
 name = "rustbox"
-version = "0.3.30"
+version = "0.3.31"
 edition = "2021"
 description = "RustBox：TVBox 兼容的轻量影视聚合 / 直播 / 原生播放器（Rust 实现）"
 license = "MIT"
@@ -35,6 +35,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",

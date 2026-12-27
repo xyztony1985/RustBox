@@ -964,6 +964,7 @@ pub fn close_player(app: &mut App, ctx: &egui::Context) {
     crate::win::hide_info_card();
     crate::win::hide_ep_panel();
     crate::win::hide_menu_panel();
+    crate::win::hide_menu_tip();
     crate::win::hide_time_bubble();
     // 关闭播放器时一并结束投屏、清掉投屏面板；若处于全屏则先退回窗口
     app.cast_forget();
@@ -2341,6 +2342,84 @@ pub(crate) fn more_menu_ops(
     ops
 }
 
+// ───────────────────────────── 「更多」菜单行悬停说明（v0.3.31） ─────────────────────────────
+
+pub(crate) const MORE_TIP_FONT: f32 = 12.5;
+pub(crate) const MORE_TIP_PAD: f32 = 10.0;
+pub(crate) const MORE_TIP_LINE_H: f32 = 18.0;
+
+/// 「更多」菜单某行的友好说明（悬停该行时在菜单左侧弹出说明浮窗；按行拆开防止单行过长）。
+pub(crate) fn more_row_help(btn: PlayerBtn) -> Option<&'static [&'static str]> {
+    Some(match btn {
+        PlayerBtn::MarkIntro => &[
+            "左键点击：把当前播放位置记为片头，",
+            "后续每集自动跳过片头",
+            "右键点击：清除已设置的片头偏移",
+            "悬停本行滚动滚轮：微调偏移（每格 ±1 秒）",
+        ],
+        PlayerBtn::MarkOutro => &[
+            "左键点击：把当前播放位置记为片尾，",
+            "后续每集播到片尾前自动切下一集",
+            "右键点击：清除已设置的片尾偏移",
+            "悬停本行滚动滚轮：微调偏移（每格 ±1 秒）",
+        ],
+        PlayerBtn::Source => &[
+            "当前线路打不开、播放卡顿或缺少剧集时，",
+            "换一条线路重新加载本集",
+        ],
+        PlayerBtn::Reparse => &[
+            "片源需要网页 / 接口解析才能取得播放地址，",
+            "或解析失败、播放出错时，换一个解析器重试",
+        ],
+        _ => return None,
+    })
+}
+
+/// 菜单行说明浮窗矩形：在菜单面板左侧 8px，纵向对齐悬停行中心；夹在屏幕内。
+pub(crate) fn more_tip_geom(screen: Rect, panel: Rect, row: Rect, lines: &[&str]) -> Rect {
+    let tw = lines
+        .iter()
+        .map(|l| theme::text_w(l, MORE_TIP_FONT))
+        .fold(0.0_f32, f32::max);
+    let w = (tw + MORE_TIP_PAD * 2.0)
+        .clamp(150.0, 360.0)
+        .min((screen.width() - 16.0).max(120.0));
+    let h = MORE_TIP_PAD * 2.0 + lines.len().max(1) as f32 * MORE_TIP_LINE_H;
+    let x = (panel.left() - 8.0 - w).max(screen.left() + 8.0);
+    let top = screen.top() + 8.0;
+    let y = (row.center().y - h / 2.0).clamp(top, (screen.bottom() - 8.0 - h).max(top));
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+}
+
+/// 菜单行说明浮窗的绘制指令：圆角 8 深色卡片 + 每行一条 12.5px 文字。
+pub(crate) fn more_tip_ops(rect: Rect, lines: &[&str]) -> Vec<crate::win::OverlayOp> {
+    use crate::win::OverlayOp;
+    let w = rect.width();
+    let h = rect.height();
+    let mut ops = Vec::with_capacity(lines.len() + 1);
+    ops.push(OverlayOp::RoundRect {
+        rect: [0.0, 0.0, w, h],
+        radius: 8.0,
+        fill: Some((18, 22, 33)),
+        stroke: Some(((54, 64, 86), 1.0)),
+    });
+    for (i, line) in lines.iter().enumerate() {
+        ops.push(OverlayOp::Text {
+            rect: [
+                MORE_TIP_PAD,
+                MORE_TIP_PAD + i as f32 * MORE_TIP_LINE_H,
+                w - MORE_TIP_PAD * 2.0,
+                MORE_TIP_LINE_H,
+            ],
+            text: (*line).to_string(),
+            size: MORE_TIP_FONT,
+            rgb: (214, 222, 236),
+            align: 0,
+        });
+    }
+    ops
+}
+
 /// 「选集」入口文案：`选集 3/24`（超过 999 集时只显示「选集」，避免把入口撑宽）。
 fn ep_btn_label(ep_idx: usize, ep_total: usize) -> String {
     if ep_total > 999 {
@@ -2547,14 +2626,6 @@ pub(crate) fn ctrl_idle_ms(secs: u64) -> Option<u64> {
     }
 }
 
-/// 全屏播放时「鼠标移到顶部」的判定（纯函数，v0.3.19）：仅全屏且光标落在顶部自绘标题栏高度内才显示顶栏。
-pub(crate) fn fs_top_bar_visible(fullscreen: bool, cursor_y: Option<f32>, screen_top: f32) -> bool {
-    fullscreen
-        && cursor_y
-            .map(|y| y <= screen_top + crate::win::FS_TOP_H)
-            .unwrap_or(false)
-}
-
 /// 是否显示暂停大浮标（纯函数，v0.3.19）：本机播放中、已暂停、且没有被投屏面板 / 选集浮窗盖住
 /// （v0.3.21 起视频信息卡片是独立浮窗、不遮画面中心，不再影响浮标）。
 pub(crate) fn pause_badge_wanted(
@@ -2587,6 +2658,9 @@ pub(crate) const INFO_LABEL_W: f32 = 62.0;
 pub(crate) const INFO_HEAD_H: f32 = 62.0;
 pub(crate) const INFO_ROW_H: f32 = 20.0;
 pub(crate) const INFO_URL_LINE_H: f32 = 16.5;
+/// 地址块右侧「复制」按钮边长与文字到按钮的间距（v0.3.31）
+pub(crate) const INFO_COPY_BTN: f32 = 20.0;
+pub(crate) const INFO_COPY_GAP: f32 = 6.0;
 
 /// 「i」圆圈中心（v0.3.23：移到最左侧——剧名左边；v0.3.24：缩小后与剧名文字等高、垂直居中对齐文字）。
 pub(crate) fn info_btn_center(screen: Rect, fullscreen: bool, bar_top: f32) -> Pos2 {
@@ -2901,15 +2975,49 @@ pub(crate) fn info_card_ops(
         if !tech.is_empty() {
             y += 6.0;
         }
+        // 地址文字右侧留出复制按钮（20px + 6px 间距），不压住图标
+        let vw_url = (vw - INFO_COPY_BTN - INFO_COPY_GAP).max(40.0);
         for (label, lines) in urls {
             for (i, line) in lines.iter().enumerate() {
                 if i == 0 {
                     push(x, y + 1.0, INFO_LABEL_W - 4.0, (*label).to_string(), 12.0, false, pal.dim);
                 }
-                push(vx, y, vw, line.clone(), 11.5, true, pal.content);
+                push(vx, y, vw_url, line.clone(), 11.5, true, pal.content);
                 y += INFO_URL_LINE_H;
             }
         }
+    }
+    out
+}
+
+/// 信息卡片各地址块右侧的「复制」按钮（逻辑坐标相对卡片左上角；v0.3.31）。
+/// `blocks` = (地址类别, 完整地址（空串 = 不可复制，如「尚未解析出播放地址」占位）, 该块显示行数)，
+/// 顺序与 `info_card_ops` 的 `urls` 一致；按钮放在每块第一行的最右侧（行高 16.5 与 20px 按钮垂直居中）。
+pub(crate) fn info_card_copy_btns(
+    card: Rect,
+    tech_rows: usize,
+    blocks: &[(&'static str, &str, usize)],
+) -> Vec<crate::win::InfoCopyBtn> {
+    let right = card.width() - INFO_PAD;
+    let x = right - INFO_COPY_BTN;
+    let mut y = INFO_HEAD_H + tech_rows as f32 * INFO_ROW_H;
+    if !blocks.is_empty() && tech_rows > 0 {
+        y += 6.0;
+    }
+    let mut out = Vec::new();
+    for (label, url, lines) in blocks {
+        let n = (*lines).max(1);
+        if !url.is_empty() {
+            out.push(crate::win::InfoCopyBtn {
+                label,
+                x,
+                y: y + (INFO_URL_LINE_H - INFO_COPY_BTN) / 2.0,
+                w: INFO_COPY_BTN,
+                h: INFO_COPY_BTN,
+                url: (*url).to_string(),
+            });
+        }
+        y += n as f32 * INFO_URL_LINE_H;
     }
     out
 }
@@ -3575,10 +3683,21 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         .filter(|u| !u.trim().is_empty());
     let info_url_src = info_url_rows(&snap.resolved, &snap.raw_url, cast_url.as_deref());
     let info_card_w = INFO_CARD_W.min((screen.width() - 32.0).max(240.0));
-    let url_chars = (((info_card_w - INFO_PAD * 2.0 - INFO_LABEL_W) / 6.9).floor() as usize).max(16);
+    let url_chars = (((info_card_w - INFO_PAD * 2.0 - INFO_LABEL_W - INFO_COPY_BTN - INFO_COPY_GAP) / 6.9)
+        .floor() as usize)
+        .max(16);
     let info_urls: Vec<(&'static str, Vec<String>)> = info_url_src
         .iter()
         .map(|(l, u, ml)| (*l, wrap_chars(u, url_chars, *ml)))
+        .collect();
+    // 地址块复制按钮（v0.3.31）：播放地址 / 转码地址 / 原始地址旁的复制图标（占位文案不可复制）
+    let info_copy_blocks: Vec<(&'static str, &str, usize)> = info_url_src
+        .iter()
+        .zip(info_urls.iter())
+        .map(|((label, url, _), (_, lines))| {
+            let copyable = !url.starts_with('（');
+            (*label, if copyable { url.as_str() } else { "" }, lines.len())
+        })
         .collect();
     let info_line_counts: Vec<usize> = info_urls.iter().map(|(_, ls)| ls.len()).collect();
     let info_h = info_card_height(info_tech.len(), &info_line_counts);
@@ -3637,16 +3756,11 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             .unwrap_or(true);
     let bar_h = if show_ctrl { base_bar_h } else { 0.0 };
     let bar_top = screen.bottom() - bar_h;
-    // 全屏顶栏（v0.3.19）：鼠标移到屏幕顶部才出现（里面是剧名；v0.3.26 起投屏 / 全屏改为控制栏文字按钮，顶栏不再放图标）
-    let top_bar = fs_top_bar_visible(fullscreen, cursor_pt.map(|(_, y)| y), screen.top());
-    app.fs_top_bar = top_bar;
-    let top_h = if top_bar { crate::win::FS_TOP_H } else { 0.0 };
+    // v0.3.31：全屏退出按钮已回到控制条，原先「鼠标移到屏幕顶部才出现」的自绘顶栏整块去掉，
+    // 视频画面直接铺到屏幕顶部（不再给顶栏让出 48px）
     let video_rect = Rect::from_min_max(
-        Pos2::new(screen.left(), screen.top() + top_h),
-        Pos2::new(
-            screen.right(),
-            (screen.bottom() - bar_h).max(screen.top() + top_h + 10.0),
-        ),
+        Pos2::new(screen.left(), screen.top()),
+        Pos2::new(screen.right(), (screen.bottom() - bar_h).max(screen.top() + 10.0)),
     );
 
     // 控制条按钮矩形（与绘制共用）；「选集」入口在剧名旁（v0.3.18），由 ep_chip_geom 计算
@@ -3911,18 +4025,27 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     // 直接压在视频之上，mpv 子窗口保持可见、视频照常播放（不再为露出卡片而黑屏）
     #[cfg(windows)]
     if let Some(h) = app.main_hwnd {
-        let ops = if info_open {
-            info_card_ops(info_card, &info_sub, &info_tech, &info_urls, &pal)
+        let (card_items, card_copies) = if info_open {
+            (
+                info_card_ops(info_card, &info_sub, &info_tech, &info_urls, &pal),
+                info_card_copy_btns(info_card, info_tech.len(), &info_copy_blocks),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         crate::win::sync_info_card(
             h as windows_sys::Win32::Foundation::HWND,
             info_open,
             (info_card.min.x, info_card.min.y, info_card.width(), info_card.height()),
             ppp,
-            ops,
+            ctx,
+            card_items,
+            card_copies,
         );
+        // 点了信息卡片上的复制图标：弹 toast 反馈（「已复制播放地址到剪贴板」等）
+        while let Some(msg) = crate::win::take_info_copy_toast() {
+            app.toast(msg);
+        }
     }
 
     let mut clicked: Option<PlayerBtn> = None;
@@ -3940,25 +4063,6 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             ui.interact(screen, ui.id().with("bg"), egui::Sense::click());
             p.rect_filled(screen, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
             p.rect_filled(video_rect, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
-
-            // 全屏顶栏（v0.3.19）：鼠标移到顶部时出现的自绘标题栏——纯黑底，左侧显示剧名（投屏中带设备名）；
-            // v0.3.26 起投屏 / 全屏改为控制栏文字按钮，顶栏不再画图标。
-            if top_bar {
-                let bar = Rect::from_min_max(screen.min, Pos2::new(screen.right(), screen.top() + top_h));
-                p.rect_filled(bar, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
-                p.line_segment(
-                    [Pos2::new(bar.left(), bar.bottom()), Pos2::new(bar.right(), bar.bottom())],
-                    Stroke::new(1.0, pal.line),
-                );
-                let t = theme::truncate(&title_full, (screen.width() - 48.0).max(80.0), 15.5);
-                p.text(
-                    Pos2::new(screen.left() + 24.0, screen.top() + top_h / 2.0),
-                    egui::Align2::LEFT_CENTER,
-                    &t,
-                    egui::FontId::proportional(15.5),
-                    pal.text,
-                );
-            }
 
             if bar_h > 0.0 {
                 let bar = Rect::from_min_max(Pos2::new(screen.left(), bar_top), screen.max);
@@ -4576,9 +4680,33 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                     ctx,
                     ops,
                 );
+                // v0.3.31：悬停 / 键盘选中的菜单行在面板左侧弹出友好说明浮窗（片头 / 片尾操作、换线路 / 换解析何时用）
+                let mut tip_shown = false;
+                if let Some(i) = hi {
+                    if let Some(row) = snap.more_items.get(i) {
+                        if let Some(lines) = more_row_help(row.btn) {
+                            let r = more_menu_row_rect(panel, i);
+                            let tr = more_tip_geom(screen, panel, r, lines);
+                            let tip_ops = more_tip_ops(tr, lines);
+                            crate::win::sync_menu_tip(
+                                h as windows_sys::Win32::Foundation::HWND,
+                                true,
+                                (tr.min.x, tr.min.y, tr.width(), tr.height()),
+                                ppp,
+                                ctx,
+                                tip_ops,
+                            );
+                            tip_shown = true;
+                        }
+                    }
+                }
+                if !tip_shown {
+                    crate::win::hide_menu_tip();
+                }
             }
         } else {
             crate::win::hide_menu_panel();
+            crate::win::hide_menu_tip();
         }
     }
     // 点菜单 / 「更多」按钮以外的地方收起菜单（视频子窗口吃鼠标消息，用左键按下沿 + 全局光标判断）
@@ -5652,24 +5780,6 @@ mod tests {
     }
 
     #[test]
-    fn fs_top_bar_shows_only_in_fullscreen_when_cursor_near_top() {
-        // 窗口模式：鼠标再靠上也不显示自绘顶栏（有系统标题栏）
-        assert!(!fs_top_bar_visible(false, Some(0.0), 0.0));
-        assert!(!fs_top_bar_visible(false, Some(10.0), 0.0));
-        // 全屏：光标落在顶栏高度内才显示
-        assert!(fs_top_bar_visible(true, Some(0.0), 0.0));
-        assert!(fs_top_bar_visible(true, Some(crate::win::FS_TOP_H - 1.0), 0.0));
-        assert!(fs_top_bar_visible(true, Some(crate::win::FS_TOP_H), 0.0));
-        assert!(!fs_top_bar_visible(true, Some(crate::win::FS_TOP_H + 0.5), 0.0));
-        assert!(!fs_top_bar_visible(true, Some(200.0), 0.0));
-        // 光标位置未知（刚切全屏 / 鼠标不在窗口上）→ 不显示
-        assert!(!fs_top_bar_visible(true, None, 0.0));
-        // 不假定屏幕顶为 0：按 screen_top 偏移计算
-        assert!(fs_top_bar_visible(true, Some(110.0), 100.0));
-        assert!(!fs_top_bar_visible(true, Some(160.0), 100.0));
-    }
-
-    #[test]
     fn pause_badge_only_when_local_playback_is_paused_and_clear() {
         // 本机播放中暂停 → 显示
         assert!(pause_badge_wanted(PlayStatus::Playing, true, false, false));
@@ -5853,5 +5963,95 @@ mod tests {
         let empty = more_menu_ops(panel, &[], None);
         assert_eq!(empty.len(), 2);
         assert!(matches!(&empty[1], crate::win::OverlayOp::Text { text, .. } if text.contains("暂无")));
+    }
+
+    #[test]
+    fn info_card_copy_buttons_align_with_address_blocks() {
+        let sc = screen();
+        let card = info_card_rect(sc, Pos2::new(1000.0, 600.0), 628.0, 240.0, false);
+        let tech_rows = 2usize;
+        // 播放地址（可复制，2 行）+ 转码地址（可复制，1 行）+ 原始地址（占位不可复制，1 行）
+        let blocks = [
+            ("播放地址", "http://cdn.example.com/a.m3u8", 2usize),
+            ("转码地址", "http://192.168.1.20:54321/cast/abc.ts", 1usize),
+            ("原始地址", "", 1usize),
+        ];
+        let btns = info_card_copy_btns(card, tech_rows, &blocks);
+        assert_eq!(btns.len(), 2);
+        assert_eq!(btns[0].label, "播放地址");
+        assert_eq!(btns[1].label, "转码地址");
+        let y0 = INFO_HEAD_H + tech_rows as f32 * INFO_ROW_H + 6.0;
+        // 按钮在卡片内容右缘内侧（右缘 = 卡片宽 - 内边距），与第一行地址垂直居中
+        for (i, b) in btns.iter().enumerate() {
+            assert_eq!(b.w, INFO_COPY_BTN);
+            assert_eq!(b.h, INFO_COPY_BTN);
+            assert!((b.x + b.w - (card.width() - INFO_PAD)).abs() < 0.01);
+            assert_eq!(b.url, blocks[i].1);
+            assert!(b.x > INFO_PAD + INFO_LABEL_W);
+        }
+        assert!((btns[0].y - (y0 + (INFO_URL_LINE_H - INFO_COPY_BTN) / 2.0)).abs() < 0.01);
+        // 第二块从第一块 2 行之后开始，按钮不重叠
+        let y1 = y0 + 2.0 * INFO_URL_LINE_H;
+        assert!((btns[1].y - (y1 + (INFO_URL_LINE_H - INFO_COPY_BTN) / 2.0)).abs() < 0.01);
+        assert!(btns[1].y > btns[0].y + INFO_URL_LINE_H);
+        // 卡片文字给复制按钮留了空间：地址文字宽度不超过按钮左缘 - 间距余量
+        let urls = vec![("播放地址", vec!["http://cdn.example.com/a.m3u8".to_string()])];
+        let ops = info_card_ops(card, "测试剧", &[], &urls, &crate::gui::theme::PLAYER_PAL);
+        let url_text = ops.iter().find(|o| o.mono).expect("url text");
+        assert!(url_text.x + url_text.w <= btns[0].x - INFO_COPY_GAP + 0.01);
+        // 没有技术行时不加 6px 间隔
+        let b0 = info_card_copy_btns(card, 0, &[("播放地址", "http://x/1.m3u8", 1usize)]);
+        assert_eq!(b0.len(), 1);
+        assert!((b0[0].y - (INFO_HEAD_H + (INFO_URL_LINE_H - INFO_COPY_BTN) / 2.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn more_row_help_explains_menu_rows_and_tip_sits_left_of_menu() {
+        let sc = screen();
+        let bar_top = sc.bottom() - BAR_H_WIN;
+        let anchor = Rect::from_min_size(Pos2::new(1180.0, bar_top + 47.0), Vec2::new(68.0, 42.0));
+        let panel = more_menu_geom(sc, bar_top, anchor, 4);
+        // 四行都有说明；菜单外按钮没有
+        let intro = more_row_help(PlayerBtn::MarkIntro).unwrap().join("\n");
+        assert!(intro.contains("左键") && intro.contains("片头") && intro.contains("跳过"));
+        assert!(intro.contains("右键") && intro.contains("清除"));
+        assert!(intro.contains("滚轮"));
+        let outro = more_row_help(PlayerBtn::MarkOutro).unwrap().join("\n");
+        assert!(outro.contains("左键") && outro.contains("片尾") && outro.contains("切下一集"));
+        assert!(outro.contains("右键") && outro.contains("清除"));
+        let src = more_row_help(PlayerBtn::Source).unwrap().join("\n");
+        assert!(src.contains("线路") && (src.contains("卡顿") || src.contains("打不开")));
+        let reparse = more_row_help(PlayerBtn::Reparse).unwrap().join("\n");
+        assert!(reparse.contains("解析") && reparse.contains("失败"));
+        assert!(more_row_help(PlayerBtn::PlayPause).is_none());
+        assert!(more_row_help(PlayerBtn::Fullscreen).is_none());
+        // 说明浮窗在菜单左侧、与悬停行中心对齐、整块在屏幕内
+        for i in [0usize, 1, 2, 3] {
+            let row = more_menu_row_rect(panel, i);
+            let btn = [PlayerBtn::MarkIntro, PlayerBtn::MarkOutro, PlayerBtn::Source, PlayerBtn::Reparse][i];
+            let lines = more_row_help(btn).unwrap();
+            let tr = more_tip_geom(sc, panel, row, lines);
+            assert!(tr.right() <= panel.left() - 8.0 + 0.01, "tip {:?} panel {:?}", tr, panel);
+            assert!(tr.left() >= sc.left() + 8.0 - 0.01);
+            assert!(tr.top() >= sc.top() + 8.0 - 0.01 && tr.bottom() <= sc.bottom() - 8.0 + 0.01);
+            assert!((tr.center().y - row.center().y).abs() < 0.01);
+            assert!(tr.width() >= 150.0 && tr.width() <= 360.0);
+            assert!(tr.height() >= MORE_TIP_PAD * 2.0 + lines.len() as f32 * MORE_TIP_LINE_H - 0.01);
+            // 绘制指令：底卡 + 每行一条文字
+            let ops = more_tip_ops(tr, lines);
+            assert_eq!(ops.len(), 1 + lines.len());
+            assert!(matches!(&ops[0], crate::win::OverlayOp::RoundRect { .. }));
+            for (j, op) in ops[1..].iter().enumerate() {
+                match op {
+                    crate::win::OverlayOp::Text { rect, size, align, text, .. } => {
+                        assert_eq!(*size, MORE_TIP_FONT);
+                        assert_eq!(*align, 0);
+                        assert_eq!(text, lines[j]);
+                        assert!((rect[1] - (MORE_TIP_PAD + j as f32 * MORE_TIP_LINE_H)).abs() < 0.01);
+                    }
+                    _ => panic!("tip op should be text"),
+                }
+            }
+        }
     }
 }

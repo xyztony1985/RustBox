@@ -6,6 +6,20 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.31] - 2026-12-27
+
+### 变更
+
+- **视频信息卡片：地址旁复制图标**：每个可复制的地址块（播放地址 / 转码地址 / 原始地址）第一行右侧新增 20×20 复制按钮（两张叠放的圆角小方框图标，常态灰、悬停强调色高亮 + 手型光标），点击把完整地址写入系统剪贴板并 toast「已复制播放地址到剪贴板」（转码地址 / 原始地址同）；地址文字宽度为图标留出 26px。信息卡片改为 `WM_NCHITTEST` 白名单命中——只有复制图标返回 `HTCLIENT` 接收点击，卡片其余区域仍返回 `HTTRANSPARENT` 鼠标穿透（悬停开合、视频点击都不受影响）。`win.rs` 新增 `InfoCopyBtn`、`info_copy_hit`、`copy_to_clipboard`、`take_info_copy_toast`（剪贴板使用 `OpenClipboard / EmptyClipboard / GlobalAlloc / SetClipboardData`，启用 `windows-sys` 的 `Win32_System_DataExchange` 与 `Win32_System_Memory`）。
+- **「更多」菜单行悬停说明浮窗**：鼠标悬停（或键盘选中）菜单某行时，在菜单左侧 8px 弹出鼠标穿透的 `RustBoxMenuTip` 说明浮窗（圆角 8、深色卡片、12.5px 文字，宽按最长行自适应 150–360px，纵向对齐悬停行中心）：片头 / 片尾 4 行说明左键记录后自动跳过片头 / 播到片尾前切下一集、右键清除、滚轮微调（每格 ±1 秒）；换线路 2 行说明当前线路打不开 / 卡顿 / 缺少剧集时换线重载；换解析 2 行说明片源需要解析或解析失败 / 播放出错时换个解析器重试。菜单收起或指针离开该行即隐藏。
+- **移除全屏顶部自动显隐顶栏**：全屏退出按钮早已回到底部控制条，原先「鼠标移到屏幕顶部 48px 内出现 48px 黑色顶栏」整块去掉（`FS_TOP_H`、`fs_top_bar_visible`、`App.fs_top_bar`、egui 顶栏绘制与对应单测一并删除）；全屏视频画面直接铺到屏幕顶部，退出全屏用底栏「退出全屏」/ `F` / `Esc`。
+
+### 测试
+
+- `cargo test --release` → **117 passed / 0 failed / 1 ignored**（删除 `fs_top_bar_shows_only_in_fullscreen_when_cursor_near_top`；新增 `info_card_copy_buttons_align_with_address_blocks`、`more_row_help_explains_menu_rows_and_tip_sits_left_of_menu`、`win::tests::info_copy_hit_matches_scaled_button_rect`）。
+- 真窗口回归 `.tools/drive_v331.py` 12 项全 PASS（信息卡片悬停打开 / 复制图标点按后剪贴板得到 `http://127.0.0.1:18642/ep/51.mp4` + toast「已复制播放地址到剪贴板」/ 离开关闭；更多菜单悬停片头 4 行说明、换线路 2 行、换解析 2 行、离开一起隐藏；全屏光标移到屏幕顶部时视频子窗口 `top = 0`、`Esc` 退回窗口）。
+- 文档按约定直接改写正文（`docs/DESIGN.md` §2.4 / §3.3 / §4 / §5 / §7、`README.md`），不新增版本文档副本。
+
 ## [v0.3.30] - 2026-12-27
 
 ### 变更

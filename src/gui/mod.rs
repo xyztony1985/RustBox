@@ -676,8 +676,6 @@ pub struct App {
     pub video_rect_px: (i32, i32, i32, i32),
     pub last_probe: Instant,
     pub fullscreen: bool,
-    /// 全屏播放时鼠标是否贴近顶部（显示自绘标题栏 + 标题栏图标，v0.3.19；由 draw_player 每帧更新）
-    pub fs_top_bar: bool,
     /// 全屏播放时最近一次轮询到的光标位置（客户区物理像素）
     pub fs_cursor: Option<(i32, i32)>,
     /// 全屏播放时最近一次“有操作”（移动鼠标 / 按键）的时刻：控制条据此自动隐藏
@@ -841,7 +839,6 @@ impl App {
             video_rect_px: (0, 0, 64, 64),
             last_probe: Instant::now(),
             fullscreen: false,
-            fs_top_bar: false,
             fs_cursor: None,
             fs_last_activity: Instant::now(),
             cast: CastState {
@@ -3717,6 +3714,7 @@ impl eframe::App for App {
             crate::win::hide_info_card();
             crate::win::hide_ep_panel();
             crate::win::hide_menu_panel();
+            crate::win::hide_menu_tip();
             crate::win::hide_time_bubble();
         }
 

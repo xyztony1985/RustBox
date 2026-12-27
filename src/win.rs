@@ -4,31 +4,35 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
     EndPaint, FillRect, FrameRgn, GetDC, GetStockObject, InvalidateRect,
-    IntersectClipRect, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode,
+    IntersectClipRect, ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectObject, SetBkMode,
     SetTextColor, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, FF_DONTCARE, NULL_BRUSH, NULL_PEN,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT, HDC,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect,
     GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
-    RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    GWL_STYLE, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    GWL_STYLE, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WNDPROC, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_MOUSEWHEEL, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WNDPROC,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -36,6 +40,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// `WM_RBUTTONDOWN`（0x0204）：浮窗鼠标右键（「更多」菜单里清除片头 / 片尾偏移用）
 const WM_RBUTTONDOWN: u32 = 0x0204;
+/// 剪贴板文本格式 `CF_UNICODETEXT`（14 号常量在 windows-sys 的 Win32_System_Ole 特性里，这里直接写值）
+const CF_UNICODETEXT: u32 = 13;
 
 unsafe extern "system" fn child_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -346,9 +352,6 @@ pub fn left_button_state() -> (bool, bool) {
     }
 }
 
-/// 全屏播放时「鼠标移到顶部才显示」的自绘标题栏高度（逻辑像素，与 player.rs 共用）。
-pub const FS_TOP_H: f32 = 48.0;
-
 /// 把 (r, g, b) 转成 Win32 COLORREF（0x00BBGGRR）
 fn rgb_ref(c: (u8, u8, u8)) -> COLORREF {
     (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16)
@@ -640,15 +643,101 @@ pub struct InfoCardText {
     pub rgb: (u8, u8, u8),
 }
 
+/// 信息卡片里的地址「复制」按钮（逻辑坐标相对卡片左上角；`url` 为点击后写入剪贴板的完整地址）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoCopyBtn {
+    /// 地址类别（「播放地址」/「转码地址」/「原始地址」），复制成功提示用
+    pub label: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub url: String,
+}
+
 #[derive(Clone)]
 struct CardState {
     ppp: f32,
     w_px: i32,
     h_px: i32,
     items: Vec<InfoCardText>,
+    copies: Vec<InfoCopyBtn>,
 }
 
 static CARD_STATE: Mutex<Option<CardState>> = Mutex::new(None);
+/// 当前鼠标悬停的复制按钮索引（-1 = 无）
+static CARD_HOVER: AtomicIsize = AtomicIsize::new(-1);
+/// 主窗口 egui 上下文：点击复制后请求重绘，让播放器及时弹出 toast
+static CARD_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+/// 复制按钮点击后的提示文案队列（由播放器每帧取走并 toast）
+static CARD_TOAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 复制按钮命中判定（纯函数，`x/y` 为浮窗客户区物理像素坐标）。
+fn info_copy_hit(copies: &[InfoCopyBtn], ppp: f32, x: f32, y: f32) -> Option<usize> {
+    let ppp = if ppp.is_finite() && ppp >= 1.0 { ppp } else { 1.0 };
+    copies.iter().position(|b| {
+        let (bx, by, bw, bh) = (b.x * ppp, b.y * ppp, b.w * ppp, b.h * ppp);
+        x >= bx && x <= bx + bw && y >= by && y <= by + bh
+    })
+}
+
+/// 指针下的复制按钮（读取卡片状态里的按钮矩形与缩放换）；返回 (索引, 按钮)。
+fn card_copy_at_client(x_px: f32, y_px: f32) -> Option<(usize, InfoCopyBtn)> {
+    let st = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = st.as_ref()?;
+    let i = info_copy_hit(&s.copies, s.ppp, x_px, y_px)?;
+    s.copies.get(i).cloned().map(|b| (i, b))
+}
+
+/// 把文本写入系统剪贴板（Unicode 文本；短暂重试几次避开其它程序占用剪贴板）。
+pub fn copy_to_clipboard(text: &str) -> bool {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        if !opened {
+            return false;
+        }
+        let mut done = false;
+        if EmptyClipboard() != 0 {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * std::mem::size_of::<u16>();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !hmem.is_null() {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT, hmem) != std::ptr::null_mut() {
+                        // 所有权已交给系统，不能再 GlobalFree
+                        done = true;
+                    } else {
+                        GlobalFree(hmem);
+                    }
+                } else {
+                    GlobalFree(hmem);
+                }
+            }
+        }
+        CloseClipboard();
+        done
+    }
+}
+
+/// 取走一条信息卡片复制按钮产生的提示文案（播放器每帧调用，弹 toast）。
+pub fn take_info_copy_toast() -> Option<String> {
+    let mut q = CARD_TOAST.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        None
+    } else {
+        Some(q.remove(0))
+    }
+}
 
 /// 把卡片在主窗口客户区内的逻辑矩形换算成屏幕物理像素矩形（纯函数便于测试）。
 fn info_card_screen_rect(origin: (i32, i32), rect: (f32, f32, f32, f32), ppp: f32) -> (i32, i32, i32, i32) {
@@ -664,7 +753,15 @@ fn info_card_screen_rect(origin: (i32, i32), rect: (f32, f32, f32, f32), ppp: f3
 /// 每帧同步视频信息卡片浮窗：`rect` = 卡片在主窗口客户区内的逻辑矩形 (x, y, w, h)，
 /// `items` = 卡片文字（逻辑坐标相对卡片左上角）。`show = false` 时隐藏并忘掉位置。
 /// 内容 / 位置未变化时不做重绘（每帧只做几次比较）。
-pub fn sync_info_card(main: HWND, show: bool, rect: (f32, f32, f32, f32), ppp: f32, items: Vec<InfoCardText>) {
+pub fn sync_info_card(
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    items: Vec<InfoCardText>,
+    copies: Vec<InfoCopyBtn>,
+) {
     unsafe {
         let mut h = CARD_HWND.load(Ordering::Relaxed) as HWND;
         if h.is_null() {
@@ -682,7 +779,14 @@ pub fn sync_info_card(main: HWND, show: bool, rect: (f32, f32, f32, f32), ppp: f
                 ShowWindow(h, SW_HIDE);
             }
             *CARD_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CARD_HOVER.store(-1, Ordering::Relaxed);
             return;
+        }
+        {
+            let mut c = CARD_CTX.lock().unwrap_or_else(|e| e.into_inner());
+            if c.is_none() {
+                *c = Some(ctx.clone());
+            }
         }
         let mut origin = POINT { x: 0, y: 0 };
         if ClientToScreen(main, &mut origin) == 0 {
@@ -700,16 +804,25 @@ pub fn sync_info_card(main: HWND, show: bool, rect: (f32, f32, f32, f32), ppp: f
             let mut st = CARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let c = match st.as_ref() {
                 Some(s) => {
-                    s.ppp != ppp_n || s.w_px != prect.2 || s.h_px != prect.3 || s.items != items
+                    s.ppp != ppp_n
+                        || s.w_px != prect.2
+                        || s.h_px != prect.3
+                        || s.items != items
+                        || s.copies != copies
                 }
                 None => true,
             };
             if c {
+                let hover = CARD_HOVER.load(Ordering::Relaxed);
+                if hover >= copies.len() as isize {
+                    CARD_HOVER.store(-1, Ordering::Relaxed);
+                }
                 *st = Some(CardState {
                     ppp: ppp_n,
                     w_px: prect.2,
                     h_px: prect.3,
                     items,
+                    copies,
                 });
             }
             c
@@ -745,6 +858,8 @@ pub fn hide_info_card() {
     unsafe {
         let h = CARD_HWND.load(Ordering::Relaxed) as HWND;
         *CARD_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        CARD_HOVER.store(-1, Ordering::Relaxed);
+        CARD_TOAST.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !h.is_null() && IsWindowVisible(h) != 0 {
             ShowWindow(h, SW_HIDE);
         }
@@ -767,8 +882,10 @@ unsafe fn create_info_card_window(main: HWND) -> HWND {
         lpszClassName: cls.as_ptr(),
     };
     RegisterClassW(&wc);
+    // v0.3.31：不再整窗 WS_EX_TRANSPARENT，改为在 WM_NCHITTEST 里对非复制图标区域返回
+    // HTTRANSPARENT（鼠标穿透照旧），只有地址旁的复制图标接收点击
     CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         cls.as_ptr(),
         std::ptr::null(),
         WS_POPUP,
@@ -783,6 +900,20 @@ unsafe fn create_info_card_window(main: HWND) -> HWND {
     )
 }
 
+/// 把 WM_NCHITTEST 的屏幕坐标换成客户区坐标并命中复制按钮。
+fn card_nchittest_copy(hwnd: HWND, lp: LPARAM) -> Option<(usize, InfoCopyBtn)> {
+    unsafe {
+        let mut pt = POINT {
+            x: (lp & 0xFFFF) as i16 as i32,
+            y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+        };
+        if ScreenToClient(hwnd, &mut pt) == 0 {
+            return None;
+        }
+        card_copy_at_client(pt.x as f32, pt.y as f32)
+    }
+}
+
 unsafe extern "system" fn info_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
@@ -790,7 +921,43 @@ unsafe extern "system" fn info_card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             paint_info_card(hwnd);
             0
         }
-        WM_NCHITTEST => -1, // HTTRANSPARENT：卡片不挡鼠标（悬停判定靠全局光标轮询）
+        // 默认鼠标穿透（HTTRANSPARENT，悬停判定靠主窗口轮询光标）；只有地址旁的复制图标可点
+        WM_NCHITTEST => {
+            let hit = card_nchittest_copy(hwnd, lp);
+            let hv = hit.as_ref().map(|(i, _)| *i as isize).unwrap_or(-1);
+            if CARD_HOVER.swap(hv, Ordering::Relaxed) != hv {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            if hit.is_some() {
+                1 // HTCLIENT
+            } else {
+                -1 // HTTRANSPARENT
+            }
+        }
+        WM_SETCURSOR => {
+            if (lp & 0xFFFF) as u32 == 1 {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let cx = (lp & 0xFFFF) as i16 as f32;
+            let cy = ((lp >> 16) & 0xFFFF) as i16 as f32;
+            if let Some((_, btn)) = card_copy_at_client(cx, cy) {
+                let text = if copy_to_clipboard(&btn.url) {
+                    format!("已复制{}到剪贴板", btn.label)
+                } else {
+                    "复制失败：系统剪贴板暂不可用，请稍后再试".to_string()
+                };
+                CARD_TOAST.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+                if let Some(ctx) = CARD_CTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -816,6 +983,55 @@ unsafe fn make_card_font(fpx: i32, mono: bool) -> windows_sys::Win32::Graphics::
         (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
         face.as_ptr(),
     )
+}
+
+/// 画信息卡片里的地址复制图标（20×20 逻辑按钮：两张叠放的圆角小方框；悬停时强调色底 + 亮色图标）。
+unsafe fn paint_info_copy_icon(hdc: HDC, ppp: f32, b: &InfoCopyBtn, hovered: bool) {
+    let x = (b.x * ppp).round();
+    let y = (b.y * ppp).round();
+    let w = (b.w * ppp).round();
+    let h = (b.h * ppp).round();
+    let bg: (u8, u8, u8) = if hovered { (92, 68, 18) } else { CARD_BG };
+    if hovered {
+        let brush = CreateSolidBrush(rgb_ref(bg));
+        let old_b = SelectObject(hdc, brush);
+        let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
+        let r = ((5.0 * ppp).round() as i32).max(2);
+        RoundRect(hdc, x as i32, y as i32, (x + w) as i32, (y + h) as i32, r * 2, r * 2);
+        SelectObject(hdc, old_p);
+        SelectObject(hdc, old_b);
+        DeleteObject(brush);
+    }
+    let col: (u8, u8, u8) = if hovered { (255, 226, 156) } else { (142, 154, 175) };
+    let pen_w = ((1.4 * ppp).round() as i32).max(1);
+    let pen = CreatePen(PS_SOLID, pen_w, rgb_ref(col));
+    let fill = CreateSolidBrush(rgb_ref(bg));
+    let old_p = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, fill);
+    let r = ((2.0 * ppp).round() as i32).max(2);
+    // 后面一张（左上），前面一张（右下）：前面的填充盖住后面被压住的部分
+    RoundRect(
+        hdc,
+        (x + 3.5 * ppp) as i32,
+        (y + 3.5 * ppp) as i32,
+        (x + 12.5 * ppp) as i32,
+        (y + 12.5 * ppp) as i32,
+        r * 2,
+        r * 2,
+    );
+    RoundRect(
+        hdc,
+        (x + 7.5 * ppp) as i32,
+        (y + 7.5 * ppp) as i32,
+        (x + 16.5 * ppp) as i32,
+        (y + 16.5 * ppp) as i32,
+        r * 2,
+        r * 2,
+    );
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(pen);
+    DeleteObject(fill);
 }
 
 unsafe fn paint_info_card(hwnd: HWND) {
@@ -877,6 +1093,10 @@ unsafe fn paint_info_card(hwnd: HWND) {
             );
             SelectObject(hdc, old);
             DeleteObject(font);
+        }
+        let hover = CARD_HOVER.load(Ordering::Relaxed);
+        for (i, b) in st.copies.iter().enumerate() {
+            paint_info_copy_icon(hdc, ppp, b, hover == i as isize);
         }
     }
     EndPaint(hwnd, &ps);
@@ -987,6 +1207,12 @@ static TIME_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
 static TIME_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
 static TIME_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
+static TIP_HWND: AtomicIsize = AtomicIsize::new(0);
+static TIP_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static TIP_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
+static TIP_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
+static TIP_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+
 /// 选集浮窗（可交互、圆角 14）
 static EP_SLOT: OverlaySlot = OverlaySlot {
     class: "RustBoxEpPanel",
@@ -1021,6 +1247,18 @@ static TIME_SLOT: OverlaySlot = OverlaySlot {
     state: &TIME_STATE,
     events: &TIME_EVENTS,
     ctx: &TIME_CTX,
+};
+
+/// 「更多」菜单某行的悬停说明（v0.3.31：鼠标穿透、圆角 8，浮在视频之上）
+static TIP_SLOT: OverlaySlot = OverlaySlot {
+    class: "RustBoxMenuTip",
+    radius: 8.0,
+    ex: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+    hwnd: &TIP_HWND,
+    rect: &TIP_RECT,
+    state: &TIP_STATE,
+    events: &TIP_EVENTS,
+    ctx: &TIP_CTX,
 };
 
 /// 按指令列表绘制浮窗内容（GDI）。
@@ -1276,6 +1514,10 @@ unsafe extern "system" fn time_bubble_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
     slot_proc(&TIME_SLOT, hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn menu_tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    slot_proc(&TIP_SLOT, hwnd, msg, wp, lp)
+}
+
 fn slot_sync(
     slot: &OverlaySlot,
     proc: WNDPROC,
@@ -1430,6 +1672,27 @@ pub fn hide_time_bubble() {
     slot_hide(&TIME_SLOT);
 }
 
+/// 每帧同步「更多」菜单行的悬停说明浮窗（v0.3.31：独立分层窗口、鼠标穿透，浮在视频之上）。
+pub fn sync_menu_tip(
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    ops: Vec<OverlayOp>,
+) {
+    if !show {
+        slot_hide(&TIP_SLOT);
+        return;
+    }
+    slot_sync(&TIP_SLOT, Some(menu_tip_proc), main, true, rect, ppp, ctx, ops);
+}
+
+/// 收起「更多」菜单行的悬停说明。
+pub fn hide_menu_tip() {
+    slot_hide(&TIP_SLOT);
+}
+
 /// 取走选集浮窗这段时间攒下的鼠标事件（每帧调用一次）。
 pub fn take_ep_events() -> Vec<EpEvent> {
     slot_take_events(&EP_SLOT)
@@ -1443,6 +1706,32 @@ pub fn take_menu_events() -> Vec<EpEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_copy_hit_matches_scaled_button_rect() {
+        let btn = |label: &'static str, x: f32, y: f32, url: &str| InfoCopyBtn {
+            label,
+            x,
+            y,
+            w: 20.0,
+            h: 20.0,
+            url: url.to_string(),
+        };
+        let copies = vec![btn("播放地址", 430.0, 100.0, "http://a/1.m3u8"), btn("转码地址", 430.0, 120.0, "http://b/2.ts")];
+        // 100% 缩放：命中按钮内部、边界算命中，按钮外不命中
+        assert_eq!(info_copy_hit(&copies, 1.0, 440.0, 110.0), Some(0));
+        assert_eq!(info_copy_hit(&copies, 1.0, 430.0, 120.0), Some(0));
+        assert_eq!(info_copy_hit(&copies, 1.0, 450.0, 140.0), Some(1));
+        assert_eq!(info_copy_hit(&copies, 1.0, 429.0, 110.0), None);
+        assert_eq!(info_copy_hit(&copies, 1.0, 440.0, 119.0), Some(0));
+        // 200% 缩放：坐标与尺寸都按 2 倍换算
+        assert_eq!(info_copy_hit(&copies, 2.0, 880.0, 220.0), Some(0));
+        assert_eq!(info_copy_hit(&copies, 2.0, 880.0, 260.0), Some(1));
+        assert_eq!(info_copy_hit(&copies, 2.0, 440.0, 110.0), None);
+        // 空列表 / 非法缩放
+        assert_eq!(info_copy_hit(&[], 2.0, 10.0, 10.0), None);
+        assert_eq!(info_copy_hit(&copies, 0.0, 440.0, 110.0), Some(0));
+    }
 
     #[test]
     fn info_card_rect_scales_with_dpi_into_screen_pixels() {
