@@ -27,6 +27,8 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 ### 测试
 
 - `cargo test --release` → **148 passed / 0 failed / 1 ignored**（新增 `parse_device_desc_without_rendering_control_leaves_rc_empty`、`hms_format_parse_roundtrip_and_tolerance`、`cast_remote_position_interpolates_only_while_playing`、`cast_active_metrics_adds_control_block_and_optional_volume_row`、`cast_controls_geometry_is_inside_card_and_does_not_overlap`、`cast_state_and_play_labels_cover_tv_states`；`parse_device_desc_finds_avtransport_and_resolves_relative_url` 与 `parse_samsung_tv_description` 补充 RenderingControl 断言）。
+- 真窗口回归 `.tools/drive_v342.py` **29 项全 PASS**（沙箱 `.tools/run342/` 运行 exe；`.tools/cast_mock.py` 为有状态假 DLNA MediaRenderer：维护播放 / 暂停 / 位置 / 音量 / 静音并响应 `GetTransportInfo` / `GetPositionInfo` / `GetVolume` / `GetMute`）：空闲面板把 mock 设备排在前面（3 台，高 298）→ 点设备行直投（`SetAVTransportURI` + `Play`）→ 重开面板进入遥控页（高 296）→ 轮询读到状态 / 位置 / 音量 / 静音，状态行「播放中」、进度条近起点（8 列）、主按钮强调色填充；点「暂停」→ 电视收到 `Pause` → 轮询回报 `PAUSED_PLAYBACK` → 按钮文案变「继续」、状态行变 `accent_soft`、暂停期间位置冻结（4654 → 4654）；点「继续」→ `Play` → 轮询回 `PLAYING`；点进度条 50% → `Seek` Target `00:10:00` → 进度条填入约 50%（264 列 / 期望 259）、轮询位置约 600s；`+10秒` / `-10秒` → 相对 `Seek`（+13000 / -10000）；点音量滑块 30% → `SetVolume 30` → 轮询 `GetVolume 30`，拖到 70% → `SetVolume 70` → 滑块填充约 70%（271 / 267 列）；点「静音」→ `SetMute 1` → 按钮变主按钮强调色（1049 像素）→ 再点 `SetMute 0`；点「断开投屏」→ `Stop` → 面板回到设备列表（高 298）。
+- 截图：`.tools/v342_idle_panel.png`、`v342_active_playing.png`、`v342_active_paused.png`、`v342_active_seek.png`、`v342_active_vol70.png`、`v342_active_muted.png`、`v342_after_disconnect.png`。
 
 ## [v0.3.41] - 2026-12-27
 
