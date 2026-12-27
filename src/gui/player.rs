@@ -5339,6 +5339,24 @@ pub(crate) fn cast_hint(compat: bool, ffmpeg_missing: bool) -> (&'static str, Ca
     }
 }
 
+/// 投屏面板动作栏三块矩形（v0.3.40）：左侧「老设备兼容」开关芯片（`left + 20`，122×36）；
+/// 「重新搜索」「断开投屏」都靠右，按实际显示的按钮从右往左依次排——断开投屏显示时它在最右、
+/// 重新搜索在它左侧（间隔 10）；未投屏（无断开按钮）时重新搜索直接占最右位（`right − 20`）。
+pub(crate) fn cast_action_row(card: Rect, btn_y: f32, active: bool) -> (Rect, Rect, Option<Rect>) {
+    let chip = Rect::from_min_size(Pos2::new(card.left() + 20.0, btn_y), Vec2::new(122.0, 36.0));
+    let dc = if active {
+        Some(Rect::from_min_size(
+            Pos2::new(card.right() - 20.0 - 104.0, btn_y),
+            Vec2::new(104.0, 36.0),
+        ))
+    } else {
+        None
+    };
+    let scan_right = dc.map(|r| r.left() - 10.0).unwrap_or(card.right() - 20.0);
+    let scan = Rect::from_min_size(Pos2::new(scan_right - 104.0, btn_y), Vec2::new(104.0, 36.0));
+    (chip, scan, dc)
+}
+
 /// 「老设备兼容」开关芯片的悬停提示（v0.3.39 方案 A）：首句是不技术化的白话（旧设备投屏失败才打开），
 /// 空一行后是原技术说明；缺转码组件时再追加一句。长说明不再铺在面板底部。
 pub(crate) fn cast_compat_tip(ffmpeg_missing: bool) -> String {
@@ -5556,16 +5574,13 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             // 容器描边最后重描一遍，保证行填充不压住边线
             p.rect_stroke(list_rect, Rounding::same(theme::R_LIST), Stroke::new(1.0, pal.line));
 
-            // ── 动作栏（v0.3.39 方案 A）：左侧「老设备兼容」开关芯片 + 「重新搜索」，投屏中右侧「断开投屏」──
-            // 芯片是开关不是普通按钮：开 = accent_deep 底 + accent 描边 + 强调色小勾方框；关 = 次级按钮外观；
-            // 未开启且缺 ffmpeg 时置灰（仍可点，点了按既有逻辑 toast 提示缺组件）。长说明全收进悬停提示。
-            let chip_w = 122.0f32;
-            let chip_r = Rect::from_min_size(
-                Pos2::new(card.left() + 20.0, btn_y),
-                Vec2::new(chip_w, 36.0),
-            );
+            // ── 动作栏（v0.3.39 方案 A / v0.3.40 调整）：左「老设备兼容」开关芯片；右侧「重新搜索」「断开投屏」──
+            // 芯片是开关不是普通按钮：勾选态不整体标黄，保持卡片底色，只把勾选框填成强调色 + 文字变 `accent_soft`
+            // （描边略偏强调色）；悬停 `card_hi`。未开启且缺 ffmpeg 时置灰（仍可点，点了按既有逻辑 toast 提示缺组件）。
+            // 长说明全收进悬停提示。
             let on = s.compat;
             let muted = !on && s.ffmpeg_missing;
+            let (chip_r, rs_r, dc_r) = cast_action_row(card, btn_y, s.active.is_some());
             let cr = ui
                 .interact(chip_r, ui.id().with("cast_compat"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5573,8 +5588,8 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             let chov = cr.hovered();
             let (cfill, cstroke, ctext) = if on {
                 (
-                    if chov { theme::mix(pal.accent_deep, pal.accent, 0.14) } else { pal.accent_deep },
-                    pal.accent,
+                    if chov { pal.card_hi } else { pal.card },
+                    if chov { theme::mix(pal.line, pal.accent, 0.6) } else { theme::mix(pal.line, pal.accent, 0.45) },
                     pal.accent_soft,
                 )
             } else if muted {
@@ -5622,8 +5637,8 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 intent = Some(CastIntent::ToggleCompat);
             }
 
-            // 动作栏其余按钮：「重新搜索」紧跟兼容芯片右侧；右侧原「关闭」按钮的位置放「断开投屏」（投屏中才显示）。
-            // 已去掉「连接所选」「关闭」按钮：点列表里的设备就直接连接，面板用右上角 × / 点空白处 / Esc 关闭。
+            // 动作栏其余按钮（v0.3.40）：都靠右，按实际显示的按钮从右往左排——「断开投屏」显示时在最右、
+            // 「重新搜索」在它左边；未投屏时「重新搜索」直接占最右位。点设备行即连接，面板用右上角 × / 空白 / Esc 关闭。
             let mk_btn = |ui: &mut egui::Ui,
                           p: &egui::Painter,
                           r: Rect,
@@ -5651,16 +5666,10 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 enabled && resp.clicked()
             };
             let rs_label = if s.scanning { "搜索中…" } else { "重新搜索" };
-            let rs_r = Rect::from_min_size(
-                Pos2::new(chip_r.right() + 10.0, btn_y),
-                Vec2::new(104.0, 36.0),
-            );
             if mk_btn(ui, &p, rs_r, rs_label, false, !s.scanning, ("scan", 0)) {
                 intent = Some(CastIntent::Scan);
             }
-            if s.active.is_some() {
-                let dc_r =
-                    Rect::from_min_size(Pos2::new(card.right() - 20.0 - 104.0, btn_y), Vec2::new(104.0, 36.0));
+            if let Some(dc_r) = dc_r {
                 if mk_btn(ui, &p, dc_r, "断开投屏", false, true, ("stop", 0)) {
                     intent = Some(CastIntent::Disconnect);
                 }
@@ -6868,6 +6877,34 @@ mod tests {
         assert_eq!(h9, 166.0 + 6.0 * 44.0);
         // 旧版 201 + list_h（独立的兼容开关行 + 两行错误提示）并入动作栏后，面板矮 35px
         assert_eq!(h3, 201.0 + 132.0 - 35.0);
+    }
+
+    #[test]
+    fn cast_action_row_packs_buttons_from_right_edge() {
+        // v0.3.40：兼容芯片固定左侧；「重新搜索」「断开投屏」都靠右，按实际显示的按钮从右往左排
+        let card = Rect::from_min_size(Pos2::new(357.0, 189.0), Vec2::new(566.0, 342.0));
+        let by = 457.0;
+        // 空闲（无断开按钮）：只有重新搜索，占最右位（right − 20 − 104）
+        let (chip, scan, dc) = cast_action_row(card, by, false);
+        assert_eq!(chip, Rect::from_min_size(Pos2::new(377.0, by), Vec2::new(122.0, 36.0)));
+        assert!(dc.is_none());
+        assert_eq!(
+            scan,
+            Rect::from_min_size(Pos2::new(card.right() - 20.0 - 104.0, by), Vec2::new(104.0, 36.0))
+        );
+        assert_eq!(scan.right(), 923.0 - 20.0);
+        // 投屏中：断开投屏最右，重新搜索在它左侧间隔 10（两者均贴动作栏同一行）
+        let (chip2, scan2, dc2) = cast_action_row(card, by, true);
+        let dc2 = dc2.expect("disconnect shown while casting");
+        assert_eq!(chip2, chip);
+        assert_eq!(dc2.right(), card.right() - 20.0);
+        assert_eq!(dc2.size(), Vec2::new(104.0, 36.0));
+        assert_eq!(dc2.top(), by);
+        assert_eq!(scan2.right(), dc2.left() - 10.0);
+        assert_eq!(scan2.size(), Vec2::new(104.0, 36.0));
+        assert_eq!(scan2.top(), by);
+        // 芯片与右侧按钮组不重叠，中间留白
+        assert!(chip.right() + 40.0 < scan2.left());
     }
 
     #[test]

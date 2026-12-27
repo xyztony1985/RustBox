@@ -6,6 +6,21 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.40] - 2026-12-27
+
+### 变更
+
+- **投屏面板动作栏微调（承接 v0.3.39 方案 A）**：
+  - **「老设备兼容」勾选后不再整体标黄**：芯片底色仍为 `card`（悬停 `card_hi`），改为「描边略偏强调色（`mix(line, accent, 0.45)`）+ 左侧 16×16 勾选框填 `accent` 带勾 + 文字 `accent_soft`」表示已开启；未开启 / 置灰外观不变。
+  - **右侧按钮组从右往左排**：左侧只留「老设备兼容」开关芯片；「重新搜索」「断开投屏」都放到右侧，按实际显示的按钮从右往左依次贴边摆放——未投屏时只有「重新搜索」占最右位（`right − 20 − 104`）；投屏中「断开投屏」占最右位、「重新搜索」紧挨其左（间隔 10）。
+  - 新增纯函数 `cast_action_row(card, btn_y, active)` 统一给出动作栏三块矩形，绘制与单测共用；面板高度、状态行、悬停提示均不变。
+
+### 测试
+
+- `cargo test --release` → **133 passed / 0 failed / 1 ignored**（新增 `cast_action_row_packs_buttons_from_right_edge`）。
+- 真窗口回归 `.tools/drive_v340.py` 31 项全 PASS：空闲时最右位为「重新搜索」、其左邻位为空、芯片与右侧按钮组之间大片留白；点芯片开启后芯片底色仍 `card`（非黄色块）、勾选框 `accent`、文字变 `accent_soft`（关态无 `accent_soft` 文字），状态行切 `dim`；连接 mock 设备后右侧从右往左为「断开投屏」「重新搜索」（间隔 10、同一行），选中行 `accent_deep` + 勾；悬停提示首句「旧设备投屏失败才打开这个选项」仍正常弹出。
+- 截图：`.tools/v340_cast_rest.png`、`v340_cast_on.png`、`v340_cast_connected.png`、`v340_tip_crop.png`。
+
 ## [v0.3.39] - 2026-12-27
 
 ### 变更
