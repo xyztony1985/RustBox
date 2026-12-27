@@ -5,7 +5,8 @@ use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, U
 use super::sites::{self, ProbeState, SiteLabel, SortMode};
 use super::theme::{self, Act, Palette, ThemePref};
 use super::{
-    App, DetailState, ListState, Load, Route, SearchHit, ID_SETTINGS_INPUT, ID_SITE_FILTER,
+    sources_displayed, App, DetailState, ListState, Load, Route, SearchHit, ID_SETTINGS_INPUT,
+    ID_SITE_FILTER, SOURCES_CAP,
 };
 use crate::cms::VideoItem;
 
@@ -14,6 +15,35 @@ const GAP: f32 = 12.0;
 const SIDE_W: f32 = 272.0;
 /// 窄窗口下的频道栏宽度
 const SIDE_W_MIN: f32 = 230.0;
+
+// ── 设置页「配置」卡片（当前配置 + 加载新配置合并：已保存配置源列表 + 输入条）──
+/// 每个已保存配置源行高
+pub(crate) const CFG_ROW_H: f32 = 42.0;
+/// 配置源行间距
+pub(crate) const CFG_ROW_GAP: f32 = 6.0;
+/// 配置源列表顶（相对卡片顶：标题 14 + 摘要行）
+pub(crate) const CFG_LIST_TOP: f32 = 68.0;
+/// 加载配置输入条高度
+pub(crate) const CFG_INPUT_H: f32 = 44.0;
+/// 列表最多展示的行数（与已保存上限一致）
+pub(crate) const CFG_MAX_ROWS: usize = SOURCES_CAP;
+
+/// 设置页「配置」卡片纵向布局：返回 (卡片高, 列表高, 输入条顶 y, 提示首行 y, 警告行 y)（相对卡片顶）。
+/// 结构：标题 + 摘要（到 68）→ 配置源列表（行高 42、间距 6；空则 0）→ 12 + 输入条 44 → 10 + 两行提示（各 18）
+/// → 20 + 可选警告 → 底部留白 16。
+pub(crate) fn cfg_card_metrics(rows: usize, warn: bool) -> (f32, f32, f32, f32, Option<f32>) {
+    let list_h = if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * CFG_ROW_H + (rows - 1) as f32 * CFG_ROW_GAP
+    };
+    let input_y = CFG_LIST_TOP + list_h + if rows > 0 { 12.0 } else { 0.0 };
+    let hint_y = input_y + CFG_INPUT_H + 10.0;
+    let hint2_y = hint_y + 18.0;
+    let warn_y = hint2_y + 20.0;
+    let card_h = hint2_y + 32.0 + if warn { 22.0 } else { 0.0 };
+    (card_h, list_h, input_y, hint_y, if warn { Some(warn_y) } else { None })
+}
 
 // ───────────────────────────── 小工具 ─────────────────────────────
 
@@ -1744,15 +1774,17 @@ impl App {
                     let mut y = origin.y;
                     let r = theme::R_PANEL;
 
-                    // 1. 当前配置
-                    let warn_h = if self.cfg_warning.is_empty() { 0.0 } else { 24.0 };
-                    let c1 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 114.0 + warn_h));
+                    // 1. 配置（当前配置 + 加载新配置合并）：已保存的配置源（当前启用置顶、点击切换）+ 输入条 + 摘要 / 提示
+                    let active_src = self.active_source();
+                    let sources = sources_displayed(active_src.as_ref(), &self.saved_sources);
+                    let rows = sources.len().min(CFG_MAX_ROWS);
+                    let warn = !self.cfg_warning.is_empty();
+                    let (card_h, _list_h, input_y, hint_y, warn_y) = cfg_card_metrics(rows, warn);
+                    let c1 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, card_h));
                     theme::soft_shadow(&p, c1, r);
                     theme::panel_box(&p, c1, pal.panel, false, r);
                     p.rect_stroke(c1, Rounding::same(r), Stroke::new(1.0, pal.line));
-                    theme::section_head(&p, c1.min + Vec2::new(18.0, 14.0), "当前配置", 15.0);
-                    let lab = if self.cfg_label.is_empty() { "尚未加载配置".to_string() } else { self.cfg_label.clone() };
-                    theme::text(&p, c1.min + Vec2::new(18.0, 43.0), &theme::truncate(&lab, w - 40.0, 15.0), 15.0, pal.text);
+                    theme::section_head(&p, c1.min + Vec2::new(18.0, 14.0), "配置", 15.0);
                     let (p_done, p_ok, _p_fail) = self.probe_counts();
                     let probe_txt = if self.sites.is_empty() {
                         String::new()
@@ -1761,23 +1793,221 @@ impl App {
                     } else {
                         format!("，测速中 {}/{}", p_done, self.sites.len())
                     };
-                    let info = format!(
-                        "频道 {} 个（受支持 {}{}） · 直播源 {} 个 · 解析器 {} 个{}",
-                        sites_all.len(),
-                        self.sites.len(),
-                        probe_txt,
-                        lives,
-                        parses,
-                        if self.state.config().single_cms { " · 直接填写的苹果 CMS 接口" } else { "" }
+                    let summary = if active_src.is_none()
+                        && sites_all.is_empty()
+                        && lives == 0
+                        && parses == 0
+                    {
+                        "尚未加载配置：在下方填入订阅地址或本地 JSON 路径即可开始".to_string()
+                    } else {
+                        format!(
+                            "频道 {} 个（受支持 {}{}） · 直播源 {} 个 · 解析器 {} 个{}",
+                            sites_all.len(),
+                            self.sites.len(),
+                            probe_txt,
+                            lives,
+                            parses,
+                            if self.state.config().single_cms { " · 直接填写的苹果 CMS 接口" } else { "" }
+                        )
+                    };
+                    theme::text(
+                        &p,
+                        c1.min + Vec2::new(18.0, 42.0),
+                        &theme::truncate(&summary, w - 36.0, 12.5),
+                        12.5,
+                        pal.dim,
                     );
-                    theme::text(&p, c1.min + Vec2::new(18.0, 70.0), &theme::truncate(&info, w - 36.0, 13.5), 13.5, pal.dim);
-                    if !self.cfg_warning.is_empty() {
+                    // 已保存的配置源列表：当前启用排最前（强调色 + 左侧竖条 + 「当前启用」）；其余行点击切换启用，右侧可删除
+                    let rx = c1.min.x + 18.0;
+                    let rw = w - 36.0;
+                    for (i, s) in sources.iter().take(rows).enumerate() {
+                        let rr = Rect::from_min_size(
+                            Pos2::new(
+                                rx,
+                                c1.min.y + CFG_LIST_TOP + i as f32 * (CFG_ROW_H + CFG_ROW_GAP),
+                            ),
+                            Vec2::new(rw, CFG_ROW_H),
+                        );
+                        let is_active = active_src.as_ref() == Some(s);
+                        let del_r = Rect::from_min_size(
+                            Pos2::new(rr.right() - 30.0, rr.center().y - 11.0),
+                            Vec2::new(22.0, 22.0),
+                        );
+                        let resp = theme::hit(ui, rr, ("cfg_src", i));
+                        let focused = self.focus.push(rr, Act::SwitchSource(s.clone()));
+                        let del_resp = if is_active {
+                            None
+                        } else {
+                            Some(theme::hit(ui, del_r, ("cfg_src_del", i)).on_hover_text("删除这个配置源"))
+                        };
+                        let del_hover = del_resp.as_ref().map(|r| r.hovered()).unwrap_or(false);
+                        let hot = resp.hovered() && !del_hover;
+                        let hi = focused || hot;
+                        if is_active {
+                            p.rect_filled(rr, Rounding::same(theme::R_CHIP), pal.accent_deep);
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(rr.left() + 1.0, rr.center().y - 11.0),
+                                    Vec2::new(3.0, 22.0),
+                                ),
+                                Rounding::same(1.5),
+                                pal.accent,
+                            );
+                        } else {
+                            p.rect_filled(
+                                rr,
+                                Rounding::same(theme::R_CHIP),
+                                if hi { pal.card_hi } else { pal.card },
+                            );
+                            p.rect_stroke(
+                                rr,
+                                Rounding::same(theme::R_CHIP),
+                                Stroke::new(1.0, if hi { theme::mix(pal.line, pal.accent, 0.55) } else { pal.line }),
+                            );
+                        }
+                        if focused {
+                            p.rect_stroke(
+                                rr.expand(1.5),
+                                Rounding::same(theme::R_CHIP + 1.5),
+                                Stroke::new(2.5, pal.accent),
+                            );
+                        }
+                        theme::ensure_visible(ui, rr, focused, self.focus.moved);
+                        p.circle_filled(
+                            Pos2::new(rr.left() + 18.0, rr.center().y),
+                            3.0,
+                            if is_active { pal.accent } else { pal.faint },
+                        );
+                        let right_reserve = if is_active { 74.0 } else { 40.0 };
+                        let tc = if is_active {
+                            pal.accent_soft
+                        } else if hi {
+                            pal.text
+                        } else {
+                            pal.chip_text
+                        };
+                        p.text(
+                            Pos2::new(rr.left() + 30.0, rr.center().y),
+                            Align2::LEFT_CENTER,
+                            theme::truncate(&s.label(), rr.width() - 30.0 - right_reserve, 13.5),
+                            egui::FontId::proportional(13.5),
+                            tc,
+                        );
+                        if is_active {
+                            p.text(
+                                Pos2::new(rr.right() - 12.0, rr.center().y),
+                                Align2::RIGHT_CENTER,
+                                "当前启用",
+                                egui::FontId::proportional(11.5),
+                                pal.accent_soft,
+                            );
+                        } else {
+                            let dc = del_r.center();
+                            p.circle_filled(
+                                dc,
+                                11.0,
+                                if del_hover { pal.bad } else { theme::mix(pal.card, pal.text, 0.10) },
+                            );
+                            theme::icon_close(
+                                &p,
+                                dc,
+                                10.0,
+                                if del_hover { Color32::WHITE } else { pal.dim },
+                            );
+                        }
+                        let del_clicked = del_resp.as_ref().map(|r| r.clicked()).unwrap_or(false);
+                        if del_clicked {
+                            self.pending = Some(Act::RemoveSource(s.clone()));
+                        } else if resp.clicked() && !is_active {
+                            self.pending = Some(Act::SwitchSource(s.clone()));
+                        }
+                    }
+                    // 加载配置：融合圆角输入条（透明输入框 + 内嵌「加载」按钮）
+                    let group = Rect::from_min_size(
+                        Pos2::new(c1.min.x + 18.0, c1.min.y + input_y),
+                        Vec2::new(w - 36.0, CFG_INPUT_H),
+                    );
+                    let btn = Rect::from_min_size(
+                        Pos2::new(group.right() - 3.0 - 92.0, group.top() + 4.0),
+                        Vec2::new(92.0, 36.0),
+                    );
+                    let input_rect = Rect::from_min_size(
+                        Pos2::new(group.left() + 1.0, group.top() + 1.0),
+                        Vec2::new(group.width() - 92.0 - 10.0, group.height() - 2.0),
+                    );
+                    theme::draw_field_group(&p, group, false);
+                    let resp = ui.put(
+                        input_rect,
+                        egui::TextEdit::singleline(&mut self.settings_input)
+                            .id(egui::Id::new(ID_SETTINGS_INPUT))
+                            .frame(false)
+                            .hint_text("粘贴配置地址，回车或点右侧「加载」")
+                            .font(egui::FontId::proportional(15.0))
+                            .margin(egui::Margin::symmetric(12.0, 10.0)),
+                    );
+                    if resp.has_focus() {
+                        p.rect_stroke(
+                            group.expand(0.5),
+                            Rounding::same(theme::R_BTN + 0.5),
+                            Stroke::new(2.0, pal.accent),
+                        );
+                    }
+                    if resp.lost_focus() {
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter {
+                            self.pending = Some(Act::LoadSettingsConfig);
+                        }
+                    }
+                    let bresp = theme::hit(ui, btn, "cfg_load_btn");
+                    let focused = self.focus.push(btn, Act::LoadSettingsConfig);
+                    theme::draw_button(
+                        &p,
+                        btn,
+                        focused,
+                        bresp.hovered(),
+                        if self.cfg_loading { "加载中…" } else { "加载" },
+                        true,
+                    );
+                    theme::ensure_visible(ui, btn, focused, self.focus.moved);
+                    if bresp.clicked() {
+                        self.pending = Some(Act::LoadSettingsConfig);
+                    }
+                    // 输入提示（两行）+ 配置警告
+                    theme::text(
+                        &p,
+                        Pos2::new(c1.min.x + 18.0, c1.min.y + hint_y),
+                        &theme::truncate(
+                            "支持：TVBox 订阅地址（http/https）· 本地 JSON 文件路径 · 内联 JSON · 苹果 CMS 接口地址（api.php/provide/vod/）",
+                            w - 36.0,
+                            12.5,
+                        ),
+                        12.5,
+                        pal.faint,
+                    );
+                    theme::text(
+                        &p,
+                        Pos2::new(c1.min.x + 18.0, c1.min.y + hint_y + 18.0),
+                        &theme::truncate(
+                            "加载成功后自动保存并沿用，远程地址失败时回退上次成功缓存；点击上方配置项切换启用（当前启用的置顶），非当前配置可删除",
+                            w - 36.0,
+                            12.5,
+                        ),
+                        12.5,
+                        pal.faint,
+                    );
+                    if let Some(wy) = warn_y {
                         let wmsg = format!("注意：{}", self.cfg_warning);
-                        theme::text(&p, c1.min + Vec2::new(18.0, 94.0), &theme::truncate(&wmsg, w - 40.0, 13.0), 13.0, pal.accent);
+                        theme::text(
+                            &p,
+                            Pos2::new(c1.min.x + 18.0, c1.min.y + wy),
+                            &theme::truncate(&wmsg, w - 36.0, 13.0),
+                            13.0,
+                            pal.accent,
+                        );
                     }
                     y = c1.bottom() + 12.0;
 
-                    // 2. 外观（浅色 / 深色 / 跟随系统）
+                    // 2. 外观（跟随系统 / 浅色 / 深色）
                     let c_app = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
                     theme::soft_shadow(&p, c_app, r);
                     theme::panel_box(&p, c_app, pal.panel, false, r);
@@ -1804,7 +2034,7 @@ impl App {
                     }
                     y = c_app.bottom() + 12.0;
 
-                    // 2.5 播放引擎（v0.3.22）：默认自动检测 WebView2；可切换 MPV；组件可选，最小化分发体积
+                    // 3. 播放引擎：自动检测 WebView2 / 可切换 MPV
                     let wv_ver = crate::webview::webview2_version();
                     let mpv_ok = crate::mpv::Mpv::find_dll().is_some();
                     let eng_pref = crate::webview::EnginePref::parse(&self.native.engine);
@@ -1874,7 +2104,7 @@ impl App {
                     }
                     y = c_eng.bottom() + 12.0;
 
-                    // 2.6 播放控制（v0.3.23）：鼠标静止自动隐藏底部控制栏的等待秒数（默认 10 秒，0 = 永不隐藏）
+                    // 4. 播放控制：鼠标静止自动隐藏底部控制栏的等待秒数（默认 10 秒，0 = 永不隐藏）
                     let c_ctrl = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
                     theme::soft_shadow(&p, c_ctrl, r);
                     theme::panel_box(&p, c_ctrl, pal.panel, false, r);
@@ -1919,7 +2149,7 @@ impl App {
                     }
                     y = c_ctrl.bottom() + 12.0;
 
-                    // 2.7 投屏预缓存（v0.3.24）：老设备兼容投屏提前转码缓存后续内容（含下一集），默认 30 分钟
+                    // 5. 投屏预缓存：老设备兼容投屏提前转码缓存后续内容（含下一集），默认 30 分钟
                     let c_cache = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
                     theme::soft_shadow(&p, c_cache, r);
                     theme::panel_box(&p, c_cache, pal.panel, false, r);
@@ -1964,69 +2194,7 @@ impl App {
                     }
                     y = c_cache.bottom() + 12.0;
 
-                    // 3. 加载配置
-                    let c2 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 160.0));
-                    theme::soft_shadow(&p, c2, r);
-                    theme::panel_box(&p, c2, pal.panel, false, r);
-                    p.rect_stroke(c2, Rounding::same(r), Stroke::new(1.0, pal.line));
-                    theme::section_head(&p, c2.min + Vec2::new(18.0, 14.0), "加载新配置", 15.0);
-                    theme::text(
-                        &p,
-                        c2.min + Vec2::new(18.0, 43.0),
-                        "支持：TVBox 订阅地址（http/https）· 本地 JSON 文件路径 · 内联 JSON · 苹果 CMS 接口地址（api.php/provide/vod/）",
-                        12.5,
-                        pal.dim,
-                    );
-                    // 表单融合（v0.3.9）：输入框 + 「加载」按钮合并成一条圆角输入条
-                    let group = Rect::from_min_size(c2.min + Vec2::new(18.0, 76.0), Vec2::new(w - 36.0, 44.0));
-                    let btn = Rect::from_min_size(
-                        Pos2::new(group.right() - 3.0 - 92.0, group.top() + 4.0),
-                        Vec2::new(92.0, 36.0),
-                    );
-                    let input_rect = Rect::from_min_size(
-                        Pos2::new(group.left() + 1.0, group.top() + 1.0),
-                        Vec2::new(group.width() - 92.0 - 10.0, group.height() - 2.0),
-                    );
-                    theme::draw_field_group(&p, group, false);
-                    let resp = ui.put(
-                        input_rect,
-                        egui::TextEdit::singleline(&mut self.settings_input)
-                            .id(egui::Id::new(ID_SETTINGS_INPUT))
-                            .frame(false)
-                            .hint_text("粘贴配置地址，回车或点右侧「加载」")
-                            .font(egui::FontId::proportional(15.0))
-                            .margin(egui::Margin::symmetric(12.0, 10.0)),
-                    );
-                    if resp.has_focus() {
-                        p.rect_stroke(
-                            group.expand(0.5),
-                            Rounding::same(theme::R_BTN + 0.5),
-                            Stroke::new(2.0, pal.accent),
-                        );
-                    }
-                    if resp.lost_focus() {
-                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter {
-                            self.pending = Some(Act::LoadSettingsConfig);
-                        }
-                    }
-                    let bresp = theme::hit(ui, btn, "cfg_load_btn");
-                    let focused = self.focus.push(btn, Act::LoadSettingsConfig);
-                    theme::draw_button(&p, btn, focused, bresp.hovered(), if self.cfg_loading { "加载中…" } else { "加载" }, true);
-                    theme::ensure_visible(ui, btn, focused, self.focus.moved);
-                    if bresp.clicked() {
-                        self.pending = Some(Act::LoadSettingsConfig);
-                    }
-                    theme::text(
-                        &p,
-                        c2.min + Vec2::new(18.0, 126.0),
-                        "加载成功后会自动保存，并在下次启动时沿用；远程地址失败时会回退到上次成功的缓存。",
-                        12.5,
-                        pal.faint,
-                    );
-                    y = c2.bottom() + 12.0;
-
-                    // 4. 站点列表（含实测响应时间）
+                    // 6. 频道列表（含实测响应时间）
                     let rows = sites_all.len().min(120);
                     let more_txt = if sites_all.len() > rows {
                         format!("，此处仅列出前 {} 个", rows)
@@ -2132,5 +2300,37 @@ impl App {
                     let _ = ui.allocate_exact_size(Vec2::new(w, (y - origin.y).max(10.0)), Sense::hover());
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfg_card_metrics_computes_height_for_rows_and_warning() {
+        // 无配置源：信息 68 + 输入条 44 + 10 + 两行提示 18 + 16+16
+        let (h, list_h, input_y, hint_y, warn_y) = cfg_card_metrics(0, false);
+        assert_eq!(list_h, 0.0);
+        assert_eq!(input_y, 68.0);
+        assert_eq!(hint_y, 122.0);
+        assert_eq!(warn_y, None);
+        assert_eq!(h, 172.0);
+        assert!((h - (hint_y + 50.0)).abs() < 0.01);
+        // 1 个配置源：列表 42，输入条下移到 68+42+12
+        let (h1, l1, i1, t1, w1) = cfg_card_metrics(1, false);
+        assert_eq!(l1, 42.0);
+        assert_eq!(i1, 122.0);
+        assert_eq!(t1, 176.0);
+        assert_eq!(w1, None);
+        assert_eq!(h1, 226.0);
+        // 3 个：3*42 + 2*6 = 138；带警告时卡片加高 22、警告行在第二行提示下方 20
+        let (h3, l3, i3, t3, w3) = cfg_card_metrics(3, true);
+        assert_eq!(l3, 138.0);
+        assert_eq!(i3, 68.0 + 138.0 + 12.0);
+        assert_eq!(t3, i3 + 44.0 + 10.0);
+        assert_eq!(w3, Some(t3 + 18.0 + 20.0));
+        assert_eq!(h3, t3 + 18.0 + 32.0 + 22.0);
+        assert_eq!(h3 - h1, (l3 - l1) + 22.0);
     }
 }

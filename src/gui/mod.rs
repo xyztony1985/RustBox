@@ -38,6 +38,32 @@ pub const ID_TOP_SEARCH: &str = "rb_top_search";
 pub const ID_SITE_FILTER: &str = "rb_site_filter";
 /// 设置页配置输入框的 egui 控件 id
 pub const ID_SETTINGS_INPUT: &str = "rb_settings_input";
+/// 最多保存 / 列表展示的配置源数量
+pub const SOURCES_CAP: usize = 12;
+
+/// 设置页「配置」列表的展示顺序：当前启用的配置永远置顶，其余按保存顺序（最新在前）；去重。
+pub(crate) fn sources_displayed(active: Option<&ConfigSource>, saved: &[ConfigSource]) -> Vec<ConfigSource> {
+    let mut out: Vec<ConfigSource> = Vec::new();
+    if let Some(a) = active {
+        out.push(a.clone());
+    }
+    for s in saved {
+        if Some(s) == active || out.contains(s) {
+            continue;
+        }
+        out.push(s.clone());
+    }
+    out
+}
+
+/// 把一个配置源记入已保存列表：已存在则移到最前，新的插到最前；最多保留 `SOURCES_CAP` 条。返回列表是否变化。
+pub(crate) fn remember_source(saved: &mut Vec<ConfigSource>, src: ConfigSource) -> bool {
+    let before = saved.clone();
+    saved.retain(|s| s != &src);
+    saved.insert(0, src);
+    saved.truncate(SOURCES_CAP);
+    *saved != before
+}
 
 /// 测速并发度与单站超时（350 站实测：并发 10 / 6s 全量约 90s，并发 28 / 5s 约 20~30s）
 const PROBE_CONCURRENCY: usize = 28;
@@ -509,6 +535,13 @@ impl WindowGeom {
     }
 }
 
+/// `data/sources.json`：设置页保存的配置源列表（当前启用的另存于 `data/source.json`）
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SavedSources {
+    #[serde(default)]
+    pub items: Vec<ConfigSource>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NativeData {
     #[serde(default)]
@@ -629,6 +662,12 @@ pub struct App {
     pub cfg_label: String,
     pub cfg_warning: String,
     pub cfg_loading: bool,
+    /// 已保存的配置源列表（最新在前，≤ `SOURCES_CAP` 条；当前启用的配置在界面里置顶显示）
+    pub saved_sources: Vec<ConfigSource>,
+    /// 正在后台加载的配置源（成功后加入 `saved_sources`）
+    cfg_pending: Option<ConfigSource>,
+    /// 本次加载是否来自设置页输入框（成功后清空输入框，切换已保存配置时保留正在输入的内容）
+    cfg_pending_input: bool,
 
     /// 频道测速状态（key → 状态）；菜单顺序由 `sites::channel_order` 实时计算
     pub site_probe: HashMap<String, ProbeState>,
@@ -791,6 +830,16 @@ impl App {
         let warning = state.meta.read().unwrap().warning.clone();
         let cast_compat = native.cast_compat;
         let win_max0 = native.window.map(|g| g.max).unwrap_or(false);
+        // 已保存的配置源列表（sources.json）：上次启用的配置（source.json / state.meta）补进列表并置顶
+        let mut saved_sources: Vec<ConfigSource> = std::fs::read_to_string(native_path.with_file_name("sources.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<SavedSources>(&s).ok())
+            .map(|x| x.items)
+            .unwrap_or_default();
+        let mut sources_dirty = false;
+        if let Some(a) = state.meta.read().unwrap().source.clone() {
+            sources_dirty = remember_source(&mut saved_sources, a);
+        }
 
         let mut app = App {
             rt,
@@ -802,6 +851,9 @@ impl App {
             cfg_label: label,
             cfg_warning: warning,
             cfg_loading: false,
+            saved_sources,
+            cfg_pending: None,
+            cfg_pending_input: false,
             site_probe: HashMap::new(),
             probe_home: HashMap::new(),
             probe_epoch: 0,
@@ -855,6 +907,9 @@ impl App {
             started: Instant::now(),
             win_title: "RustBox".to_string(),
         };
+        if sources_dirty {
+            app.save_sources();
+        }
         app.load_home();
         app.start_probe();
         app
@@ -1235,17 +1290,41 @@ impl App {
         });
     }
 
+    /// 当前启用的配置源（来自已加载配置的元信息）。
+    pub(crate) fn active_source(&self) -> Option<ConfigSource> {
+        self.state.meta.read().unwrap().source.clone()
+    }
+
+    fn save_sources(&self) {
+        let path = self.native_path.with_file_name("sources.json");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let data = SavedSources {
+            items: self.saved_sources.clone(),
+        };
+        if let Ok(s) = serde_json::to_string_pretty(&data) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+
     fn load_config_input(&mut self) {
         let txt = self.settings_input.trim().to_string();
         if txt.is_empty() {
             self.toast("请输入配置地址或本地路径");
             return;
         }
+        self.start_load_source(ConfigSource::auto(&txt), true);
+    }
+
+    /// 后台加载一个配置源；成功后更新当前配置并把该配置源记入已保存列表（置顶）。
+    fn start_load_source(&mut self, src: ConfigSource, from_input: bool) {
         if self.cfg_loading {
             return;
         }
         self.cfg_loading = true;
-        let src = ConfigSource::auto(&txt);
+        self.cfg_pending = Some(src.clone());
+        self.cfg_pending_input = from_input;
         let state = self.state.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -2413,8 +2492,19 @@ impl App {
         match m {
             Msg::ConfigDone(res) => {
                 self.cfg_loading = false;
+                let pending = self.cfg_pending.take();
+                let from_input = std::mem::take(&mut self.cfg_pending_input);
                 match res {
                     Ok(()) => {
+                        // 加载成功的配置源记入已保存列表并置顶；输入框加载成功后清空输入
+                        if let Some(src) = pending {
+                            if remember_source(&mut self.saved_sources, src) {
+                                self.save_sources();
+                            }
+                            if from_input {
+                                self.settings_input.clear();
+                            }
+                        }
                         self.refresh_cfg();
                         self.native.last_site = self
                             .sites
@@ -3108,6 +3198,20 @@ impl App {
                     player::play_from_detail(self);
                 } else {
                     self.toast("该影片没有可播放线路");
+                }
+            }
+            Act::SwitchSource(src) => {
+                if !self.cfg_loading && self.active_source().as_ref() != Some(&src) {
+                    self.start_load_source(src, false);
+                }
+            }
+            Act::RemoveSource(src) => {
+                if self.active_source().as_ref() == Some(&src) {
+                    self.toast("当前启用的配置不能删除，请先切换到其他配置");
+                } else if self.saved_sources.contains(&src) {
+                    self.saved_sources.retain(|s| s != &src);
+                    self.save_sources();
+                    self.toast("已删除配置源");
                 }
             }
             Act::LoadSettingsConfig => {
@@ -4104,5 +4208,45 @@ mod tests {
             "直播 - RustBox"
         );
     }
+    #[test]
+    fn remember_source_dedupes_caps_and_display_keeps_active_on_top() {
+        let a = ConfigSource::url("https://a.example/tv.json");
+        let b = ConfigSource::url("https://b.example/tv.json");
+        let c = ConfigSource::file("/tmp/c.json");
+        let mut saved: Vec<ConfigSource> = Vec::new();
+        assert!(remember_source(&mut saved, a.clone()));
+        assert_eq!(saved, vec![a.clone()]);
+        // 重复记入同一源：移到最前但列表不变
+        assert!(!remember_source(&mut saved, a.clone()));
+        assert_eq!(saved, vec![a.clone()]);
+        // 新源插到最前
+        assert!(remember_source(&mut saved, b.clone()));
+        assert_eq!(saved, vec![b.clone(), a.clone()]);
+        // 再次加载已有源：移到最前
+        assert!(remember_source(&mut saved, a.clone()));
+        assert_eq!(saved, vec![a.clone(), b.clone()]);
+        // 展示顺序：当前启用置顶，其余按保存顺序去重；当前启用不在列表里也照样显示
+        assert_eq!(
+            sources_displayed(Some(&c), &saved),
+            vec![c.clone(), a.clone(), b.clone()]
+        );
+        assert_eq!(sources_displayed(Some(&b), &saved), vec![b.clone(), a.clone()]);
+        assert_eq!(sources_displayed(None, &saved), vec![a.clone(), b.clone()]);
+        // 超过上限只保留最新的 SOURCES_CAP 条
+        for i in 0..SOURCES_CAP + 3 {
+            remember_source(&mut saved, ConfigSource::url(&format!("https://s{i}.example/tv.json")));
+        }
+        assert_eq!(saved.len(), SOURCES_CAP);
+        assert_eq!(
+            saved[0],
+            ConfigSource::url(&format!("https://s{}.example/tv.json", SOURCES_CAP + 2))
+        );
+        // 序列化往返（sources.json）
+        let json = serde_json::to_string(&SavedSources { items: saved.clone() }).unwrap();
+        let back: SavedSources = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.items, saved);
+        // 旧版 / 空文件缺少 items 字段时按空列表处理
+        let empty: SavedSources = serde_json::from_str("{}").unwrap();
+        assert!(empty.items.is_empty());
+    }
 }
-

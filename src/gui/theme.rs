@@ -231,6 +231,10 @@ pub enum Act {
     Favorite,
     PlayDetail,
     LoadSettingsConfig,
+    /// 点击已保存的配置源：切换启用它（加载该配置）
+    SwitchSource(crate::config::ConfigSource),
+    /// 删除一个已保存的配置源（当前启用的不可删）
+    RemoveSource(crate::config::ConfigSource),
     Retry,
     NoOp,
 }

@@ -2212,8 +2212,9 @@ fn advance_next_episode(app: &mut App) -> bool {
 // ───────────────────────────── 绘制 ─────────────────────────────
 
 /// 底部控制条的按钮列表（整行右对齐）：左→右顺序
-/// - 点播：播放/暂停、全屏、投屏、更多、小窗（`-` 快进 / 快退只由键盘 ←/→ 完成；片头 / 片尾 / 换线路 / 换解析在「更多」菜单里）；
-/// - 直播：上一频道、播放/暂停、下一频道、全屏、投屏、小窗。
+/// - 点播：播放/暂停、小窗、全屏、投屏、更多——「小窗」紧挨「全屏」左侧，「更多」永远在最右
+///   （`-` 快进 / 快退只由键盘 ←/→ 完成；片头 / 片尾 / 换线路 / 换解析等不常用功能在「更多」菜单里）；
+/// - 直播：上一频道、播放/暂停、下一频道、小窗、全屏、投屏（没有「更多」菜单）。
 fn btn_list(
     kind: PlayerKind,
     _src_total: usize,
@@ -2223,18 +2224,18 @@ fn btn_list(
     match kind {
         PlayerKind::Vod => vec![
             (PlayerBtn::PlayPause, String::new(), true),
+            (PlayerBtn::Mini, "小窗".to_string(), false),
             (PlayerBtn::Fullscreen, "全屏".to_string(), false),
             (PlayerBtn::Cast, "投屏".to_string(), false),
             (PlayerBtn::More, "更多".to_string(), false),
-            (PlayerBtn::Mini, "小窗".to_string(), false),
         ],
         PlayerKind::Live => vec![
             (PlayerBtn::PrevCh, "上一频道".to_string(), false),
             (PlayerBtn::PlayPause, String::new(), true),
             (PlayerBtn::NextCh, "下一频道".to_string(), false),
+            (PlayerBtn::Mini, "小窗".to_string(), false),
             (PlayerBtn::Fullscreen, "全屏".to_string(), false),
             (PlayerBtn::Cast, "投屏".to_string(), false),
-            (PlayerBtn::Mini, "小窗".to_string(), false),
         ],
     }
 }
@@ -5716,21 +5717,26 @@ mod tests {
         fn kinds(v: &[(PlayerBtn, String, bool)]) -> Vec<PlayerBtn> {
             v.iter().map(|b| b.0).collect()
         }
-        // 点播底栏（整行右对齐）：播放/暂停、全屏、投屏、更多、小窗
+        // 点播底栏（整行右对齐）：播放/暂停、小窗、全屏、投屏、更多（小窗在全屏左侧，更多永远最右）
         let v = btn_list(PlayerKind::Vod, 1, 0, 24);
         let btns = kinds(&v);
         assert_eq!(
             btns,
             vec![
                 PlayerBtn::PlayPause,
+                PlayerBtn::Mini,
                 PlayerBtn::Fullscreen,
                 PlayerBtn::Cast,
-                PlayerBtn::More,
-                PlayerBtn::Mini
+                PlayerBtn::More
             ]
         );
         let labels: Vec<&str> = v.iter().map(|b| b.1.as_str()).collect();
-        assert_eq!(labels, vec!["", "全屏", "投屏", "更多", "小窗"]);
+        assert_eq!(labels, vec!["", "小窗", "全屏", "投屏", "更多"]);
+        // 小窗紧挨全屏左侧；更多永远在最后一个
+        let mini_i = btns.iter().position(|b| *b == PlayerBtn::Mini).unwrap();
+        let full_i = btns.iter().position(|b| *b == PlayerBtn::Fullscreen).unwrap();
+        assert_eq!(full_i, mini_i + 1, "小窗按钮在全屏按钮左边");
+        assert_eq!(btns.last(), Some(&PlayerBtn::More), "更多按钮永远在最右侧");
         // 多线路 + 有解析器：主按钮行不变，换线路 / 换解析在「更多」菜单里
         let rich = btn_list(PlayerKind::Vod, 2, 1, 24);
         assert_eq!(kinds(&rich), btns);
@@ -5756,7 +5762,7 @@ mod tests {
         assert!(marked[0].sub_active);
         assert_eq!(marked[1].sub.as_deref(), Some("00:05"));
         assert!(marked[1].sub_active);
-        // 直播：上一频道 / 播放 / 下一频道 / 全屏 / 投屏 / 小窗（没有更多、没有片头片尾）
+        // 直播：上一频道 / 播放 / 下一频道 / 小窗 / 全屏 / 投屏（没有更多、没有片头片尾）
         let live = kinds(&btn_list(PlayerKind::Live, 0, 0, 0));
         assert_eq!(
             live,
@@ -5764,11 +5770,14 @@ mod tests {
                 PlayerBtn::PrevCh,
                 PlayerBtn::PlayPause,
                 PlayerBtn::NextCh,
+                PlayerBtn::Mini,
                 PlayerBtn::Fullscreen,
-                PlayerBtn::Cast,
-                PlayerBtn::Mini
+                PlayerBtn::Cast
             ]
         );
+        let lmini = live.iter().position(|b| *b == PlayerBtn::Mini).unwrap();
+        let lfull = live.iter().position(|b| *b == PlayerBtn::Fullscreen).unwrap();
+        assert_eq!(lfull, lmini + 1, "直播小窗按钮同样在全屏按钮左边");
         assert!(!live.contains(&PlayerBtn::More));
         assert!(!btns.contains(&PlayerBtn::MarkIntro) && !btns.contains(&PlayerBtn::MarkOutro));
     }
