@@ -2,7 +2,7 @@
 
 > **文档约定**
 >
-> - 本文是 RustBox **唯一的设计文档**，正文只记录截至当前版本（**v0.3.40**）的**最新完整需求与设计**：同一需求多次提出、冲突、反复或被取代时，正文只保留**最终生效的口径**。
+> - 本文是 RustBox **唯一的设计文档**，正文只记录截至当前版本（**v0.3.41**）的**最新完整需求与设计**：同一需求多次提出、冲突、反复或被取代时，正文只保留**最终生效的口径**。
 > - 界面布局与交互细节（坐标、尺寸、颜色、行为）以本文「界面布局规范」「本机播放器」「投屏」为准；实现若与本文不符，视为缺陷。
 > - 改了什么、为什么改记录在独立的 [`CHANGELOG.md`](../CHANGELOG.md)；文末「改动记录」小节给出链接。
 > - 影响全局的坑点集中在「坑点清单」；开发规则见 [`AGENTS.md`](../AGENTS.md)。
@@ -17,7 +17,9 @@
 
 - **WebView2 引擎**：只需 `rustbox.exe` + `WebView2Loader.dll` + 系统 WebView2 Runtime（Win10/11 一般自带）。
 - **MPV 引擎**：另需 `libmpv-2.dll`（约 123MB）。
-- **老设备兼容投屏**：另需 `ffmpeg.exe`（约 105MB，放在 `rustbox.exe` 同目录 / `ffmpeg\` / `ffmpeg\bin\`，或 PATH，或环境变量 `RUSTBOX_FFMPEG`）；自动下载 DLL / 转码组件为预留功能，当前只提示不联网下载。
+- **老设备兼容投屏**：另需 `ffmpeg.exe`（约 105MB，放在 `rustbox.exe` 同目录 / `ffmpeg\` / `ffmpeg\bin\`，或 PATH，或环境变量 `RUSTBOX_FFMPEG`）。
+
+> v0.3.41 起两个可选组件（`ffmpeg.exe`、`libmpv-2.dll`）都可在设置页「可选组件」卡片一键下载（投屏面板缺 `ffmpeg.exe` 时状态行右侧也有内联「下载」），下载后自动校验 SHA-256 并放到组件目录；详见 §2.10。
 
 ---
 
@@ -53,11 +55,12 @@
 - **设置页**（卡片式，自上而下，顺序固定）：
   1. **订阅源**（置于最顶部；订阅摘要 + 已保存订阅源列表 + 加载新订阅输入条合为一张卡片）：已保存订阅源用统一的圆角「选项列表」——一个圆角矩形容器，条目之间用 1px 细线隔开，行悬停变色，当前启用行用强调色底并在右侧打勾（非当前行右侧 × 删除，当前启用不可点、不能删除）；下方融合输入条可录入新订阅源（TVBox 订阅地址 / 本地 JSON / 内联 JSON / 裸 CMS 地址，回车或点「加载」生效，成功后自动保存并置顶，远程失败回退上次成功缓存）；摘要显示频道 / 直播源 / 解析器数量与测速进度，有警告时在卡片底部提示。进入设置页焦点落在「加载」主按钮；输入框聚焦时列表行与「加载」按钮不画焦点环（避免同屏多个强调描边）。已保存订阅源最多 12 条（去重、最新在前，存 `data/sources.json`）。
   2. 外观（跟随系统 / 浅色 / 深色，默认跟随系统）；
-  3. 播放引擎（自动 / WebView2 / MPV，显示 WebView2 Runtime 是否检测到及版本、是否找到 `libmpv-2.dll`，缺 DLL 有「下载（预留）」按钮）；
-  4. 播放控制（控制条自动隐藏秒数：5 / 10 / 30 / 60 秒 / 永不隐藏，默认 10 秒）；
-  5. 投屏预缓存（5 / 15 / 30 / 60 分钟 / 关闭，默认 30 分钟）；
-  6. 频道列表（状态标记、站名 + 标签、地址、实测响应时间，最多列前 120 个）；
-  7. 脚注：版本号 `RustBox v<版本>` + 数据目录 + 快捷键提示。
+  3. 播放引擎（自动 / WebView2 / MPV，显示 WebView2 Runtime 是否检测到及版本、是否找到 `libmpv-2.dll`；缺组件指向下方「可选组件」）；
+  4. 可选组件（v0.3.41）：`ffmpeg.exe` / `libmpv-2.dll` 始终列两行——下载 / 取消 / 重试 / 验证、进度条、状态与失败原因；底部脚注（当前下载源）+「复制下载地址」+「打开组件目录」（见 §2.10、§3.4）；
+  5. 播放控制（控制条自动隐藏秒数：5 / 10 / 30 / 60 秒 / 永不隐藏，默认 10 秒）；
+  6. 投屏预缓存（5 / 15 / 30 / 60 分钟 / 关闭，默认 30 分钟）；
+  7. 频道列表（状态标记、站名 + 标签、地址、实测响应时间，最多列前 120 个）；
+  8. 脚注：版本号 `RustBox v<版本>` + 数据目录 + 快捷键提示。
 - **配置解析**：标准 TVBox `sites / lives / parses` JSON，容错 `//`、`/* */` 注释、尾逗号、数字 / 字符串混用；苹果 CMS v10 适配器支持分类、分页、搜索、详情、多线路 / 选集；解析器支持直链、网页解析（type 0）、JSON 解析（type 1），并发尝试、全失败列出每个解析器记录，支持「换线路」「换解析」。
 - **历史 / 收藏 / 搜索历史**：继续观看 ≤30 条（可单条删除 / 清空），收藏，最近搜索 ≤8 条（浮窗条目 × 单条删除、搜索页芯片右键删除 / 「清空」全部清空）；数据落盘 `data/native.json`。
 
@@ -100,9 +103,9 @@
 - 按本机每个 IPv4 网卡接口逐接口 SSDP 发现（`M-SEARCH` 同时发 `upnp:rootdevice` 与 `MediaRenderer:1`），多网卡 / 虚拟机 / VPN 环境也能找到真实电视；发现结果含名称、型号、地址，最近投屏过的设备排在最前（`cast_recent`，≤8，持久化）。
 - 投屏面板（点控制栏「投屏」或按 `C`；布局见 §3.6）：
   - 打开时**默认不选中任何一项**，点哪一行就直接选中该行并开始连接（选中行强调色 + 右侧勾 +「连接中…」立即出现）；键盘 `↑/↓` 选中、`Enter` 连接选中项；
-  - 底部为单行动作栏（v0.3.39 方案 A，v0.3.40 调整）：左侧是「老设备兼容」开关芯片；「重新搜索」「断开投屏」都靠右，按实际显示的按钮从右往左排（未投屏时「重新搜索」占最右位；投屏中「断开投屏」在最右、「重新搜索」在其左间隔 10）；兼容开关勾选后不整体标黄（底色仍为 `card`，只勾选框 `accent` + 文字 `accent_soft`）；动作栏下方仅一行 12px 短状态（默认「同一局域网 · 电视需能直接访问片源」/ 开启兼容「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」/ 缺 ffmpeg 琥珀色「缺少转码组件 ffmpeg.exe …」），长说明全收进兼容开关的悬停提示；点右上角 × / 空白 / `Esc` 关闭面板；
+  - 底部为单行动作栏（v0.3.39 方案 A，v0.3.40 调整）：左侧是「老设备兼容」开关芯片；「重新搜索」「断开投屏」都靠右，按实际显示的按钮从右往左排（未投屏时「重新搜索」占最右位；投屏中「断开投屏」在最右、「重新搜索」在其左间隔 10）；兼容开关勾选后不整体标黄（底色仍为 `card`，只勾选框 `accent` + 文字 `accent_soft`）；动作栏下方仅一行 12px 短状态（默认「同一局域网 · 电视需能直接访问片源」/ 开启兼容「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」/ 开兼容且缺 ffmpeg 琥珀色「缺少转码组件 ffmpeg.exe（约 105 MB）」+ 右侧内联主按钮「下载」）；内联下载进行中状态行显示「正在下载 ffmpeg.exe xx% · x MB/s」+ 次按钮「取消」+ 状态行下方 3px 细进度条，失败后显示原因 +「重试」，下载完成后自动开启（或保持）「老设备兼容」并提示；关闭面板会取消仍在进行的内联下载（清理临时文件）；面板高度不随下载状态变化；长说明全收进兼容开关的悬停提示；点右上角 × / 空白 / `Esc` 关闭面板；
   - 片源探测、中继启动、预热、向电视下发全部在后台线程进行，界面不冻结（可继续悬停 / 关面板 / 断开），过期结果丢弃；
-  - 「老设备兼容」开关芯片：默认关闭，每次切换立即写入 `cast_compat` 记住状态；悬停提示首句白话「旧设备投屏失败才打开这个选项」，空一行接技术说明，缺 ffmpeg 时追加组件说明；未开启且缺 ffmpeg 时芯片置灰（仍可点，点击按既有逻辑 toast 提示缺组件）；已开启但缺 ffmpeg 时底部状态行变琥珀色警示。
+  - 「老设备兼容」开关芯片：默认关闭，每次切换立即写入 `cast_compat` 记住状态；悬停提示首句白话「旧设备投屏失败才打开这个选项」，空一行接技术说明，缺 ffmpeg 时追加组件说明；未开启且缺 ffmpeg 时芯片置灰（仍可点，点击开启后 toast 提示缺组件并指引点状态行右侧「下载」）；已开启但缺 ffmpeg 时底部状态行变琥珀色警示并在右侧给出内联「下载」按钮。
 - 连接流程：`Stop → SetAVTransportURI → 等状态脱离 TRANSITIONING → Play`（对 701 / 705 等重试）；换集 / 换线路 / 换台自动同步到电视；投屏中由电视控制播放（本机点画面不暂停）；断开 / 退出 / 失败即 `Stop` 并释放资源。
 - 断开投屏（老设备兼容）后本机回到电视播到的位置继续播并提示「已回到上次播放位置 mm:ss」；普通投屏不获取电视进度，回到本机上次播到的位置。
 - 普通投屏（未勾选老设备兼容）：电视直接拉片源地址，从片源开头播，不可拖动进度，不支持自动跳片头片尾；要求电视能直接访问片源（防盗链 / 仅本机可达 / 不支持 HLS 的片源需用老设备兼容）。
@@ -157,6 +160,7 @@
 | `ctrl_hide_secs` | 控制条自动隐藏秒数（默认 10；0 = 永不隐藏） |
 | `cast_precache_secs` | 老设备兼容提前缓存秒数（默认 1800；0 = 关闭；上限 6 小时） |
 | `engine` | 播放引擎偏好：空 / `auto` / `webview2` / `mpv` |
+| `component_mirror` | 可选组件下载源前缀（v0.3.41，默认空 = GitHub Release 固定标签 `components-1`；可填镜像地址；环境变量 `RUSTBOX_COMPONENT_MIRROR` 优先，见 §2.10） |
 
 数据目录下与配置相关的文件：
 
@@ -173,6 +177,20 @@
 - 全局：`↑/↓/←/→` 移动焦点，`Enter` 确认，`Esc/Backspace` 返回，`Tab` 聚焦频道筛选，直接输入或 `/` 搜索，`Delete` 删历史 / 收藏卡；`F` 全屏，`C` 投屏，空格暂停 / 播放。
 - 播放中：`←/→` ±10 秒，`↑` 选中控制条按钮，`PgUp/PgDn` 上一集 / 下一集，`M` 切到小窗播放；控制条隐藏时点击画面先唤出；本机播放时点击画面切换暂停 / 播放（面板 / 浮窗 / 菜单 / 信息卡片打开时点空白只负责收起）。
 - 鼠标：点频道行 / 标签芯片 / 卡片 / 按钮 / 输入框（悬停手型）；设置页点非当前订阅源行切换启用、点该行右侧 × 删除（当前启用行无删除按钮）；进度条悬停看时间气泡（时间标签在进度条左下方）、点击 / 拖动跳转；剧名旁选集入口悬停展开 / 点击固定；「更多」按钮悬停展开 / 点击固定，菜单里「片头」「片尾」行左键记录、右键清除、滚轮微调；投屏中「投屏中」按钮为绿色；投屏面板点设备行即连接；播放面板 / 浮窗点外部收起。
+
+### 2.10 可选组件下载（v0.3.41）
+
+`ffmpeg.exe` 与 `libmpv-2.dll` 不随程序分发，需要时在设置页「可选组件」卡片（或投屏面板缺 `ffmpeg.exe` 时的内联「下载」）按需获取：
+
+- **固定清单**：`src/components.rs` 内置组件包版本 `r1` 的清单——`ffmpeg.exe.zip` 38,876,033 字节（SHA-256 `fb9e3d6f…a0123dc`）解压为 `ffmpeg.exe` 105,423,872 字节（`3256173f…8edec`）；`libmpv-2.dll.zip` 48,015,295 字节（`cfe4ac8d…0b80876`）解压为 `libmpv-2.dll` 123,267,584 字节（`7d7a5f6a…506ec8`）。同一清单在 GitHub Release `components-1` 的 `manifest.json` 也有一份，程序内置清单作为兜底（不依赖联网取清单）。
+- **下载源**：默认 `https://github.com/xyztony1985/RustBox/releases/download/components-1/`（固定标签，不随最新 Release 变化）；可用 `native.json` 的 `component_mirror`（如 `https://mirror.example.com/rb/`）或环境变量 `RUSTBOX_COMPONENT_MIRROR` 换成镜像，优先级「环境变量 → `component_mirror` → 默认」；空串 / 纯空白视为未配置，末尾有无 `/` 均可。
+- **组件目录**：优先 `rustbox.exe` 同目录（可写时）；不可写则回落 `%LOCALAPPDATA%\RustBox\components`；`find_ffmpeg` / `Mpv::find_dll` 会在这里查找。手动放在程序目录 / `ffmpeg\` / PATH / `RUSTBOX_FFMPEG` 的版本同样被识别。
+- **下载流程**（后台线程 `rb-comp-<key>`，可取消）：连接（15 秒超时）→ 流式下载到 `<组件目录>/<zip>.part`（64KB 缓冲，边下边算 zip 的 SHA-256，每 ≥0.12 秒采样速度，30 分钟总超时）→ 比对 zip 大小与 SHA-256 → 解压唯一同名条目到 `<组件目录>/<file>.tmp`（边解边算 SHA-256）→ 比对解压后大小与 SHA-256 → 原子改名到最终文件。任何失败 / 取消都会清理 `.part` 与 `.tmp`。
+- **错误文案**：`连接超时，请检查网络；可在 native.json 配置 component_mirror 换下载源`、`下载地址不可用（HTTP xxx）`、`文件校验失败（SHA-256 不一致），已删除临时文件；请重试或换下载源`、`组件文件校验失败（解压后的 … 与内置清单不一致）`、`无法写入 …（文件可能正被占用 / 请检查磁盘空间与权限）`；失败后设置页行内显示红字原因 + 按钮变「重试」，投屏面板状态行显示原因并可「重试」。
+- **验证**：已就绪行右侧「验证」按钮后台重算已安装文件的 SHA-256 与内置清单比对——一致提示「校验通过：与内置组件包 r1 一致」并显示「已就绪 · r1」；不一致（手动放置的其他版本）显示琥珀色「已就绪（手动放置的版本）」并提示仍可使用；不删除用户文件。
+- **设置页卡片布局**（纯函数 `comp_card_h` / `comp_row_rect` / `comp_row_btn` / `comp_foot_btns`，见 §3.4）：固定高 `66 + 2×78 + 44 + 4 = 270`，两个组件始终都列两行（未安装也显示）；每行右侧只显示一个主操作按钮（按状态：下载 / 取消 / 重试 / 验证），行内三行文字（文件名 + 约大小 / 用途 + 压缩包大小 → 解压后大小 / 状态），下载中在状态行下方画 4px 进度条；卡片底部脚注显示当前下载源，右侧从右往左「打开组件目录」「复制下载地址」（复制两条 zip 的完整 URL，可手动下载兜底）。
+- **投屏面板内联下载**（纯函数 `cast_hint_row`，见 §3.6）：开启「老设备兼容」且缺 `ffmpeg.exe` 时，状态行右侧出现 84×28 内联按钮「下载」（失败后「重试」）；下载中按钮变「取消」、状态行下方 3px 细进度条、文案「正在下载 ffmpeg.exe xx% · x MB/s」；下载完成后自动开启（若期间被关掉）/ 保持「老设备兼容」并 toast 提示；内联下载由面板发起时关闭面板会取消并清理临时文件。
+- **测试钩子**：`RUSTBOX_COMPONENT_MIRROR` 环境变量与 `native.json.component_mirror` 都可指向本地 mock 服务，真窗口回归不访问公网。
 
 ---
 
@@ -237,11 +255,12 @@
      - **焦点**：进入设置页焦点落在「加载」主按钮（`ring_strong`）；输入框聚焦时列表行与「加载」按钮不画焦点环（避免同屏多个强调描边）。
      - **提示与警告**：两行 12.5px `dim`（`left + 18`、距顶 `hint_y` 与 `hint_y + 18`，截断 宽 − 36）——第一行「支持：TVBox 订阅地址（http/https）· 本地 JSON 文件路径 · 内联 JSON · 苹果 CMS 接口地址（api.php/provide/vod/）」；第二行「加载成功后自动保存并沿用，远程地址失败时回退上次成功缓存；点击上方订阅源切换启用（当前启用的置顶），非当前订阅源可删除」；`cfg_warning` 非空时下一行 13px `accent`「注意：{warning}」（距顶 `warn_y`，截断）。
   2. **外观**：高 112。说明「界面主题。默认「跟随系统」；右上角的图标按钮也能一键切换浅色 / 深色（右键恢复跟随系统）。播放画面始终保持暗色。」；三个芯片 112×34、字号 13.5、距顶 68，起于 `left + 18`、步进 122：跟随系统 / 浅色 / 深色，当前项激活。
-  3. **播放引擎**：高 172。说明「默认「自动」：检测到系统自带的 WebView2 就用它播放（无需分发 libmpv-2.dll），否则用 MPV；转码组件 ffmpeg.exe 仅在启用「老设备兼容」投屏时才需要。」；三个芯片 112×34、字号 13.5、距顶 68、步进 122：自动 / WebView2 / MPV；状态行距顶 112（12.5px）：检测到 Runtime 显示「WebView2：已检测到 WebView2 Runtime {版本}」（`ok`），否则「WebView2：未检测到 WebView2 Runtime（安装后即可使用）」（`dim`）；距顶 134（12.5px）：找到 DLL「MPV：已找到 libmpv-2.dll」（`ok`），否则「MPV：未找到 libmpv-2.dll（切到 MPV 引擎时需要；自动下载为预留功能，暂未实现）」（`faint`），同时卡片右侧（`right − 18 − 118`、距顶 128）显示 118×28 次按钮「下载（预留）」。
-  4. **播放控制**：高 112。说明「播放时鼠标静止多少秒后自动隐藏底部控制栏（默认 10 秒）；选「永不隐藏」即一直显示。也可在 native.json 的 ctrl_hide_secs 填任意秒数（0 = 永不隐藏）。」；五个芯片高 34、字号 13.5、距顶 68、间距 10：5 秒 / 10 秒 / 30 秒 / 60 秒各宽 86，「永不隐藏」宽 112，当前值激活。
-  5. **投屏预缓存**：高 112。说明「老设备兼容投屏（本机转码）时提前转码并缓存后续内容，包含下一集；暂停播放时也继续缓存。默认 30 分钟，选「关闭」则仍边转边播。也可在 native.json 的 cast_precache_secs 填任意秒数（0 = 关闭）。」；五个芯片高 34、字号 13.5、距顶 68、间距 10：5 / 15 / 30 / 60 分钟各宽 92，「关闭」宽 86，当前值激活。
-  6. **频道列表**：高 `54 + 行数×30 + 16`（最小 98），行数 = `min(总频道数, 120)`。标题 14.5px「频道列表（共 N 个〔，此处仅列出前 120 个〕；绿色可用 / 红色暂不支持；右侧为实测响应时间）」；首行距顶 48，行步进 30；空时显示 13.5px `dim`「尚无频道：请在上方加载订阅源」。每行：`left + 18` 标记 14px（受支持 `✓` `ok` / 不支持 `✗` `bad`）；`left + 44` 站名 13.5px（截断 240；受支持 `text`，不支持 `dim`）；`left + 300` 详情 12.5px `faint`（受支持：`[标签] {api}` 或 `[分组] {api}`，无标签与分组时为 `{api}`；不支持：原因，缺省「类型 {api} 暂不支持」；截断 `宽 − 44 − 260 − 76`，最小 80）；`right − 18` 延迟 12.5px（同频道列表徽标；不支持显示「—」`faint`）。
-  7. **脚注**：12.5px `faint`，距上一卡片 14：第一行「RustBox v{版本} 原生客户端 · 数据目录 {路径}」；第二行（+20）「快捷键：方向键移动 · Enter 确认 · Esc/Backspace 返回 · Tab 筛选频道 · 直接输入或按 / 搜索 · F 全屏 · 播放中按 ↑ 选中控制条按钮（进度条可点/拖、全屏、投屏）· 首页历史卡片悬停或选中后按 Delete 删除记录」。页尾留 48。
+  3. **播放引擎**：高 172。说明「默认「自动」：检测到系统自带的 WebView2 就用它播放，否则用 MPV。MPV 引擎和「老设备兼容」投屏用到的组件可在下方「可选组件」下载。」；三个芯片 112×34、字号 13.5、距顶 68、步进 122：自动 / WebView2 / MPV；状态行距顶 112（12.5px）：检测到 Runtime 显示「WebView2：已检测到 WebView2 Runtime {版本}」（`ok`），否则「WebView2：未检测到 WebView2 Runtime（安装后即可使用）」（`dim`）；距顶 134（12.5px）：找到 DLL「MPV：已找到 libmpv-2.dll」（`ok`），否则「MPV：未找到 libmpv-2.dll（切到 MPV 引擎时需要，可在下方「可选组件」下载）」（`dim`）。v0.3.41 起此卡不再有「下载（预留）」按钮，下载统一在下方「可选组件」卡片。
+  4. **可选组件**（v0.3.41）：高 270（`comp_card_h()`）。标题「可选组件」；说明行「按需下载，不随安装包分发；下载后自动校验 SHA-256 并直接生效（放在 rustbox.exe 同目录，只读时放 %LOCALAPPDATA%\RustBox\components）。」；下面固定两行（行高 78，左右内缩 18，行间 1px `line` 分隔线）：0 = `ffmpeg.exe`，1 = `libmpv-2.dll`。行内左侧三行：文件名 14.5px `text` + 同行偏右 12px `dim`「约 {解压后大小}」；用途 12px `dim`「{purpose} · 压缩包 {zip 大小} → 解压后约 {大小}」；状态 12px（`row_status_text`：未安装 `dim` / 连接中 / `xx% · 已下 / 总 · 速度` / 校验中 / 解压并校验中（下载中统一 `accent_soft`）/ 已就绪 `ok` / 已就绪 · r1 `ok` / 已就绪（手动放置的版本）`warn` / 失败：{原因} `bad`）。下载 / 校验 / 解压中在状态行下方（距行顶 68）画 4px 进度条（底 `line`，填充 `accent`）。右侧唯一主操作按钮 96×32（靠行右缘、距行顶 12）：下载中「取消」（次按钮）、已安装「验证」（次按钮）、失败「重试」（主按钮）、未安装「下载」（主按钮），悬停有说明。底部脚注 12px `dim`「下载源：{GitHub Release / 镜像前缀}（可在 native.json 的 component_mirror 换成镜像）· 校验不通过会自动删除临时文件」；右下从右往左：`108×30` 次按钮「打开组件目录」（最右，`right − 18`）、「复制下载地址」（其左间隔 10）。
+  5. **播放控制**：高 112。说明「播放时鼠标静止多少秒后自动隐藏底部控制栏（默认 10 秒）；选「永不隐藏」即一直显示。也可在 native.json 的 ctrl_hide_secs 填任意秒数（0 = 永不隐藏）。」；五个芯片高 34、字号 13.5、距顶 68、间距 10：5 秒 / 10 秒 / 30 秒 / 60 秒各宽 86，「永不隐藏」宽 112，当前值激活。
+  6. **投屏预缓存**：高 112。说明「老设备兼容投屏（本机转码）时提前转码并缓存后续内容，包含下一集；暂停播放时也继续缓存。默认 30 分钟，选「关闭」则仍边转边播。也可在 native.json 的 cast_precache_secs 填任意秒数（0 = 关闭）。」；五个芯片高 34、字号 13.5、距顶 68、间距 10：5 / 15 / 30 / 60 分钟各宽 92，「关闭」宽 86，当前值激活。
+  7. **频道列表**：高 `54 + 行数×30 + 16`（最小 98），行数 = `min(总频道数, 120)`。标题 14.5px「频道列表（共 N 个〔，此处仅列出前 120 个〕；绿色可用 / 红色暂不支持；右侧为实测响应时间）」；首行距顶 48，行步进 30；空时显示 13.5px `dim`「尚无频道：请在上方加载订阅源」。每行：`left + 18` 标记 14px（受支持 `✓` `ok` / 不支持 `✗` `bad`）；`left + 44` 站名 13.5px（截断 240；受支持 `text`，不支持 `dim`）；`left + 300` 详情 12.5px `faint`（受支持：`[标签] {api}` 或 `[分组] {api}`，无标签与分组时为 `{api}`；不支持：原因，缺省「类型 {api} 暂不支持」；截断 `宽 − 44 − 260 − 76`，最小 80）；`right − 18` 延迟 12.5px（同频道列表徽标；不支持显示「—」`faint`）。
+  8. **脚注**：12.5px `faint`，距上一卡片 14：第一行「RustBox v{版本} 原生客户端 · 数据目录 {路径}」；第二行（+20）「快捷键：方向键移动 · Enter 确认 · Esc/Backspace 返回 · Tab 筛选频道 · 直接输入或按 / 搜索 · F 全屏 · 播放中按 ↑ 选中控制条按钮（进度条可点/拖、全屏、投屏）· 首页历史卡片悬停或选中后按 Delete 删除记录」。页尾留 48。
 
 ### 3.5 播放界面（`draw_player`）
 
@@ -279,12 +298,14 @@
   - 行 i：`list_top + i × 44`，高 44、横向铺满、手型光标；`picked = s.sel == Some(i) || active == 设备名`：选中 / 已投屏行填 `accent_deep`（悬停 `mix(accent_deep, accent, 0.10)`），其余行悬停填 `card_hi`、常态显示容器 `card` 底；行间 1px `line` 细分隔线（左右各内缩 14px；首行上方、末行下方不画），首行 / 末行高亮按 `R_LIST` 裁圆角（`list_row_rounding`）。左侧 `icon_cast` 20px 于 `(left + 24, 行中心)`（选中 `accent_soft`，否则 `accent`）；名称 14.5px 起于 `(left + 46, top + 5)`、副行 11.5px `dim` 起于 `(left + 46, top + 24)`（`{地址}` 或 `{地址} · {型号}`），选中行两行文字均为 `accent_soft`，截断宽 `行宽 − 46 − 112`。选中行右端：`icon_check` 20px `accent` 于 `(right − 24, 行中心)`；其左侧 18px 处右对齐 11.5px `accent_soft` 状态文字——已连接「已投屏」、`busy && selected` 时「连接中…」，其余不显示。点击且非 `busy`、非 `scanning` → 选中该行并连接（连接成功后投屏面板自动关闭）。
 - **单行动作栏**（`btn_y`，高 36，同一行；几何由纯函数 `cast_action_row(card, btn_y, active)` 给出）：
   - **「老设备兼容」开关芯片**（左 `left + 20`，122×36，圆角 `R_BTN = 10`，手型光标）：开 → **不整体标黄**，底色仍 `card`（悬停 `card_hi`）+ 1px 描边 `mix(line, accent, 0.45)`（悬停 `0.6`）+ 文字 `accent_soft`；关 → 底 `card` + 1px `line` 描边 + 文字 `dim`（悬停 `card_hi` + 描边 `mix(line, accent, 0.5)` + 文字 `text`）；关且缺 ffmpeg → 置灰（底 `rgb(24,29,42)`、描边 `rgb(42,50,68)`、文字 `faint`，仍可点击）。左侧 16×16 小方框（`left + 12`，垂直居中，圆角 4）：开 = `accent` 底 + 1.8px `accent_text` 勾；关 = `rgb(22,27,40)` 底 + 1.2px `rgb(70,84,112)` 描边（置灰时 `rgb(54,64,86)`）。文字 13.5px 于 `(left + 36, 中心)`「老设备兼容」——开关只留短名，长说明收进悬停提示。
-  - **悬停提示**（纯函数 `cast_compat_tip`）：首句白话「旧设备投屏失败才打开这个选项」，空一行接技术说明「开启后由本机把片流转成电视能播的格式再发送：电视不支持 HLS（m3u8）或片源有防盗链时使用，可拖动进度；首次使用请在 Windows 防火墙弹窗点「允许访问」。」；缺 ffmpeg 时追加「未找到转码组件 ffmpeg.exe：请放到 rustbox.exe 同目录。」。点击且非 `busy` → 立即切换并写 `cast_compat`（单测 `cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`）。
+  - **悬停提示**（纯函数 `cast_compat_tip`）：首句白话「旧设备投屏失败才打开这个选项」，空一行接技术说明「开启后由本机把片流转成电视能播的格式再发送：电视不支持 HLS（m3u8）或片源有防盗链时使用，可拖动进度；首次使用请在 Windows 防火墙弹窗点「允许访问」。」；缺 ffmpeg 时追加「未找到转码组件 ffmpeg.exe：点状态行右侧的「下载」即可自动安装（也可手动放到 rustbox.exe 同目录）。」；缺组件且关态时芯片置灰，点击仍可开启（开启后 toast 指引点「下载」）。点击且非 `busy` → 立即切换并写 `cast_compat`（单测 `cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`）。
   - **右侧按钮组**（次按钮样式，均 104×36，**靠右、按实际显示的按钮从右往左排**）：最右位 `right − 20 − 104`；已投屏时「断开投屏」占最右位、「重新搜索」紧挨其左（间隔 10，`右按钮左缘 − 10 − 104`）；未投屏时「重新搜索」直接占最右位（按钮组中间留白）。扫描中「重新搜索」显示「搜索中…」并禁用（禁用态：底 `rgb(24,29,42)`、1px `rgb(42,50,68)` 描边、14px `faint` 居中）。
-- **一行短状态**（`left + 24`、`hint_y`、12px、截断 `宽 − 48`，纯函数 `cast_hint`，单测 `cast_hint_is_one_short_line_with_three_states`）：
-  - 已开兼容但缺 ffmpeg → `warn` 琥珀色「缺少转码组件 ffmpeg.exe · 请放到 rustbox.exe 同目录（自动下载暂未实现）」；
-  - 已开兼容 → `dim`「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」；
+- **一行短状态**（`left + 24`、`hint_y + 6` 垂直居中、12px，纯函数 `cast_hint` / `components::cast_missing_hint`，单测 `cast_hint_is_one_short_line_with_three_states` / `cast_hint_row_keeps_text_clear_of_inline_download_button`）：
+  - 已开兼容但缺 ffmpeg（v0.3.41）：琥珀 `warn`「缺少转码组件 ffmpeg.exe（约 105 MB）」，有下载失败原因时追加「：{原因}」；文字截断宽在右侧内联按钮左侧 10px 截止（`cast_hint_row`：无按钮时 `宽 − 48`，有按钮时 `按钮左 − 10 − (left + 24)`）；
+  - 正在内联下载（无论兼容开关当前是否开着）：`accent_soft`「正在连接下载 ffmpeg.exe…」/「正在下载 ffmpeg.exe {xx}% · {速度}」/「正在校验 ffmpeg.exe…」/「正在解压 ffmpeg.exe…」；下方（`hint_y + 19`，高 3、左右内缩 24）画细进度条（底 `rgb(34,42,60)`，填充 `accent`），不占卡片高度；
+  - 已开兼容（ffmpeg 就绪）→ `dim`「本机转码中继 · 首次使用请在 Windows 防火墙弹窗点「允许访问」」；
   - 默认 → `faint`「同一局域网 · 电视需能直接访问片源」。
+- **内联下载按钮**（v0.3.41，`cast_hint_row(card, hint_y, has_btn)`）：仅当「正在内联下载」或「已开兼容且缺 ffmpeg」时显示，84×28 靠卡片右缘（`right − 20`，`hint_y − 8`）；文案与样式：下载中「取消」（次按钮）、失败有原因「重试」（主按钮）、否则「下载」（主按钮）；点击 → `CompId::Ffmpeg` 用 `native.component_mirror` 启动下载（`cast_inline_dl = true`）/ 取消。下载完成时若由内联面板发起：清 `cast_inline_dl`，若兼容已被关掉则自动重新开启并写 `cast_compat`，toast「转码组件 ffmpeg.exe 已就绪，老设备兼容投屏可以用了」；失败 / 取消清 `cast_inline_dl`。面板关闭（`cast_close`）时若内联下载仍在进行则取消（清理临时文件）。
 
 ### 3.7 主题与配色
 
@@ -307,10 +328,11 @@
 | `src/dlna.rs` | SSDP 逐接口发现、设备描述解析、AVTransport SOAP（Stop → SetURI → 等就绪 → Play 重试 → Stop） |
 | `src/castrelay.rs` | 老设备兼容投屏中继：HLS 快速路径（m3u8 获取 / 裁剪）、点播 HLS 分片表缓存（5 分钟 / 8 条）与分片帧率缓存、探测、ffmpeg 参数、MPEG-TS 流式输出、本机 HTTP `/cast/<token>.ts` 与 `/cast/<token>.m3u8`、磁盘缓存 + 时间背压、会话世代号、状态快照、排障日志 |
 | `src/mpv.rs` | libmpv 动态加载与播放器封装（D3D11 渲染到子窗口、`hwdec=auto-safe`） |
+| `src/components.rs` | 可选组件（v0.3.41）：固定清单 r1（`CompId` / 大小 / SHA-256）、下载源解析（环境变量 → `component_mirror` → GitHub Release 标签 `components-1`）、后台下载线程（`.part` 流式 + zip SHA-256 → 解压 `.tmp` + SHA-256 → 原子改名）、取消清理、已安装文件验证、`CompStore` 状态（进度 / 失败原因 / 验证结果 / 事件 `CompEvent`）、设置页与投屏面板文案纯函数（`row_status_text` / `cast_missing_hint`） |
 | `src/webview.rs` / `web/wv.html` / `web/wv.js` | WebView2 播放引擎（`<video>` + hls.js、命令 / 事件桥、加载层、缓冲上报） |
-| `src/gui/mod.rs` | `App`、路由与状态机、已保存订阅源列表与切换 / 删除（`sources.json`、`sources_displayed`、`remember_source`、`SOURCES_CAP`）、消息循环（`Msg`）、toast 状态与限频重绘、投屏会话管理（`cast_*`、`spawn_cast_play`、`spawn_cast_next_prefetch`、`try_adopt_next_relay`、平滑切换状态机 `CastGoal` / `CastSwitch`：后台准备新中继、预热就绪后下发、成功才停旧中继、排队与失败兜底）、窗口标题、窗口几何 |
+| `src/gui/mod.rs` | `App`、路由与状态机、已保存订阅源列表与切换 / 删除（`sources.json`、`sources_displayed`、`remember_source`、`SOURCES_CAP`）、消息循环（`Msg`，含 `CompVerified`）、可选组件状态（`App.comp: CompStore`、`comp_verify_bg`、`comp_open_dir`、`handle_comp_events`、`cast_inline_dl`）、toast 状态与限频重绘、投屏会话管理（`cast_*`、`spawn_cast_play`、`spawn_cast_next_prefetch`、`try_adopt_next_relay`、平滑切换状态机 `CastGoal` / `CastSwitch`：后台准备新中继、预热就绪后下发、成功才停旧中继、排队与失败兜底）、窗口标题、窗口几何 |
 | `src/gui/player.rs` | 播放界面绘制（控制条、进度条与时间气泡、按钮、更多菜单与行说明浮窗、选集浮窗、信息卡片与复制按钮、暂停浮标、投屏面板、小窗播放 `draw_mini_player`、toast 布局 / 折行 / 时长 / 动画纯函数）、键盘 / 鼠标交互、播放状态机（选择线路 / 解析 / 续播 / 自动连播 / 片头片尾 / 进度记忆） |
-| `src/gui/views.rs` | 点播双栏（左侧频道栏）/ 首页 / 列表 / 详情 / 搜索 / 直播 / 收藏 / 设置页（顶部合并「订阅源」卡片的订阅源列表 + 输入条，`cfg_card_metrics` 布局） |
+| `src/gui/views.rs` | 点播双栏（左侧频道栏）/ 首页 / 列表 / 详情 / 搜索 / 直播 / 收藏 / 设置页（顶部合并「订阅源」卡片的订阅源列表 + 输入条，`cfg_card_metrics` 布局；「可选组件」卡片 `comp_card_h` / `comp_row_rect` / `comp_row_btn` / `comp_foot_btns`） |
 | `src/gui/theme.rs` | 调色板、圆角 / 阴影 / 颜色混合、矢量图标、`ThemePref`、按钮 / 芯片 / 输入条绘制、焦点系统 |
 | `src/gui/sites.rs` | 频道名解析、标签统计与清洗、筛选与响应时间排序 |
 | `src/win.rs` | Win32 集成：原生标题栏配色、exe 图标、分层浮窗（暂停浮标 / 信息卡片与复制按钮 / 时间气泡 / 选集浮窗 / 更多菜单 / 菜单说明浮窗 / toast 浮窗 `RustBoxToast`（整窗 alpha 淡入淡出）；鼠标穿透、命中测试与事件转发）、剪贴板写入、全屏 / 最大化窗口几何 |
@@ -319,9 +341,10 @@
 
 ## 5. 测试与验证
 
-- **单元与集成测试**：`cargo test --release` → **133 项全部通过**（另有 1 项 `#[ignore]` 的手动局域网发现测试 `manual_lan_discover`）。`castrelay::tests` 20 项（真实 ffmpeg 直拷 / 转码 / 起点偏移 / HLS 快速路径只抓目标分片 / 帧率探测 / HLS 播放列表缓存复用，`bin/ffmpeg.exe` 不存在时自动跳过）；`gui::mod::tests` 含平滑切换目标替换 / 下发阶段排队（`cast_switch_prefers_latest_goal_and_queues_while_pushing`）、订阅源去重置顶与上限（`remember_source_dedupes_caps_and_display_keeps_active_on_top`）、最近搜索去重置顶 / 忽略空词 / 上限 8 条 / 单条删除（`search_history_dedupes_moves_to_front_trims_and_caps`）、搜索历史浮窗位于搜索条正下方并夹在窗口内（`search_popup_sits_below_anchor_and_stays_inside_screen`）；`gui::theme::tests` 含列表行圆角只裁容器首末行（`list_row_rounding_only_rounds_container_edges`）；`gui::views::tests` 含配置卡片高度与警告行布局（`cfg_card_metrics_computes_height_for_rows_and_warning`）；`gui::player::tests` 含进度条满宽与时间标签位置、按钮行右对齐（含小窗按钮）、时间气泡浮窗样式、更多菜单项与悬停展开、选集胶囊放大、选集浮窗几何与滚动、信息卡片复制按钮布局、菜单行说明文案与浮窗几何、小窗几何与底部按钮布局（`mini_card_geom_sits_bottom_right_with_16x9_video`、`mini_footer_buttons_sit_inside_and_leave_room_for_title`）、投屏面板单行动作栏布局 `cast_panel_metrics_single_action_row_and_one_status_line` / 动作栏右侧按钮从右往左排 `cast_action_row_packs_buttons_from_right_edge` / 一行短状态三态 `cast_hint_is_one_short_line_with_three_states` / 兼容芯片悬停提示首句白话 `cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`、toast 时长 / 折行 / 位置 / 动画 / 浮窗绘制指令；`win::tests` 含复制按钮命中换算。
+- **单元与集成测试**：`cargo test --release` → **142 项全部通过**（另有 1 项 `#[ignore]` 的手动局域网发现测试 `manual_lan_discover`）。`components::tests` 7 项（固定清单一致性、默认地址与镜像、大小 / 速度 / 进度文案、缺组件四种状态文案、zip 解压与取消、失败下载事件与重试清错、取消清理临时文件；测试不改进程级环境变量，避免并行竞态）；`gui::player::tests` 新增 `cast_hint_row_keeps_text_clear_of_inline_download_button`、`gui::views::tests` 新增 `comp_card_geometry_lists_two_rows_and_footer_buttons`。`castrelay::tests` 20 项（真实 ffmpeg 直拷 / 转码 / 起点偏移 / HLS 快速路径只抓目标分片 / 帧率探测 / HLS 播放列表缓存复用，`bin/ffmpeg.exe` 不存在时自动跳过）；`gui::mod::tests` 含平滑切换目标替换 / 下发阶段排队（`cast_switch_prefers_latest_goal_and_queues_while_pushing`）、订阅源去重置顶与上限（`remember_source_dedupes_caps_and_display_keeps_active_on_top`）、最近搜索去重置顶 / 忽略空词 / 上限 8 条 / 单条删除（`search_history_dedupes_moves_to_front_trims_and_caps`）、搜索历史浮窗位于搜索条正下方并夹在窗口内（`search_popup_sits_below_anchor_and_stays_inside_screen`）；`gui::theme::tests` 含列表行圆角只裁容器首末行（`list_row_rounding_only_rounds_container_edges`）；`gui::views::tests` 含配置卡片高度与警告行布局（`cfg_card_metrics_computes_height_for_rows_and_warning`）；`gui::player::tests` 含进度条满宽与时间标签位置、按钮行右对齐（含小窗按钮）、时间气泡浮窗样式、更多菜单项与悬停展开、选集胶囊放大、选集浮窗几何与滚动、信息卡片复制按钮布局、菜单行说明文案与浮窗几何、小窗几何与底部按钮布局（`mini_card_geom_sits_bottom_right_with_16x9_video`、`mini_footer_buttons_sit_inside_and_leave_room_for_title`）、投屏面板单行动作栏布局 `cast_panel_metrics_single_action_row_and_one_status_line` / 动作栏右侧按钮从右往左排 `cast_action_row_packs_buttons_from_right_edge` / 一行短状态三态 `cast_hint_is_one_short_line_with_three_states` / 兼容芯片悬停提示首句白话 `cast_compat_tip_leads_with_plain_language_and_keeps_tech_detail`、toast 时长 / 折行 / 位置 / 动画 / 浮窗绘制指令；`win::tests` 含复制按钮命中换算。
 - **真实片源端到端验证**（公网 HLS 点播，46:10，第 30 分钟起播）：`relay_start took ≈ 3.1s start_ms=1798492 dur_ms=2770612 live=false trimmed=true`，ffmpeg 0.4ms 取走 27339 字节裁剪列表并直接抓目标分片，`wait_ready(256_000, 2000)` ≈ 5.5s，电视取流首字节 12ms。
 - **真窗口回归**（脚本放仓库外 `.tools/`，不上传；用 mock 站点 + 真实窗口驱动脚本校验坐标、颜色、剪贴板与自动收起）：
+  - 可选组件与投屏面板内联下载（v0.3.41，`.tools/drive_v341.py` 56 项通过；沙箱 `.tools/run341/` 运行 exe，组件目录即沙箱目录，`.tools/comp_mock.py` 以 404 / slow≈1.5MB/s / med≈8MB/s / ok 模式提供真实 zip）：设置页「可选组件」卡片固定高 270、两行均列出；404 → 红字原因 + 主按钮「重试」且无临时文件；慢速重试 → `accent_soft` 状态文字 + 进度条出现并递增 + 次按钮「取消」；取消 → 进度条 / 临时文件清理、状态回「未安装」、主按钮回「下载」；ok → `ffmpeg.exe` 落盘、SHA-256 与内置 r1 一致、行状态绿字「已就绪 · r1」、按钮变次按钮「验证」；验证一致 → 顶部 toast 反馈且保持绿字；手动放置的假 `libmpv-2.dll` 行初始绿色「已就绪」，点「验证」后变琥珀色「已就绪（手动放置的版本）」+ toast；「复制下载地址」→ 剪贴板为镜像前缀的两行 zip URL。投屏面板（`cast_compat=true` 且缺 ffmpeg）：琥珀警示「缺少转码组件 ffmpeg.exe（约 105 MB）」+ 右侧内联主按钮「下载」（right − 20）；慢速下载 → `accent_soft` 进度文案 + 3px 进度条递增 + 次按钮「取消」、面板高度不变（298 = 166+3×44）；取消 → 恢复琥珀警示 + 主按钮、无临时文件；med 下载中途点兼容芯片关掉 → 勾选框回未选、进度 / 取消仍在，下完自动重新勾选并写回 `native.json.cast_compat=true`、toast「转码组件 ffmpeg.exe 已就绪…」、状态行变 `dim` 中继说明（无琥珀像素）、内联按钮消失、进度条消失；`ffmpeg.exe` SHA-256 一致；
   - 投屏面板动作栏调整（v0.3.40，`.tools/drive_v340.py` 31 项通过）：兼容芯片勾选后底色仍 `card`（非黄色块）、勾选框 `accent`、文字变 `accent_soft`（关态无 `accent_soft` 文字）；空闲时右侧最右位是「重新搜索」、其左邻位为空，芯片与右侧按钮组间留白；投屏中右侧从右往左依次「断开投屏」「重新搜索」（间隔 10、同一行），选中行仍 `accent_deep` + 勾；芯片悬停 `card_hi` + 提示、开 / 关切换、状态行与面板高度同 v0.3.39；
   - 投屏面板方案 A 单行动作栏（v0.3.39，`.tools/drive_v339.py` 27 项通过）：面板高 = 166 + 行数 × 44（4 台设备 342px，比旧版矮 35px，开兼容 / 缺组件均不再加高）；兼容芯片在动作栏左侧（关 = `card` 底 + 未勾选方框；悬停变 `card_hi` 并弹出提示，提示首句「旧设备投屏失败才打开这个选项」）；「重新搜索」紧随芯片右侧间隔 10，空闲时右侧无「断开投屏」；底部只有一行短状态（默认 `faint` / 开兼容 `dim` 中继说明 / 文字色切换、琥珀色仅缺组件）；点芯片开 → `accent_deep` 底 + `accent` 勾 + 状态行变 `dim`，再点关 → 恢复 `card` 底 + 默认提示；点 mock 设备连接（`SetAVTransportURI`）后重开面板：选中行 `accent_deep` + 右侧勾，右侧同一行出现「断开投屏」，底部状态行仍在；
   - 搜索记录删除（v0.3.38，`.tools/drive_v338.py` 16 项通过）：浮窗条目右侧 × 常态 `dim`、悬停变 `bad` 且整行保持常态底色；点击 × 从 `native.json` 删除对应记录、浮窗保持展开并随条数收缩（3→2→1 行），删最后一条后浮窗收起；搜索页无结果时「最近搜索」右侧显示「清空」、胶囊芯片右键删除单条、点「清空」后全部记录清除且该区消失；
@@ -342,7 +365,7 @@
 - 老设备兼容投屏首播等待取决于片源列表请求（约 1～3 秒）+ 预热（256KB / 2 秒媒体）+ 首分片下载速度（慢速网络下 1.24MB 分片可能 55～190KB/s，6～22 秒）；界面「连接中…」期间界面不冻结但需等待。
 - 转码吃 CPU（libx264 veryfast CRF 23 + fps 归一 + AAC 128k），低配机器投 4K / HEVC 可能卡顿；直拷仅限单文件 H.264 + AAC/MP3 / 无音频。
 - 中继只提供单个顺序流（`Accept-Ranges: none`），电视端原生拖动不可用，拖动由本机重建中继替代；投屏中本机不能暂停（由电视遥控器控制）；普通投屏不获取电视进度、不可拖、不参与自动跳片头片尾。
-- WebView2 引擎下视频信息无编码 / 帧率 / 音频 / 硬解 / 码率细节；两个引擎均无法播放 DRM 或浏览器 / mpv 不支持的编码；`libmpv-2.dll` / `ffmpeg.exe` 自动下载为预留功能。
+- WebView2 引擎下视频信息无编码 / 帧率 / 音频 / 硬解 / 码率细节；两个引擎均无法播放 DRM 或浏览器 / mpv 不支持的编码；`libmpv-2.dll` / `ffmpeg.exe` 不随安装包分发，可在设置页「可选组件」按需下载（需联网访问 GitHub Release；离线 / 内网可用 `component_mirror` 指向镜像，或手动把文件放到组件目录 / 程序目录 / PATH，手动放置的其他版本可用「验证」识别）。
 - 播放进度、片头片尾偏移等以 `data/native.json` 为准；换站点或换影片 id 的同一部片需重新标记偏移；片头片尾按每部片一组偏移，各集片头长度差异大时只能取折中值。
 - 老设备兼容平滑切换：电视端换地址仍走 AVTransport `Stop → SetAVTransportURI → Play`（多数电视有约 0.5～2 秒的切换加载），本机保证的是新地址在切换前已预热就绪；新位置准备需要时间（HLS 命中列表缓存后主要是起转抓分片 + 预热 256KB / 2 秒媒体，通常数秒），期间电视继续播原内容；若原内容在准备期间恰巧播到片源末尾，电视会先停下等切换。非 HLS 片源每次起转仍要 `ffmpeg -i` 探测（最多 6 秒），无探测结果缓存。HLS 列表缓存 5 分钟 / 8 条：片源 URL 内容在这期间变化时可能继续使用旧分片表，过期或未命中后重新取列表。
 - 进度条时间气泡 / 更多菜单 / 选集浮窗 / 信息卡片 / toast 等独立分层浮窗仅 Windows 原生构建实现；非 Windows 构建只有 egui 自绘气泡（可能被外部视频窗口遮挡）与主窗口内浮层。
@@ -370,6 +393,10 @@
 | 小窗播放（画中画） | 播放中把视频缩到主窗口右下角 `400 × 259`（16:9 画面 + 34px 信息条）继续播放，主界面恢复可操作；点小窗画面 / 「全屏」回整屏播放器 |
 | 时间气泡 | 进度条上方的 64×24 分层小浮窗（`RustBoxTimeBubble`，鼠标穿透），显示悬停 / 拖动位置对应的片源时间点；窗口与全屏均显示，不被视频遮挡 |
 | 菜单说明浮窗 | 悬停「更多」菜单某行时在菜单左侧弹出的鼠标穿透说明浮窗（`RustBoxMenuTip`），解释该行作用与何时使用 |
+| 可选组件 | 不随程序分发的两个按需文件：`ffmpeg.exe`（老设备兼容投屏）与 `libmpv-2.dll`（MPV 引擎）；设置页「可选组件」卡片统一管理下载 / 取消 / 重试 / 验证 |
+| 组件包 r1 / 内置清单 | GitHub Release `components-1` 里的 `ffmpeg.exe.zip` / `libmpv-2.dll.zip` 与 `manifest.json`；程序内固定 r1 清单（版本 / 大小 / zip 与解压后 SHA-256），下载后双重校验 |
+| 内联下载 | 投屏面板缺 `ffmpeg.exe` 时在状态行右侧原地下载、取消、重试并显示进度；完成后自动开启老设备兼容 |
+| 组件目录 | 实际存放可选组件的位置：`rustbox.exe` 同目录优先，不可写时 `%LOCALAPPDATA%\RustBox\components` |
 | toast | 窗口上部居中的操作反馈卡片（播放界面为独立鼠标穿透分层浮窗 `RustBoxToast`）；超过最大宽度自动折行（最多 3 行）、停留时长按字数自适应（2.2～5 秒）、淡入淡出 |
 | 融合输入条 | 顶栏搜索框与设置页订阅输入条共用的圆角底框（透明输入框 + 内嵌主按钮） |
 | 选项列表 | 统一的圆角矩形容器列表：条目之间细分隔线、悬停 `card_hi`、选中 `accent_deep`、选中项右侧打勾；当前用于设置页订阅源列表与投屏设备列表（见 §3.3） |

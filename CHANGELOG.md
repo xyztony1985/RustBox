@@ -6,6 +6,35 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.41] - 2026-12-27
+
+### 新增
+
+- **可选组件按需下载（方案 A：设置页「可选组件」卡片 + 投屏面板现场入口）**：`ffmpeg.exe` 与 `libmpv-2.dll` 不随安装包分发，需要时在界面里按需获取，也可继续手动放置。
+  - **设置页新增「可选组件」卡片**（固定在「播放引擎」下方，两个组件始终都列两行）：每行显示文件名 + 约大小、用途 + 压缩包 / 解压后大小、状态文字；右侧唯一主操作按钮按状态为「下载」（主按钮）/「取消」（下载中，次按钮）/「重试」（失败后，主按钮）/「验证」（已安装，次按钮）；下载 / 校验 / 解压中状态行下方画 4px 进度条并显示百分比、已下 / 总量、实时速度；失败原因以红字留在行内。
+  - **双重校验 + 临时文件清理**：下载到 `<组件目录>/<zip>.part` 边下边算 SHA-256，完成后先比对 zip 大小与 SHA-256，再解压唯一同名条目到 `.tmp` 并比对解压后大小与 SHA-256，全部通过才改名落盘；失败 / 取消自动删除 `.part` 与 `.tmp`。
+  - **固定清单与下载源**：内置组件包 `r1` 清单（`ffmpeg.exe.zip` 38.9MB → `ffmpeg.exe` 105.4MB、`libmpv-2.dll.zip` 48.0MB → `libmpv-2.dll` 123.3MB 及各自 SHA-256）；默认从 GitHub Release 固定标签 `components-1` 下载（`manifest.json` + 两个 zip 已上传该 Release），兜底不联网取清单；可用 `native.json` 的 `component_mirror` 或环境变量 `RUSTBOX_COMPONENT_MIRROR` 换成镜像；组件目录优先 `rustbox.exe` 同目录，不可写回落 `%LOCALAPPDATA%\RustBox\components`，`find_ffmpeg` / `Mpv::find_dll` 会在此查找。
+  - **验证与手动版本**：已安装行点「验证」后台重算已安装文件 SHA-256——与内置 r1 一致提示「校验通过」并显示「已就绪 · r1」；不一致（手动放置的其他版本）显示琥珀色「已就绪（手动放置的版本）」并提示仍可使用，不删除用户文件。
+  - **卡片底部**：脚注显示当前下载源（及可在 `component_mirror` 换镜像的说明）；右下从右往左「打开组件目录」「复制下载地址」（复制两条 zip 的完整 URL，便于手动 / 离线下载兜底）。
+- **投屏面板缺 `ffmpeg.exe` 时内联下载**：开启「老设备兼容」且缺转码组件时，底部状态行琥珀色警示「缺少转码组件 ffmpeg.exe（约 105 MB）」，右侧出现 84×28「下载」按钮（失败后变「重试」）；点击后原地显示「正在下载 ffmpeg.exe xx% · x MB/s」+「取消」按钮 + 状态行下方 3px 细进度条；下完自动开启（若下载途中被关掉）/ 保持「老设备兼容」并 toast「转码组件 ffmpeg.exe 已就绪，老设备兼容投屏可以用了」；关闭面板会取消仍在进行的下载并清理临时文件；面板高度不变（仍为 `166 + 行数 × 44`）。
+
+### 变更
+
+- **播放引擎卡片精简**：去掉「下载（预留）」按钮与「自动下载为预留功能，暂未实现」的旧提示，缺 `libmpv-2.dll` 时指向下方「可选组件」；切换 MPV 引擎但缺 DLL、`castrelay` / `webview` 的缺组件错误文案同步改为指引到设置页「可选组件」下载或手动放置。
+- 新增纯函数 `components::row_status_text` / `cast_missing_hint`（文案与状态由单测覆盖）与 `player::cast_hint_row` / `views::{comp_card_h, comp_row_rect, comp_row_btn, comp_foot_btns}`（几何由单测覆盖）；`CompStore` / `CompEvent` 由 `App` 每帧 `poll()` 收尾并提示。
+- 新增依赖：`sha2 = "0.11.3"`、`zip = "2.2.2"`（仅 `deflate`；不引入需要 `dlltool` 的 `windows-sys 0.101` / `getrandom 0.4`）。
+
+### 新增文件
+
+- `src/components.rs`（可选组件清单、下载 / 解压 / 校验线程、取消与清理、`CompStore` 状态机与文案）。
+
+### 测试
+
+- `cargo test --release` → **142 passed / 0 failed / 1 ignored**（新增 `components::tests` 7 项、`cast_hint_row_keeps_text_clear_of_inline_download_button`、`comp_card_geometry_lists_two_rows_and_footer_buttons`；下载相关单测不使用进程级环境变量，避免并行竞态）。
+- 真窗口回归 `.tools/drive_v341.py` **56 项全 PASS**（沙箱 `.tools/run341/` 运行 exe，`.tools/comp_mock.py` 提供 404 / 慢速 1.5MB/s / 中速 8MB/s / 正常真实 zip）：设置页两行初始态、404 失败红字 + 重试、慢速进度文字 / 进度条递增 / 取消清理、正常下载后 `ffmpeg.exe` 落盘且 SHA-256 与 r1 一致 / 绿字「已就绪 · r1」/ 按钮变「验证」、验证一致 toast、假 `libmpv-2.dll` 验证不一致变琥珀色「已就绪（手动放置的版本）」、复制下载地址写入剪贴板（镜像前缀两条 URL）；投屏面板缺 ffmpeg 琥珀警示 + 内联「下载」、慢速进度条推进 / 取消、面板高度 298 不变、med 下载途中关掉兼容 → 下完自动重新勾选并持久化 `cast_compat=true`、状态行恢复 `dim` 中继说明且内联按钮 / 进度条消失、`ffmpeg.exe` SHA-256 一致。
+- 截图：`.tools/v341_set_initial.png`、`v341_set_404.png`、`v341_set_progress.png`、`v341_set_ready.png`、`v341_set_verified_mpv.png`、`v341_cast_missing.png`、`v341_cast_progress.png`、`v341_cast_off_during_dl.png`、`v341_cast_ready.png`。
+- 组件资产发布在 GitHub Release `components-1`：`manifest.json`、`ffmpeg.exe.zip`、`libmpv-2.dll.zip`。
+
 ## [v0.3.40] - 2026-12-27
 
 ### 变更

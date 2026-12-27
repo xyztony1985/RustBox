@@ -10,6 +10,7 @@
 mod cache;
 mod castrelay;
 mod cms;
+mod components;
 mod config;
 mod dlna;
 mod error;

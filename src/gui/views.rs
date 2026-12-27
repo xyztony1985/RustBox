@@ -39,6 +39,45 @@ pub(crate) fn cfg_card_metrics(rows: usize, warn: bool) -> (f32, f32, f32, f32, 
     (card_h, list_h, input_y, hint_y, if warn { Some(warn_y) } else { None })
 }
 
+/// 设置页「可选组件」行高（每行：文件名 + 用途 + 状态 / 进度条，右侧一个主操作按钮）
+pub(crate) const COMP_ROW_H: f32 = 78.0;
+/// 行区顶部（相对卡片顶：标题 14 + 说明行 42）
+pub(crate) const COMP_ROWS_TOP: f32 = 66.0;
+/// 底部脚注 + 按钮区高
+pub(crate) const COMP_FOOT_H: f32 = 44.0;
+/// 组件行右侧主操作按钮（下载 / 取消 / 重试 / 验证）
+pub(crate) const COMP_BTN_W: f32 = 96.0;
+pub(crate) const COMP_BTN_H: f32 = 32.0;
+
+/// 「可选组件」卡片总高：标题/说明 66 + 两行（始终都列，未安装也显示）× 78 + 脚注 44 + 底边距 4
+pub(crate) fn comp_card_h() -> f32 {
+    COMP_ROWS_TOP + 2.0 * COMP_ROW_H + COMP_FOOT_H + 4.0
+}
+
+/// 第 `idx` 行（0 = ffmpeg.exe，1 = libmpv-2.dll）整行矩形（相对卡片左右各内缩 18）
+pub(crate) fn comp_row_rect(card: Rect, idx: usize) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(card.left() + 18.0, card.top() + COMP_ROWS_TOP + idx as f32 * COMP_ROW_H),
+        Vec2::new(card.width() - 36.0, COMP_ROW_H),
+    )
+}
+
+/// 行右侧主操作按钮（靠右缘，垂直居中于文件名 / 用途两行文字区）
+pub(crate) fn comp_row_btn(row: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(row.right() - COMP_BTN_W, row.top() + 12.0),
+        Vec2::new(COMP_BTN_W, COMP_BTN_H),
+    )
+}
+
+/// 底部右侧按钮组，从右往左排：最右「打开组件目录」，左边「复制下载地址」（间隔 10），均为 108×30
+pub(crate) fn comp_foot_btns(card: Rect) -> (Rect, Rect) {
+    let y = card.bottom() - 4.0 - 30.0;
+    let open = Rect::from_min_size(Pos2::new(card.right() - 18.0 - 108.0, y), Vec2::new(108.0, 30.0));
+    let copy = Rect::from_min_size(Pos2::new(open.left() - 10.0 - 108.0, y), Vec2::new(108.0, 30.0));
+    (copy, open)
+}
+
 // ───────────────────────────── 小工具 ─────────────────────────────
 
 fn text_w(s: &str, size: f32) -> f32 {
@@ -2036,7 +2075,7 @@ impl App {
                         &p,
                         c_eng.min + Vec2::new(18.0, 43.0),
                         &theme::truncate(
-                            "默认「自动」：检测到系统自带的 WebView2 就用它播放（无需分发 libmpv-2.dll），否则用 MPV；转码组件 ffmpeg.exe 仅在启用「老设备兼容」投屏时才需要。",
+                            "默认「自动」：检测到系统自带的 WebView2 就用它播放，否则用 MPV。MPV 引擎和「老设备兼容」投屏用到的组件可在下方「可选组件」下载。",
                             w - 36.0,
                             12.5,
                         ),
@@ -2069,29 +2108,198 @@ impl App {
                     let mpv_txt = if mpv_ok {
                         "MPV：已找到 libmpv-2.dll".to_string()
                     } else {
-                        "MPV：未找到 libmpv-2.dll（切到 MPV 引擎时需要；自动下载为预留功能，暂未实现）".to_string()
+                        "MPV：未找到 libmpv-2.dll（切到 MPV 引擎时需要，可在下方「可选组件」下载）".to_string()
                     };
                     p.text(
                         Pos2::new(c_eng.min.x + 18.0, c_eng.min.y + 134.0),
                         egui::Align2::LEFT_TOP,
-                        &theme::truncate(&mpv_txt, w - 18.0 - 150.0 - 24.0, 12.5),
+                        &theme::truncate(&mpv_txt, w - 36.0, 12.5),
                         egui::FontId::proportional(12.5),
-                        if mpv_ok { pal.ok } else { pal.faint },
+                        if mpv_ok { pal.ok } else { pal.dim },
                     );
-                    if !mpv_ok {
-                        let db = Rect::from_min_size(
-                            Pos2::new(c_eng.right() - 18.0 - 118.0, c_eng.min.y + 128.0),
-                            Vec2::new(118.0, 28.0),
+                    y = c_eng.bottom() + 12.0;
+
+                    // 3.5 可选组件（v0.3.41）：ffmpeg.exe / libmpv-2.dll 始终列两行——下载 / 取消 / 重试 / 验证、
+                    // 进度与状态文字、失败原因；底部脚注（下载源）+ 复制下载地址 + 打开组件目录。
+                    let c_comp = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, comp_card_h()));
+                    theme::soft_shadow(&p, c_comp, r);
+                    theme::panel_box(&p, c_comp, pal.panel, false, r);
+                    p.rect_stroke(c_comp, Rounding::same(r), Stroke::new(1.0, pal.line));
+                    theme::section_head(&p, c_comp.min + Vec2::new(18.0, 14.0), "可选组件", 15.0);
+                    theme::text(
+                        &p,
+                        c_comp.min + Vec2::new(18.0, 42.0),
+                        &theme::truncate(
+                            "按需下载，不随安装包分发；下载后自动校验 SHA-256 并直接生效（放在 rustbox.exe 同目录，只读时放 %LOCALAPPDATA%\\RustBox\\components）。",
+                            w - 36.0,
+                            12.5,
+                        ),
+                        12.5,
+                        pal.dim,
+                    );
+                    let mirror = self.native.component_mirror.clone();
+                    for (i, id) in crate::components::CompId::ALL.iter().copied().enumerate() {
+                        let row = comp_row_rect(c_comp, i);
+                        if i > 0 {
+                            p.line_segment(
+                                [Pos2::new(row.left(), row.top()), Pos2::new(row.right(), row.top())],
+                                Stroke::new(1.0, pal.line),
+                            );
+                        }
+                        let ru = self.comp.row(id);
+                        let downloading = ru.progress.as_ref().map(|pr| pr.active()).unwrap_or(false);
+                        let installed = ru.installed;
+                        let has_err = !installed && !downloading && ru.last_err.is_some();
+                        let btn = comp_row_btn(row);
+                        let tw = btn.left() - 16.0 - row.left();
+                        // 第 1 行：文件名 + 约大小
+                        p.text(
+                            Pos2::new(row.left(), row.top() + 17.0),
+                            egui::Align2::LEFT_CENTER,
+                            id.file_name(),
+                            egui::FontId::proportional(14.5),
+                            pal.text,
                         );
-                        let dresp = theme::hit(ui, db, "rb_engine_dl");
-                        let dfocused = self.focus.push(db, Act::DownloadMpvDll);
-                        theme::draw_button(&p, db, dfocused, dresp.hovered(), "下载（预留）", false);
-                        theme::ensure_visible(ui, db, dfocused, self.focus.moved);
-                        if dresp.clicked() {
-                            self.pending = Some(Act::DownloadMpvDll);
+                        let nw = text_w(id.file_name(), 14.5) + 10.0;
+                        p.text(
+                            Pos2::new(row.left() + nw, row.top() + 17.5),
+                            egui::Align2::LEFT_CENTER,
+                            &format!("约 {}", crate::components::approx_mb(id.file_size())),
+                            egui::FontId::proportional(12.0),
+                            pal.dim,
+                        );
+                        // 第 2 行：用途 + 压缩包大小
+                        let sub = format!(
+                            "{} · 压缩包 {} → 解压后约 {}",
+                            id.purpose(),
+                            crate::components::fmt_mb(id.archive_size()),
+                            crate::components::approx_mb(id.file_size()),
+                        );
+                        p.text(
+                            Pos2::new(row.left(), row.top() + 29.0),
+                            egui::Align2::LEFT_TOP,
+                            &theme::truncate(&sub, tw, 12.0),
+                            egui::FontId::proportional(12.0),
+                            pal.dim,
+                        );
+                        // 第 3 行：状态文字（未安装 / 进度 / 校验解压 / 已就绪 / 失败原因）
+                        let status = crate::components::row_status_text(id, &ru);
+                        let scolor = if downloading {
+                            pal.accent_soft
+                        } else if installed {
+                            if ru.verified == Some(false) { pal.warn } else { pal.ok }
+                        } else if has_err {
+                            pal.bad
+                        } else {
+                            pal.dim
+                        };
+                        p.text(
+                            Pos2::new(row.left(), row.top() + 54.0),
+                            egui::Align2::LEFT_CENTER,
+                            &theme::truncate(&status, tw, 12.0),
+                            egui::FontId::proportional(12.0),
+                            scolor,
+                        );
+                        // 进度条（下载 / 校验 / 解压中）：状态行下方 4px 细条
+                        if let Some(pr) = ru.progress.as_ref().filter(|pr| pr.active()) {
+                            let bar = Rect::from_min_size(
+                                Pos2::new(row.left(), row.top() + 68.0),
+                                Vec2::new(tw, 4.0),
+                            );
+                            p.rect_filled(bar, Rounding::same(2.0), pal.line);
+                            let frac = pr.frac();
+                            if frac > 0.0 {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        bar.min,
+                                        Vec2::new((tw * frac).max(4.0), 4.0),
+                                    ),
+                                    Rounding::same(2.0),
+                                    pal.accent,
+                                );
+                            }
+                        }
+                        // 右侧唯一主操作按钮（按当前状态：下载 / 取消 / 重试 / 验证）
+                        let (label, act, primary, tip): (&str, Act, bool, String) = if downloading {
+                            ("取消", Act::CompCancel(id), false, "取消下载并删除临时文件".to_string())
+                        } else if installed {
+                            (
+                                "验证",
+                                Act::CompVerify(id),
+                                false,
+                                format!(
+                                    "重新计算 {} 的 SHA-256，与内置组件包 {} 比对",
+                                    id.file_name(),
+                                    id.version()
+                                ),
+                            )
+                        } else if has_err {
+                            (
+                                "重试",
+                                Act::CompDownload(id),
+                                true,
+                                format!(
+                                    "重新从 {} 下载 {}（约 {}）",
+                                    crate::components::mirror_label(Some(&mirror)),
+                                    id.file_name(),
+                                    crate::components::approx_mb(id.file_size())
+                                ),
+                            )
+                        } else {
+                            (
+                                "下载",
+                                Act::CompDownload(id),
+                                true,
+                                format!(
+                                    "从 {} 下载 {}（约 {}），解压并校验后放到组件目录",
+                                    crate::components::mirror_label(Some(&mirror)),
+                                    id.file_name(),
+                                    crate::components::approx_mb(id.file_size())
+                                ),
+                            )
+                        };
+                        let resp = theme::hit(ui, btn, ("comp_btn", id.key())).on_hover_text(tip);
+                        let focused = self.focus.push(btn, act.clone());
+                        theme::draw_button_with(&p, &pal, btn, focused, resp.hovered(), label, primary);
+                        theme::ensure_visible(ui, btn, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(act);
                         }
                     }
-                    y = c_eng.bottom() + 12.0;
+                    // 底部脚注 + 按钮（从右往左：打开组件目录最右，左边复制下载地址）
+                    let (copy_r, open_r) = comp_foot_btns(c_comp);
+                    let foot_y = open_r.center().y;
+                    let foot = format!(
+                        "下载源：{}（可在 native.json 的 component_mirror 换成镜像）· 校验不通过会自动删除临时文件",
+                        crate::components::mirror_label(Some(&mirror)),
+                    );
+                    p.text(
+                        Pos2::new(c_comp.left() + 18.0, foot_y),
+                        egui::Align2::LEFT_CENTER,
+                        &theme::truncate(&foot, copy_r.left() - 14.0 - (c_comp.left() + 18.0), 12.0),
+                        egui::FontId::proportional(12.0),
+                        pal.dim,
+                    );
+                    let cresp = theme::hit(ui, copy_r, "comp_copy_urls").on_hover_text(
+                        "把 ffmpeg.exe.zip 与 libmpv-2.dll.zip 的下载地址复制到剪贴板（可粘贴到浏览器手动下载）",
+                    );
+                    let cfocused = self.focus.push(copy_r, Act::CompCopyUrls);
+                    theme::draw_button(&p, copy_r, cfocused, cresp.hovered(), "复制下载地址", false);
+                    theme::ensure_visible(ui, copy_r, cfocused, self.focus.moved);
+                    if cresp.clicked() {
+                        self.pending = Some(Act::CompCopyUrls);
+                    }
+                    let oresp = theme::hit(ui, open_r, "comp_open_dir").on_hover_text(format!(
+                        "打开组件目录：{}",
+                        crate::components::install_dir().display()
+                    ));
+                    let ofocused = self.focus.push(open_r, Act::CompOpenDir);
+                    theme::draw_button(&p, open_r, ofocused, oresp.hovered(), "打开组件目录", false);
+                    theme::ensure_visible(ui, open_r, ofocused, self.focus.moved);
+                    if oresp.clicked() {
+                        self.pending = Some(Act::CompOpenDir);
+                    }
+                    y = c_comp.bottom() + 12.0;
 
                     // 4. 播放控制：鼠标静止自动隐藏底部控制栏的等待秒数（默认 10 秒，0 = 永不隐藏）
                     let c_ctrl = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, 112.0));
@@ -2295,6 +2503,39 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comp_card_geometry_lists_two_rows_and_footer_buttons() {
+        // v0.3.41 方案 A：卡片固定高 270（与是否安装无关，两个组件始终都列两行）
+        assert_eq!(comp_card_h(), 270.0);
+        let card = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1040.0, comp_card_h()));
+        let r0 = comp_row_rect(card, 0);
+        let r1 = comp_row_rect(card, 1);
+        assert_eq!(r0.top(), 66.0);
+        assert_eq!(r1.top(), 144.0);
+        assert_eq!(r0.bottom(), r1.top());
+        assert_eq!((r0.left(), r0.right()), (18.0, 1022.0));
+        // 行内右侧按钮靠右缘、宽 96 高 32；文字区宽 = 按钮左侧 − 16 − 行左
+        let b0 = comp_row_btn(r0);
+        let b1 = comp_row_btn(r1);
+        assert_eq!(b0.right(), r0.right());
+        assert_eq!(b0.size(), Vec2::new(COMP_BTN_W, COMP_BTN_H));
+        assert_eq!(b0.top(), r0.top() + 12.0);
+        assert_eq!(b1.right(), r1.right());
+        assert!(b0.left() - 16.0 - r0.left() > 700.0);
+        // 进度条在状态行下方、按钮不压住文字 / 进度条
+        assert!(r0.top() + 68.0 + 4.0 < r0.bottom());
+        // 底部按钮：打开组件目录最右，复制下载地址在它左侧间隔 10；脚注文字不与按钮重叠
+        let (copy, open) = comp_foot_btns(card);
+        assert_eq!(open.right(), card.right() - 18.0);
+        assert_eq!(open.size(), Vec2::new(108.0, 30.0));
+        assert_eq!(copy.right(), open.left() - 10.0);
+        assert_eq!(copy.top(), open.top());
+        assert!(open.bottom() <= card.bottom() - 4.0);
+        assert!(copy.left() - 14.0 - 18.0 > 400.0);
+        // 行区与脚注区不重叠
+        assert!(r1.bottom() <= copy.top());
+    }
 
     #[test]
     fn cfg_card_metrics_computes_height_for_rows_and_warning() {

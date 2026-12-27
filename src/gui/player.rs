@@ -3702,6 +3702,10 @@ struct CastSnap {
     compat: bool,
     /// 未找到转码组件 ffmpeg.exe（v0.3.22：仅启用老设备兼容时才需要它，缺少时面板给出提示）
     ffmpeg_missing: bool,
+    /// v0.3.41：面板内联下载 ffmpeg.exe 的当前进度（None = 没有进行中 / 刚结束的任务）
+    ffmpeg_dl: Option<crate::components::Progress>,
+    /// v0.3.41：最近一次 ffmpeg 下载失败原因（状态行显示「重试」）
+    ffmpeg_err: Option<String>,
     /// 本机转码中继状态（未启用时为 None）
     relay: Option<crate::castrelay::Status>,
 }
@@ -3713,6 +3717,9 @@ enum CastIntent {
     Close,
     /// 切换「老设备兼容：本机转码」开关
     ToggleCompat,
+    /// v0.3.41：缺转码组件时在面板内直接下载 / 取消 / 重试（下载完成后自动开启兼容）
+    DownloadFfmpeg,
+    CancelFfmpeg,
 }
 
 /// 绘制播放界面（画面 + 控制条 + 工具栏 + 浮窗），返回 (左键点击的按钮, 右键点击的按钮)。
@@ -3753,6 +3760,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             tick: app.started.elapsed().as_millis(),
             compat: app.cast.compat,
             ffmpeg_missing: crate::castrelay::find_ffmpeg().is_none(),
+            ffmpeg_dl: app.comp.row(crate::components::CompId::Ffmpeg).progress,
+            ffmpeg_err: app.comp.row(crate::components::CompId::Ffmpeg).last_err,
             relay: relay_status.clone(),
         })
     } else {
@@ -5009,6 +5018,18 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 CastIntent::ToggleCompat => {
                     app.cast_toggle_compat();
                 }
+                CastIntent::DownloadFfmpeg => {
+                    if app.comp.start(
+                        crate::components::CompId::Ffmpeg,
+                        Some(app.native.component_mirror.clone()),
+                    ) {
+                        app.cast_inline_dl = true;
+                        app.toast("开始下载转码组件 ffmpeg.exe（约 105 MB）");
+                    }
+                }
+                CastIntent::CancelFfmpeg => {
+                    app.comp.cancel(crate::components::CompId::Ffmpeg);
+                }
             }
             // 立刻再画一帧：点击设备行后选中高亮与「连接中…」马上出现（v0.3.6；不等下一次鼠标移动 / 定时重绘）
             ctx.request_repaint();
@@ -5326,7 +5347,7 @@ pub(crate) fn cast_panel_metrics(rows: usize) -> (f32, f32, f32, f32) {
 pub(crate) fn cast_hint(compat: bool, ffmpeg_missing: bool) -> (&'static str, CastHintTone) {
     if compat && ffmpeg_missing {
         (
-            "缺少转码组件 ffmpeg.exe · 请放到 rustbox.exe 同目录（自动下载暂未实现）",
+            "缺少转码组件 ffmpeg.exe · 点右侧「下载」自动安装",
             CastHintTone::Warn,
         )
     } else if compat {
@@ -5364,9 +5385,23 @@ pub(crate) fn cast_compat_tip(ffmpeg_missing: bool) -> String {
         "旧设备投屏失败才打开这个选项\n\n开启后由本机把片流转成电视能播的格式再发送：电视不支持 HLS（m3u8）或片源有防盗链时使用，可拖动进度；首次使用请在 Windows 防火墙弹窗点「允许访问」。",
     );
     if ffmpeg_missing {
-        t.push_str("\n未找到转码组件 ffmpeg.exe：请放到 rustbox.exe 同目录。");
+        t.push_str("\n未找到转码组件 ffmpeg.exe：点状态行右侧的「下载」即可自动安装（也可手动放到 rustbox.exe 同目录）。");
     }
     t
+}
+
+/// 状态行右侧内联下载按钮（v0.3.41）：显示时返回 `(文字可用最大宽, 按钮矩形)`，否则 `(宽 − 48, None)`。
+/// 按钮靠卡片右缘（`right − 20`），与动作栏右侧按钮同一条基准线；状态文字在它左侧截断。
+pub(crate) fn cast_hint_row(card: Rect, hint_y: f32, has_btn: bool) -> (f32, Option<Rect>) {
+    let w = card.width();
+    if !has_btn {
+        return (w - 48.0, None);
+    }
+    let btn = Rect::from_min_size(
+        Pos2::new(card.right() - 20.0 - 84.0, hint_y - 8.0),
+        Vec2::new(84.0, 28.0),
+    );
+    (btn.left() - 10.0 - (card.left() + 24.0), Some(btn))
 }
 
 fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<CastIntent> {
@@ -5675,21 +5710,75 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 }
             }
 
-            // ── 一行短状态（v0.3.39 方案 A，12px，截断 宽 − 48）──
-            // 缺 ffmpeg → 琥珀色警示；开启兼容 → dim 中继说明；默认 → faint 一句话；详细说明都在兼容芯片的悬停提示里。
-            let (hint, tone) = cast_hint(s.compat, s.ffmpeg_missing);
-            let hcolor = match tone {
-                CastHintTone::Warn => pal.warn,
-                CastHintTone::Dim => pal.dim,
-                CastHintTone::Faint => pal.faint,
+            // ── 一行短状态（v0.3.39 方案 A / v0.3.41 内联下载）──
+            // 缺 ffmpeg 且开了兼容：琥珀色警示 + 右侧「下载 / 重试」按钮；下载中：进度文案 + 「取消」+ 底部细进度条；
+            // 已开兼容 → dim 中继说明；默认 → faint 一句话；详细说明都在兼容芯片的悬停提示里。
+            let dl_active = s.ffmpeg_dl.as_ref().map(|p| p.active()).unwrap_or(false);
+            let inline = dl_active || (s.compat && s.ffmpeg_missing);
+            let (hint, hcolor, btn_label, btn_primary) = if dl_active {
+                let (t, _) = crate::components::cast_missing_hint(
+                    crate::components::CompId::Ffmpeg,
+                    s.ffmpeg_dl.as_ref(),
+                    None,
+                );
+                (t, pal.accent_soft, "取消", false)
+            } else if inline {
+                let (t, _) = crate::components::cast_missing_hint(
+                    crate::components::CompId::Ffmpeg,
+                    None,
+                    s.ffmpeg_err.as_deref(),
+                );
+                (
+                    t,
+                    pal.warn,
+                    if s.ffmpeg_err.is_some() { "重试" } else { "下载" },
+                    true,
+                )
+            } else {
+                let (t, tone) = cast_hint(s.compat, s.ffmpeg_missing);
+                let c = match tone {
+                    CastHintTone::Warn => pal.warn,
+                    CastHintTone::Dim => pal.dim,
+                    CastHintTone::Faint => pal.faint,
+                };
+                (t.to_string(), c, "", false)
             };
+            let (hint_w, hbtn) = cast_hint_row(card, hint_y, inline);
             p.text(
-                Pos2::new(card.left() + 24.0, hint_y),
-                egui::Align2::LEFT_TOP,
-                &theme::truncate(hint, w - 48.0, 12.0),
+                Pos2::new(card.left() + 24.0, hint_y + 6.0),
+                egui::Align2::LEFT_CENTER,
+                &theme::truncate(&hint, hint_w, 12.0),
                 egui::FontId::proportional(12.0),
                 hcolor,
             );
+            if let Some(br) = hbtn {
+                let resp = theme::hit(ui, br, ("cast_hint_btn", 0));
+                let hov = resp.hovered();
+                theme::draw_button_with(&p, &pal, br, false, hov, btn_label, btn_primary);
+                if resp.clicked() {
+                    intent = Some(if dl_active {
+                        CastIntent::CancelFfmpeg
+                    } else {
+                        CastIntent::DownloadFfmpeg
+                    });
+                }
+            }
+            // 下载中：状态行下方一条 3px 细进度条（面板高度不变，借底部留白）
+            if dl_active {
+                let frac = s.ffmpeg_dl.as_ref().map(|p| p.frac()).unwrap_or(0.0);
+                let bar = Rect::from_min_size(
+                    Pos2::new(card.left() + 24.0, hint_y + 19.0),
+                    Vec2::new(w - 48.0, 3.0),
+                );
+                p.rect_filled(bar, Rounding::same(1.5), Color32::from_rgb(34, 42, 60));
+                if frac > 0.0 {
+                    p.rect_filled(
+                        Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, 3.0)),
+                        Rounding::same(1.5),
+                        pal.accent,
+                    );
+                }
+            }
         });
     intent
 }
@@ -6925,6 +7014,28 @@ mod tests {
             assert!(s.chars().count() <= 52, "{s}");
             assert!(!s.contains('\n'));
         }
+    }
+
+    #[test]
+    fn cast_hint_row_keeps_text_clear_of_inline_download_button() {
+        // v0.3.41：缺 ffmpeg 时状态行右侧内联「下载 / 重试 / 取消」按钮靠卡片右缘（right − 20），
+        // 与动作栏「重新搜索 / 断开投屏」同一基准线；无按钮时文字占满（宽 − 48）
+        let card = Rect::from_min_size(Pos2::new(357.0, 189.0), Vec2::new(566.0, 342.0));
+        // 真实面板里状态行顶距卡片底 28（cast_panel_metrics：h − hint_y = 28）
+        let hy = card.bottom() - 28.0;
+        let (w0, b0) = cast_hint_row(card, hy, false);
+        assert_eq!(w0, 566.0 - 48.0);
+        assert!(b0.is_none());
+        let (w1, b1) = cast_hint_row(card, hy, true);
+        let b = b1.expect("inline button shown");
+        assert_eq!(b.right(), card.right() - 20.0);
+        assert_eq!(b.size(), Vec2::new(84.0, 28.0));
+        // 文字区在按钮左侧 10px 处截止，不压住按钮
+        assert_eq!(w1, b.left() - 10.0 - (card.left() + 24.0));
+        assert!(w1 > 300.0);
+        // 12px 状态文案 + 下方 3px 进度条（hint_y+19..+22）都在卡片内，底部留白 ≥ 6
+        assert!(b.bottom() <= card.bottom() - 8.0);
+        assert!(hy + 22.0 <= card.bottom() - 6.0);
     }
 
     #[test]

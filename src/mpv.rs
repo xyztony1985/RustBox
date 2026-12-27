@@ -152,6 +152,10 @@ impl Mpv {
                 cands.push(dir.join("dll").join("libmpv-2.dll"));
             }
         }
+        // v0.3.41：可选组件目录（程序目录 / %LOCALAPPDATA%\RustBox\components）
+        for d in crate::components::extra_search_dirs() {
+            cands.push(d.join("libmpv-2.dll"));
+        }
         if let Some(p) = cands.iter().find(|p| p.is_file()) {
             return Some(p.clone());
         }

@@ -217,8 +217,16 @@ pub enum Act {
     SetTheme(ThemePref),
     /// 切换播放引擎偏好（v0.3.22：自动 / WebView2 / MPV）
     SetEngine(crate::webview::EnginePref),
-    /// 预留下载 libmpv-2.dll（v0.3.22 只提示，不实际下载）
-    DownloadMpvDll,
+    /// 可选组件（v0.3.41）：从下载源下载并校验安装（ffmpeg.exe / libmpv-2.dll）
+    CompDownload(crate::components::CompId),
+    /// 取消进行中的组件下载（清理临时文件）
+    CompCancel(crate::components::CompId),
+    /// 重新计算已安装组件文件的 SHA-256，与内置组件包（r1）比对
+    CompVerify(crate::components::CompId),
+    /// 在资源管理器里打开组件目录
+    CompOpenDir,
+    /// 把两个组件的下载地址复制到剪贴板（手动下载兜底）
+    CompCopyUrls,
     /// 播放时鼠标静止多少秒后自动隐藏底部控制栏（v0.3.23）：0 = 永不隐藏
     SetCtrlHide(u64),
     /// 老设备兼容投屏的提前缓存 / 预转码时长（秒，v0.3.24）：0 = 关闭

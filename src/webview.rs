@@ -35,7 +35,7 @@ pub enum EnginePref {
     Auto,
     /// 指定 WebView2（未安装时若 libmpv 可用仍回退 MPV，避免无法播放）
     WebView2,
-    /// 指定 MPV（需要 `libmpv-2.dll`；切换过来时自动下载 DLL 为预留功能）
+    /// 指定 MPV（需要 `libmpv-2.dll`；缺 DLL 时可在设置页「可选组件」按需下载）
     Mpv,
 }
 
@@ -70,7 +70,7 @@ impl EnginePref {
 /// 按偏好与组件可用情况决定实际引擎（纯函数，便于单测）。
 /// - 自动：WebView2 可用 → WebView2；否则 MPV 可用 → MPV；都没有 → 报错说明。
 /// - 显式 WebView2：WebView2 可用 → WebView2；否则 MPV 可用 → 回退 MPV；都没有 → 报错。
-/// - 显式 MPV：MPV 可用 → MPV；否则报错（提示缺少 libmpv-2.dll，下载为预留）。
+/// - 显式 MPV：MPV 可用 → MPV；否则报错（提示缺少 libmpv-2.dll，可在设置页「可选组件」下载）。
 pub fn resolve_engine(pref: EnginePref, webview_ok: bool, mpv_ok: bool) -> Result<Engine, String> {
     match pref {
         EnginePref::Auto => {
@@ -95,7 +95,7 @@ pub fn resolve_engine(pref: EnginePref, webview_ok: bool, mpv_ok: bool) -> Resul
             if mpv_ok {
                 Ok(Engine::Mpv)
             } else {
-                Err("未找到 libmpv-2.dll：请把 libmpv-2.dll 放到 rustbox.exe 同目录（自动下载为预留功能，暂未实现）。".to_string())
+                Err("未找到 libmpv-2.dll：请在设置页「可选组件」里下载，或把它放到 rustbox.exe 同目录后重试。".to_string())
             }
         }
     }

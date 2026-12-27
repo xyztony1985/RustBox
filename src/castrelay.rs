@@ -561,7 +561,7 @@ pub fn pick_local_ip(dev_addr: &str) -> Option<Ipv4Addr> {
 }
 
 /// 找 ffmpeg：环境变量 `RUSTBOX_FFMPEG` → `rustbox.exe` 同目录的 `ffmpeg.exe`（含 `ffmpeg\bin\`）
-/// → 开发构建时向上找 `bin/ffmpeg.exe` → PATH 里的 `ffmpeg.exe`。
+/// → 可选组件目录（`%LOCALAPPDATA%\RustBox\components`，v0.3.41）→ 开发构建时向上找 `bin/ffmpeg.exe` → PATH 里的 `ffmpeg.exe`。
 pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RUSTBOX_FFMPEG") {
         let pb = PathBuf::from(p);
@@ -576,6 +576,13 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
                 dir.join("ffmpeg").join("ffmpeg.exe"),
                 dir.join("ffmpeg").join("bin").join("ffmpeg.exe"),
             ] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            // v0.3.41：程序内下载的可选组件（程序目录可写时即 dir，否则回落目录）
+            for d in crate::components::extra_search_dirs() {
+                let cand = d.join("ffmpeg.exe");
                 if cand.is_file() {
                     return Some(cand);
                 }
@@ -1605,7 +1612,7 @@ impl Relay {
         precache_ms: i64,
     ) -> Result<Relay, String> {
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
-            "未找到转码组件 ffmpeg.exe（仅开启「老设备兼容」投屏时需要）：请把它放到 rustbox.exe 同目录（bin\\ffmpeg.exe）或加入 PATH 后重试；自动下载为预留功能，暂未实现".to_string()
+            "未找到转码组件 ffmpeg.exe（仅开启「老设备兼容」投屏时需要）：请到设置页「可选组件」下载，或把它放到 rustbox.exe 同目录（bin\\ffmpeg.exe）/ 加入 PATH 后重试".to_string()
         })?;
         Relay::start_prefetch_with_ffmpeg(&ffmpeg, src, ua, referer, dev_addr, start_ms, precache_ms)
     }

@@ -189,6 +189,8 @@ pub enum Msg {
     },
     /// 投屏：停止指令的结果
     CastStopped { seq: u64, res: Result<(), String> },
+    /// 可选组件（v0.3.41）：后台 SHA-256 校验完成
+    CompVerified { id: crate::components::CompId, res: Result<bool, String> },
 }
 
 /// 最近投屏设备最多记住多少台（超出只保留最近的前若干个）
@@ -632,6 +634,10 @@ pub struct NativeData {
     /// 暂停 / 电视未取流时也继续；默认 30 分钟 = 1800，0 = 关闭（退回原来的边转边播）
     #[serde(default = "default_cast_precache_secs")]
     pub cast_precache_secs: u64,
+    /// 可选组件下载源前缀（v0.3.41）：留空 = 默认 GitHub Release（components-1 固定标签）；
+    /// 可填镜像地址（如 https://mirror.example.com/rb/）。环境变量 RUSTBOX_COMPONENT_MIRROR 优先级更高
+    #[serde(default)]
+    pub component_mirror: String,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -666,6 +672,7 @@ impl Default for NativeData {
             engine: String::new(),
             ctrl_hide_secs: player::CTRL_IDLE_SECS,
             cast_precache_secs: crate::castrelay::PRECACHE_DEFAULT_SECS,
+            component_mirror: String::new(),
         }
     }
 }
@@ -772,6 +779,10 @@ pub struct App {
     pub fs_last_activity: Instant,
     /// 投屏面板与投屏连接状态
     pub cast: CastState,
+    /// 可选组件（v0.3.41）：ffmpeg.exe / libmpv-2.dll 的下载、进度与校验状态
+    pub comp: crate::components::CompStore,
+    /// 本次 ffmpeg 下载是否由投屏面板内联「下载」发起（完成后自动开启「老设备兼容」）
+    cast_inline_dl: bool,
     /// 本帧鼠标悬停在「继续观看」的哪张卡片上（site, id）：按 Delete 时优先删它
     pub hover_hist: Option<(String, String)>,
 
@@ -951,6 +962,8 @@ impl App {
                 compat: cast_compat,
                 ..Default::default()
             },
+            comp: crate::components::CompStore::new(),
+            cast_inline_dl: false,
             hover_hist: None,
             win_geom: None,
             win_max: win_max0,
@@ -1608,6 +1621,13 @@ impl App {
     pub fn cast_close(&mut self) {
         self.cast.open = false;
         self.cast.err.clear();
+        // 投屏面板内联下载：关闭面板即取消，别让后台继续占带宽（临时文件由下载线程清理）
+        if self.cast_inline_dl {
+            self.cast_inline_dl = false;
+            if self.comp.is_downloading(crate::components::CompId::Ffmpeg) {
+                self.comp.cancel(crate::components::CompId::Ffmpeg);
+            }
+        }
     }
 
     /// 搜索局域网里的投屏设备（后台线程，结果经 Msg::CastScan 回传）。
@@ -1723,9 +1743,9 @@ impl App {
         self.cast.compat = !self.cast.compat;
         self.native.cast_compat = self.cast.compat;
         self.save_native();
-        // v0.3.22：转码组件 ffmpeg 只在启用「老设备兼容」时才需要；缺少时立即提示（自动下载为预留功能）
+        // v0.3.22：转码组件 ffmpeg 只在启用「老设备兼容」时才需要；缺少时提示（v0.3.41：可在面板状态行直接点「下载」）
         if self.cast.compat && crate::castrelay::find_ffmpeg().is_none() {
-            self.toast("已启用老设备兼容：未找到转码组件 ffmpeg.exe，请放到 rustbox.exe 同目录（自动下载为预留功能，暂未实现）");
+            self.toast("已开启老设备兼容，但缺少转码组件 ffmpeg.exe（约 105 MB）：在面板底部点「下载」即可");
         }
         self.cast.compat
     }
@@ -3015,6 +3035,94 @@ impl App {
             },
             Msg::Mpv(ev) => player::on_mpv_event(self, ev),
             Msg::WebView(s) => player::on_webview_msg(self, &s),
+            Msg::CompVerified { id, res } => {
+                match res {
+                    Ok(ok) => {
+                        self.comp.set_verified(id, ok);
+                        if ok {
+                            self.toast(format!(
+                                "{} 校验通过：与内置组件包 {} 一致",
+                                id.file_name(),
+                                id.version()
+                            ));
+                        } else {
+                            self.toast(format!(
+                                "{} 与内置组件包 {} 不一致（可能是其他版本，仍可使用）",
+                                id.file_name(),
+                                id.version()
+                            ));
+                        }
+                    }
+                    Err(e) => self.toast(format!("校验 {} 失败：{}", id.file_name(), e)),
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    // ───────────── 可选组件（v0.3.41） ─────────────
+
+    /// 后台校验已安装组件文件；结果经 `Msg::CompVerified` 回传
+    fn comp_verify_bg(&mut self, id: crate::components::CompId) {
+        if self.comp.is_downloading(id) {
+            return;
+        }
+        if self.comp.path(id).is_none() {
+            self.toast(format!("未找到 {}，无法校验", id.file_name()));
+            return;
+        }
+        self.toast(format!("正在校验 {}…", id.file_name()));
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("rb-comp-verify-{}", id.key()))
+            .spawn(move || {
+                let res = crate::components::verify_installed(id);
+                let _ = tx.send(Msg::CompVerified { id, res });
+            });
+    }
+
+    /// 在资源管理器里打开组件目录（不存在先创建）
+    fn comp_open_dir(&mut self) {
+        let dir = crate::components::install_dir();
+        let _ = std::fs::create_dir_all(dir);
+        match std::process::Command::new("explorer.exe").arg(dir).spawn() {
+            Ok(_) => self.toast(format!("已打开组件目录：{}", dir.display())),
+            Err(e) => self.toast(format!("无法打开组件目录：{}", e)),
+        }
+    }
+
+    /// 处理组件下载线程的完成 / 失败 / 取消事件（每帧 `comp.poll()` 得到）
+    fn handle_comp_events(&mut self, evs: Vec<crate::components::CompEvent>, ctx: &egui::Context) {
+        use crate::components::{CompEvent, CompId};
+        for ev in evs {
+            match ev {
+                CompEvent::Done(id, _dest) => {
+                    if id == CompId::Ffmpeg && self.cast_inline_dl {
+                        self.cast_inline_dl = false;
+                        if !self.cast.compat {
+                            self.cast_toggle_compat();
+                        }
+                        self.toast("转码组件 ffmpeg.exe 已就绪，老设备兼容投屏可以用了");
+                    } else {
+                        self.toast(format!("{} 已下载并通过校验，可以用了", id.file_name()));
+                    }
+                    ctx.request_repaint();
+                }
+                CompEvent::Failed(id, err) => {
+                    if id == CompId::Ffmpeg {
+                        self.cast_inline_dl = false;
+                    }
+                    self.toast(format!("{} 下载失败：{}", id.file_name(), err));
+                    ctx.request_repaint();
+                }
+                CompEvent::Cancelled(id) => {
+                    if id == CompId::Ffmpeg {
+                        self.cast_inline_dl = false;
+                    }
+                    self.toast(format!("已取消下载 {}", id.file_name()));
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -3116,16 +3224,42 @@ impl App {
             Act::SetEngine(pref) => {
                 self.native.engine = pref.as_str().to_string();
                 self.save_native();
-                // 切换到 MPV 引擎：自动下载 libmpv-2.dll 为预留功能（v0.3.22 先给提示，不实际下载）
+                // 切换到 MPV 引擎但缺 libmpv-2.dll：提示到「可选组件」卡片下载（v0.3.41）
                 if pref == crate::webview::EnginePref::Mpv && !crate::mpv::Mpv::find_dll().is_some() {
-                    self.toast("已切换到 MPV 引擎：未找到 libmpv-2.dll（自动下载为预留功能，暂未实现；请先手动放到 rustbox.exe 同目录）");
+                    self.toast("已切换到 MPV 引擎：未找到 libmpv-2.dll，可在设置页「可选组件」里下载，否则播放仍回退 WebView2");
                 } else {
                     self.toast(format!("播放引擎已设为「{}」", pref.label()));
                 }
                 ctx.request_repaint();
             }
-            Act::DownloadMpvDll => {
-                self.toast("自动下载 libmpv-2.dll 为预留功能，暂未实现：请手动把 libmpv-2.dll 放到 rustbox.exe 同目录");
+            Act::CompDownload(id) => {
+                if self.comp.start(id, Some(self.native.component_mirror.clone())) {
+                    self.toast(format!(
+                        "开始下载 {}（约 {}）",
+                        id.file_name(),
+                        crate::components::approx_mb(id.file_size())
+                    ));
+                    ctx.request_repaint();
+                }
+            }
+            Act::CompCancel(id) => {
+                self.comp.cancel(id);
+                ctx.request_repaint();
+            }
+            Act::CompVerify(id) => self.comp_verify_bg(id),
+            Act::CompOpenDir => self.comp_open_dir(),
+            Act::CompCopyUrls => {
+                let m = self.native.component_mirror.as_str();
+                let text = format!(
+                    "{}\n{}",
+                    crate::components::archive_url(crate::components::CompId::Ffmpeg, Some(m)),
+                    crate::components::archive_url(crate::components::CompId::Mpv, Some(m))
+                );
+                if crate::win::copy_to_clipboard(&text) {
+                    self.toast("已复制两个组件的下载地址（ffmpeg.exe.zip、libmpv-2.dll.zip）");
+                } else {
+                    self.toast("复制失败：无法访问剪贴板");
+                }
             }
             Act::SetCtrlHide(secs) => {
                 self.native.ctrl_hide_secs = secs;
@@ -4035,6 +4169,11 @@ impl eframe::App for App {
 
         player::poll_player(self);
         self.poll_cast_relay(ctx);
+        // 可选组件（v0.3.41）：每帧收尾已完成 / 失败 / 取消的下载线程（完成时自动刷新已就绪状态并提示）
+        let comp_evs = self.comp.poll();
+        if !comp_evs.is_empty() {
+            self.handle_comp_events(comp_evs, ctx);
+        }
 
         self.handle_keys(ctx);
 
@@ -4135,7 +4274,8 @@ impl eframe::App for App {
             || done < self.sites.len()
             || self.video_visible
             || self.cast.open
-            || self.cast.scanning;
+            || self.cast.scanning
+            || self.comp.any_active();
         ctx.request_repaint_after(Duration::from_millis(if busy { 80 } else { 400 }));
     }
 }
