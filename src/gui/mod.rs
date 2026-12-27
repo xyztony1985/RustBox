@@ -1515,7 +1515,7 @@ impl App {
     /// 提前缓存秒数 → 毫秒（夹在 0..=CAST_PRECACHE_MAX_SECS；0 = 关闭提前缓存）。纯函数便于单测。
     /// v0.3.25：当前窗口标题（播放中按片名 / 集数 / 频道名，否则按页面）。
     pub(crate) fn window_title(&self) -> String {
-        if let Some(p) = &self.player {
+        if let Some(p) = self.player.as_ref().filter(|p| !p.mini) {
             let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
             player_window_title(p.kind, &p.title, p.ep_idx, ep_total)
         } else {
@@ -3046,6 +3046,9 @@ impl App {
                 }
             }
             Act::PlayLive { g, c } => {
+                if self.player.is_some() {
+                    player::close_player(self, ctx);
+                }
                 player::play_live(self, g, c);
             }
             Act::DetailSource(i) => {
@@ -3075,6 +3078,9 @@ impl App {
                         .unwrap_or(0);
                 }
                 if n > 0 && page < n {
+                    if self.player.is_some() {
+                        player::close_player(self, ctx);
+                    }
                     player::play_from_detail(self);
                 }
             }
@@ -3096,6 +3102,9 @@ impl App {
                     .map(|v| !v.sources.is_empty())
                     .unwrap_or(false);
                 if ok {
+                    if self.player.is_some() {
+                        player::close_player(self, ctx);
+                    }
                     player::play_from_detail(self);
                 } else {
                     self.toast("该影片没有可播放线路");
@@ -3123,7 +3132,7 @@ impl App {
     // ───────────── 键盘 ─────────────
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.player.is_some() {
+        if self.player.as_ref().map(|p| !p.mini).unwrap_or(false) {
             player::handle_keys(self, ctx);
             return;
         }
@@ -3498,7 +3507,7 @@ impl App {
         // 入场 / 退场过渡期间高频重绘（淡入淡出 + 轻微下滑），其余时段低频
         let animating = elapsed < player::TOAST_FADE_MS || total - elapsed < player::TOAST_FADE_MS;
         ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 80 }));
-        let in_player = self.player.is_some();
+        let in_player = self.player.as_ref().map(|p| !p.mini).unwrap_or(false);
         #[cfg(windows)]
         if in_player {
             // 播放界面交给独立浮窗 RustBoxToast（player::draw_player 每帧同步），避免被视频子窗口遮挡
@@ -3642,7 +3651,7 @@ impl eframe::App for App {
         // v0.3.20：播放界面点窗口右上角关闭按钮（×）/ Alt+F4 不退出整个程序，而是关闭播放器
         // 回到播放前的页面（保存进度 / 停 mpv / 结束投屏 / 退全屏都在 close_player 里）；非播放界面照常退出
         if ctx.input(|i| i.viewport().close_requested())
-            && close_request_returns_to_previous(self.player.is_some())
+            && close_request_returns_to_previous(self.player.as_ref().map(|p| !p.mini).unwrap_or(false))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             player::close_player(self, ctx);
@@ -3659,7 +3668,7 @@ impl eframe::App for App {
             let hwnd = h as HWND;
             crate::win::ensure_window_icon(hwnd);
             // 标题栏跟随外观（v0.3.9）：普通页面 = 当前主题顶栏同色；播放界面固定暗色（黑）→ 标题栏也暗色，不再突兀
-            let (dark, cap, txt, brd) = if self.player.is_some() {
+            let (dark, cap, txt, brd) = if self.player.as_ref().map(|p| !p.mini).unwrap_or(false) {
                 let p = theme::PLAYER_PAL;
                 (
                     true,

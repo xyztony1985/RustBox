@@ -47,6 +47,8 @@ pub enum PlayerBtn {
     Cast,
     /// 进入 / 退出全屏播放
     Fullscreen,
+    /// 小窗播放：视频缩到主界面右下角继续播，主界面可照常浏览；点小窗画面回到整屏播放器
+    Mini,
 }
 
 pub struct PlayerState {
@@ -82,6 +84,8 @@ pub struct PlayerState {
     /// WebView2 的 buffered 末尾、投屏中继的已转出末尾（start_ms + out_ms）/ 1000；<= time 表示无可见缓冲
     pub buf_end: f64,
     pub paused: bool,
+    /// 小窗播放（画中画）：视频缩到主界面右下角继续播、主界面可照常浏览；点小窗回整屏播放器
+    pub mini: bool,
     pub btn_focus: bool,
     pub btn_idx: usize,
     pub volume: f64,
@@ -314,6 +318,7 @@ pub fn play_from_detail(app: &mut App) {
         dur: 0.0,
         buf_end: 0.0,
         paused: false,
+        mini: false,
         btn_focus: false,
         btn_idx: 0,
         volume,
@@ -379,6 +384,7 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
         dur: 0.0,
         buf_end: 0.0,
         paused: false,
+        mini: false,
         btn_focus: false,
         btn_idx: 1,
         volume,
@@ -948,6 +954,47 @@ pub fn set_fullscreen(app: &mut App, ctx: &egui::Context, on: bool) {
     ctx.request_repaint();
 }
 
+/// 进入小窗播放：收起全屏 / 面板 / 浮层，视频缩到主界面右下角继续播，主界面恢复可操作（照常搜索 / 换片 / 改设置）。
+pub fn enter_mini(app: &mut App, ctx: &egui::Context) {
+    if let Some(p) = app.player.as_mut() {
+        p.mini = true;
+        p.btn_focus = false;
+        p.more_open = false;
+        p.more_hover_until = None;
+        p.more_hover_off = false;
+        p.ep_pinned = false;
+        p.ep_hover_until = None;
+        p.ep_hover_off = false;
+        p.info_hover_until = None;
+    }
+    if app.fullscreen {
+        set_fullscreen(app, ctx, false);
+    }
+    if app.cast.open {
+        app.cast_close();
+    }
+    crate::win::hide_pause_badge();
+    crate::win::hide_info_card();
+    crate::win::hide_ep_panel();
+    crate::win::hide_menu_panel();
+    crate::win::hide_menu_tip();
+    crate::win::hide_time_bubble();
+    crate::win::hide_toast();
+    app.fs_cursor = None;
+    ctx.request_repaint();
+}
+
+/// 退出小窗、回到整屏播放器（控制条恢复显示）；播放位置 / 暂停状态 / 投屏状态保持不变。
+pub fn exit_mini(app: &mut App, ctx: &egui::Context) {
+    if let Some(p) = app.player.as_mut() {
+        p.mini = false;
+        p.btn_focus = false;
+    }
+    app.fs_last_activity = Instant::now();
+    app.fs_cursor = None;
+    ctx.request_repaint();
+}
+
 pub fn close_player(app: &mut App, ctx: &egui::Context) {
     // 退出播放前记下当前这一集的播放进度（下次播放同一集回到这里；紧邻结尾则清掉记录）
     save_progress(app, false, true);
@@ -1331,6 +1378,7 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
             app.cast_open();
         }
         PlayerBtn::Fullscreen => set_fullscreen(app, ctx, !app.fullscreen),
+        PlayerBtn::Mini => enter_mini(app, ctx),
     }
 }
 
@@ -1398,6 +1446,11 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
                 app.cast_connect(dev);
             }
         }
+        return;
+    }
+    // M：切到小窗播放（视频缩到主界面右下角，主界面可照常浏览）
+    if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+        enter_mini(app, ctx);
         return;
     }
     // 「更多」菜单展开时（固定 / 悬停展开）：方向键在菜单项间移动、Enter 执行、Esc 只收起菜单
@@ -2158,12 +2211,9 @@ fn advance_next_episode(app: &mut App) -> bool {
 
 // ───────────────────────────── 绘制 ─────────────────────────────
 
-/// 底部控制条的按钮列表（v0.3.26 改版）：
-/// - 去掉快退 / 快进 10 秒；
-/// - 「投屏」「全屏」从窗口标题栏图标改为控制条文字按钮；
-/// - 「换线路」「换解析」收进「更多」菜单；
-/// - 左→右顺序：播放/暂停、片头、片尾、全屏、投屏、更多（即右→左：更多、投屏、全屏、片尾、片头、播放/暂停）。
-/// - 直播：上一频道、播放/暂停、下一频道、全屏、投屏。
+/// 底部控制条的按钮列表（整行右对齐）：左→右顺序
+/// - 点播：播放/暂停、全屏、投屏、更多、小窗（`-` 快进 / 快退只由键盘 ←/→ 完成；片头 / 片尾 / 换线路 / 换解析在「更多」菜单里）；
+/// - 直播：上一频道、播放/暂停、下一频道、全屏、投屏、小窗。
 fn btn_list(
     kind: PlayerKind,
     _src_total: usize,
@@ -2176,6 +2226,7 @@ fn btn_list(
             (PlayerBtn::Fullscreen, "全屏".to_string(), false),
             (PlayerBtn::Cast, "投屏".to_string(), false),
             (PlayerBtn::More, "更多".to_string(), false),
+            (PlayerBtn::Mini, "小窗".to_string(), false),
         ],
         PlayerKind::Live => vec![
             (PlayerBtn::PrevCh, "上一频道".to_string(), false),
@@ -2183,6 +2234,7 @@ fn btn_list(
             (PlayerBtn::NextCh, "下一频道".to_string(), false),
             (PlayerBtn::Fullscreen, "全屏".to_string(), false),
             (PlayerBtn::Cast, "投屏".to_string(), false),
+            (PlayerBtn::Mini, "小窗".to_string(), false),
         ],
     }
 }
@@ -3665,6 +3717,10 @@ enum CastIntent {
 /// 绘制播放界面（画面 + 控制条 + 工具栏 + 浮窗），返回 (左键点击的按钮, 右键点击的按钮)。
 /// 右键只对「片头」「片尾」有意义（清除本片偏移，见 `on_btn_right`）。
 pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Option<PlayerBtn>) {
+    // 小窗播放（画中画）：只画右下角小窗，主界面（顶栏 + 当前页面）照常显示与操作
+    if app.player.as_ref().map(|p| p.mini).unwrap_or(false) {
+        return draw_mini_player(app, ctx);
+    }
     let screen = ctx.screen_rect();
     let ppp = ctx.pixels_per_point();
     let parse_total = app.state.config().parses.len();
@@ -4961,6 +5017,288 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     (clicked, right_clicked)
 }
 
+// ───────────────────────────── 小窗播放（画中画） ─────────────────────────────
+
+/// 小窗宽度（屏宽不足时缩到「屏宽 − 32」，最小 240）
+pub(crate) const MINI_W: f32 = 400.0;
+/// 小窗底部信息条高度
+pub(crate) const MINI_FOOT_H: f32 = 34.0;
+/// 小窗距主窗口右 / 下边距
+pub(crate) const MINI_MARGIN: f32 = 16.0;
+/// 小窗底部按钮尺寸与间距
+pub(crate) const MINI_BTN_W: f32 = 46.0;
+pub(crate) const MINI_BTN_H: f32 = 26.0;
+pub(crate) const MINI_BTN_GAP: f32 = 6.0;
+/// 小窗底部按钮距右边距
+pub(crate) const MINI_BTN_PAD: f32 = 10.0;
+
+/// 小窗几何：返回 (卡片, 视频区, 底部信息条)。
+/// 卡片贴主窗口右下角（右 / 下各留 16px），上方 16:9 为视频区，底部固定 34px 信息条（标题 + 三个按钮）。
+pub(crate) fn mini_card_geom(screen: Rect) -> (Rect, Rect, Rect) {
+    let w = MINI_W.min((screen.width() - MINI_MARGIN * 2.0).max(240.0));
+    let vh = (w * 9.0 / 16.0).round();
+    let card = Rect::from_min_size(
+        Pos2::new(
+            screen.right() - MINI_MARGIN - w,
+            screen.bottom() - MINI_MARGIN - (vh + MINI_FOOT_H),
+        ),
+        Vec2::new(w, vh + MINI_FOOT_H),
+    );
+    let video = Rect::from_min_size(card.min, Vec2::new(w, vh));
+    let foot = Rect::from_min_size(
+        Pos2::new(card.left(), video.bottom()),
+        Vec2::new(w, MINI_FOOT_H),
+    );
+    (card, video, foot)
+}
+
+/// 小窗底部三个按钮矩形，返回 (暂停/播放, 全屏, 关闭)：靠右排列，间距 6、距右边 10，垂直居中。
+pub(crate) fn mini_foot_buttons(foot: Rect) -> (Rect, Rect, Rect) {
+    let y = foot.center().y - MINI_BTN_H / 2.0;
+    let close_x = foot.right() - MINI_BTN_PAD - MINI_BTN_W;
+    let full_x = close_x - MINI_BTN_GAP - MINI_BTN_W;
+    let pause_x = full_x - MINI_BTN_GAP - MINI_BTN_W;
+    let mk = |x: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(MINI_BTN_W, MINI_BTN_H));
+    (mk(pause_x), mk(full_x), mk(close_x))
+}
+
+/// 小窗底部标题可用宽度（左侧内边距 12、右侧让出三个按钮与 8px 间距）。
+pub(crate) fn mini_title_max_w(foot: Rect, pause_btn: Rect) -> f32 {
+    (pause_btn.left() - foot.left() - 12.0 - 8.0).max(40.0)
+}
+
+/// 小窗播放（画中画）的界面：主界面照常显示，视频子窗口缩到右下角小窗；点小窗画面 / 「全屏」回到整屏播放器，
+/// 「暂停」切换播放暂停，「关闭」结束播放并留在当前页面。
+/// 小窗模式下不显示控制条、菜单、选集浮窗、信息卡片、暂停浮标、时间气泡与 toast 浮窗。
+fn draw_mini_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Option<PlayerBtn>) {
+    let screen = ctx.screen_rect();
+    let ppp = ctx.pixels_per_point();
+    let pal = theme::PLAYER_PAL;
+    // 画面被视频子窗口盖住时主窗口收不到鼠标消息：每帧轮询系统光标（逻辑坐标 = 像素 / ppp）
+    #[cfg(windows)]
+    if let Some(h) = app.main_hwnd {
+        if let Some(pos) = crate::win::client_cursor_pos(h as windows_sys::Win32::Foundation::HWND) {
+            app.fs_cursor = Some(pos);
+        }
+    }
+    let (card, video_rect, foot) = mini_card_geom(screen);
+    let (status, paused, casting, err, title) = {
+        let Some(p) = app.player.as_ref() else {
+            return (None, None);
+        };
+        let title = if p.kind == PlayerKind::Vod {
+            let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+            if ep_total > 1 {
+                format!("{} · 第 {} 集 / 共 {} 集", p.title, p.ep_idx + 1, ep_total)
+            } else {
+                p.title.clone()
+            }
+        } else {
+            p.title.clone()
+        };
+        (
+            p.status,
+            p.paused,
+            app.cast.active.as_ref().map(|d| d.name.clone()),
+            p.err.clone(),
+            title,
+        )
+    };
+
+    // 小窗模式不显示播放界面的独立浮窗（保留页面自己的 toast，由 draw_toast 画在顶栏下方）
+    #[cfg(windows)]
+    {
+        crate::win::hide_pause_badge();
+        crate::win::hide_info_card();
+        crate::win::hide_ep_panel();
+        crate::win::hide_menu_panel();
+        crate::win::hide_menu_tip();
+        crate::win::hide_time_bubble();
+        crate::win::hide_toast();
+    }
+
+    // 同步视频画面到小窗矩形（策略与整屏播放器一致：投屏中由电视播放不显示；解析 / 连接中 WebView2 保持显示）
+    let active_engine = app.engine_active;
+    let want_visible = casting.is_none() && matches!(status, PlayStatus::Playing);
+    if let Some(h) = app.video_hwnd {
+        let px = (
+            (video_rect.min.x * ppp).round() as i32,
+            (video_rect.min.y * ppp).round() as i32,
+            (video_rect.width() * ppp).round().max(1.0) as i32,
+            (video_rect.height() * ppp).round().max(1.0) as i32,
+        );
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            let hw = h as HWND;
+            let show_mpv = want_visible && active_engine != Some(Engine::WebView2);
+            if show_mpv {
+                if px != app.video_rect_px {
+                    crate::win::set_child_rect(hw, px.0, px.1, px.2, px.3);
+                    app.video_rect_px = px;
+                }
+                if !app.video_visible {
+                    crate::win::show_child(hw, true);
+                    app.video_visible = true;
+                }
+            } else if app.video_visible {
+                crate::win::show_child(hw, false);
+                app.video_visible = false;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = px;
+    }
+    let webview_wanted = casting.is_none()
+        && matches!(
+            status,
+            PlayStatus::Playing | PlayStatus::Resolving | PlayStatus::Starting
+        );
+    if let Some(w) = app.webview.as_mut() {
+        if webview_wanted && active_engine == Some(Engine::WebView2) {
+            w.set_bounds(
+                video_rect.min.x,
+                video_rect.min.y,
+                video_rect.width(),
+                video_rect.height(),
+            );
+            w.set_visible(true);
+        } else {
+            w.set_visible(false);
+        }
+    }
+
+    // 点小窗画面 → 回到整屏播放器（画面被视频子窗口盖住时主窗口收不到点击，按系统光标 + 左键按下沿判定）
+    let pointer = app.fs_cursor.map(|(x, y)| Pos2::new(x as f32 / ppp, y as f32 / ppp));
+    let mut restore = false;
+    {
+        let down = crate::win::left_button_state().0;
+        let prev = app.player.as_ref().map(|p| p.video_click_down).unwrap_or(false);
+        if let Some(p) = app.player.as_mut() {
+            p.video_click_down = down;
+        }
+        if down && !prev && pointer.map(|pt| video_rect.contains(pt)).unwrap_or(false) {
+            restore = true;
+        }
+    }
+
+    let (m_pause, m_full, m_close) = mini_foot_buttons(foot);
+    let mut pause_clicked = false;
+    let mut close_clicked = false;
+    egui::Area::new(egui::Id::new("tvbox_mini_player"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let p = ui.painter().clone();
+            // 卡片：两层轻阴影 + 深色底 + 1px 描边，圆角 12
+            p.rect_filled(
+                card.translate(Vec2::new(0.0, 4.0)).expand(2.0),
+                Rounding::same(14.0),
+                Color32::from_black_alpha(64),
+            );
+            p.rect_filled(
+                card.translate(Vec2::new(0.0, 1.5)).expand(1.0),
+                Rounding::same(13.0),
+                Color32::from_black_alpha(40),
+            );
+            p.rect_filled(card, Rounding::same(12.0), Color32::from_rgb(18, 22, 33));
+            // 卡片区域吃掉点击，不穿透到下面的页面
+            let _ = ui.interact(card, ui.id().with("mini_bg"), egui::Sense::click());
+            p.rect_filled(video_rect, Rounding::ZERO, Color32::from_rgb(0, 0, 0));
+            p.rect_stroke(card, Rounding::same(12.0), Stroke::new(1.0, Color32::from_rgb(54, 64, 86)));
+            let vresp = ui.interact(video_rect, ui.id().with("mini_video"), egui::Sense::click());
+            if vresp.clicked() {
+                restore = true;
+            }
+            // 视频区状态提示（投屏 / 等待 / 失败）
+            if let Some(cn) = &casting {
+                let c = video_rect.center();
+                theme::icon_cast(&p, c + Vec2::new(0.0, -16.0), 24.0, pal.accent);
+                theme::text_c(
+                    &p,
+                    c + Vec2::new(0.0, 20.0),
+                    &theme::truncate(&format!("正在投屏到 {}", cn), video_rect.width() - 24.0, 13.5),
+                    13.5,
+                    pal.text,
+                );
+            } else {
+                match status {
+                    PlayStatus::Resolving | PlayStatus::Starting => {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                        let t = ctx.input(|i| i.time) as f32;
+                        let c = video_rect.center();
+                        draw_spinner(&p, Pos2::new(c.x, c.y - 14.0), 14.0, t, pal.accent);
+                        let msg = if status == PlayStatus::Resolving {
+                            "正在解析播放地址…"
+                        } else {
+                            "正在连接视频流…"
+                        };
+                        theme::text_c(&p, c + Vec2::new(0.0, 16.0), msg, 12.5, pal.dim);
+                    }
+                    PlayStatus::Failed => {
+                        let c = video_rect.center();
+                        theme::text_c(&p, c + Vec2::new(0.0, -10.0), "播放失败", 14.0, pal.bad);
+                        let hint = if err.trim().is_empty() {
+                            "点小窗回到全屏查看详情".to_string()
+                        } else {
+                            format!("{} · 点小窗回全屏查看详情", err)
+                        };
+                        theme::text_c(
+                            &p,
+                            c + Vec2::new(0.0, 12.0),
+                            &theme::truncate(&hint, video_rect.width() - 24.0, 11.0),
+                            11.0,
+                            pal.dim,
+                        );
+                    }
+                    PlayStatus::Playing => {}
+                }
+            }
+            // 底部信息条：分隔线 + 标题 +（暂停/播放 · 全屏 · 关闭）
+            p.line_segment(
+                [
+                    Pos2::new(foot.left() + 1.0, foot.top()),
+                    Pos2::new(foot.right() - 1.0, foot.top()),
+                ],
+                Stroke::new(1.0, pal.line),
+            );
+            p.text(
+                Pos2::new(foot.left() + 12.0, foot.center().y),
+                egui::Align2::LEFT_CENTER,
+                theme::truncate(&title, mini_title_max_w(foot, m_pause), 13.0),
+                egui::FontId::proportional(13.0),
+                pal.text,
+            );
+            let pp_label = if paused { "播放" } else { "暂停" };
+            let pr = theme::hit(ui, m_pause, "mini_pause");
+            theme::draw_button_with(&p, &pal, m_pause, false, pr.hovered(), pp_label, false);
+            if pr.clicked() {
+                pause_clicked = true;
+            }
+            let fr = theme::hit(ui, m_full, "mini_full");
+            theme::draw_button_with(&p, &pal, m_full, false, fr.hovered(), "全屏", false);
+            if fr.clicked() {
+                restore = true;
+            }
+            let cr = theme::hit(ui, m_close, "mini_close");
+            theme::draw_button_with(&p, &pal, m_close, false, cr.hovered(), "关闭", false);
+            if cr.clicked() {
+                close_clicked = true;
+            }
+        });
+
+    if pause_clicked {
+        toggle_pause(app);
+    }
+    if close_clicked {
+        close_player(app, ctx);
+    } else if restore {
+        exit_mini(app, ctx);
+    }
+    (None, None)
+}
+
 // ───────────────────────────── 投屏面板 ─────────────────────────────
 
 fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<CastIntent> {
@@ -5378,7 +5716,7 @@ mod tests {
         fn kinds(v: &[(PlayerBtn, String, bool)]) -> Vec<PlayerBtn> {
             v.iter().map(|b| b.0).collect()
         }
-        // v0.3.30：片头 / 片尾移入「更多」菜单，底栏只留 播放/暂停、全屏、投屏、更多（整行右对齐）
+        // 点播底栏（整行右对齐）：播放/暂停、全屏、投屏、更多、小窗
         let v = btn_list(PlayerKind::Vod, 1, 0, 24);
         let btns = kinds(&v);
         assert_eq!(
@@ -5387,11 +5725,12 @@ mod tests {
                 PlayerBtn::PlayPause,
                 PlayerBtn::Fullscreen,
                 PlayerBtn::Cast,
-                PlayerBtn::More
+                PlayerBtn::More,
+                PlayerBtn::Mini
             ]
         );
         let labels: Vec<&str> = v.iter().map(|b| b.1.as_str()).collect();
-        assert_eq!(labels, vec!["", "全屏", "投屏", "更多"]);
+        assert_eq!(labels, vec!["", "全屏", "投屏", "更多", "小窗"]);
         // 多线路 + 有解析器：主按钮行不变，换线路 / 换解析在「更多」菜单里
         let rich = btn_list(PlayerKind::Vod, 2, 1, 24);
         assert_eq!(kinds(&rich), btns);
@@ -5417,7 +5756,7 @@ mod tests {
         assert!(marked[0].sub_active);
         assert_eq!(marked[1].sub.as_deref(), Some("00:05"));
         assert!(marked[1].sub_active);
-        // 直播：上一频道 / 播放 / 下一频道 / 全屏 / 投屏（没有更多、没有片头片尾）
+        // 直播：上一频道 / 播放 / 下一频道 / 全屏 / 投屏 / 小窗（没有更多、没有片头片尾）
         let live = kinds(&btn_list(PlayerKind::Live, 0, 0, 0));
         assert_eq!(
             live,
@@ -5426,7 +5765,8 @@ mod tests {
                 PlayerBtn::PlayPause,
                 PlayerBtn::NextCh,
                 PlayerBtn::Fullscreen,
-                PlayerBtn::Cast
+                PlayerBtn::Cast,
+                PlayerBtn::Mini
             ]
         );
         assert!(!live.contains(&PlayerBtn::More));
@@ -6387,6 +6727,57 @@ mod tests {
             }
             _ => panic!("third op should be Text"),
         }
+    }
+
+    #[test]
+    fn mini_card_geom_sits_bottom_right_with_16x9_video() {
+        // 1280×720：宽 400、视频 400×225、底部条 34，距右 / 下各 16px
+        let sc = screen();
+        let (card, video, foot) = mini_card_geom(sc);
+        assert_eq!(card.width(), 400.0);
+        assert_eq!(card.height(), 225.0 + 34.0);
+        assert_eq!(card.right(), sc.right() - 16.0);
+        assert_eq!(card.bottom(), sc.bottom() - 16.0);
+        assert_eq!(video, Rect::from_min_size(card.min, Vec2::new(400.0, 225.0)));
+        assert_eq!(foot.top(), video.bottom());
+        assert_eq!(foot.bottom(), card.bottom());
+        assert_eq!(foot.left(), card.left());
+        // 窄窗口：宽缩到 屏宽 − 32，仍是 16:9 并留在屏内
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 640.0));
+        let (c, v, f) = mini_card_geom(narrow);
+        assert_eq!(c.width(), 360.0 - 32.0);
+        assert!((v.height() - (c.width() * 9.0 / 16.0).round()).abs() < 0.01);
+        assert_eq!(c.right(), narrow.right() - 16.0);
+        assert_eq!(c.bottom(), narrow.bottom() - 16.0);
+        assert!(c.left() >= narrow.left() && c.top() >= narrow.top());
+        assert_eq!(f.bottom(), c.bottom());
+    }
+
+    #[test]
+    fn mini_footer_buttons_sit_inside_and_leave_room_for_title() {
+        let sc = screen();
+        let (card, _video, foot) = mini_card_geom(sc);
+        let (pause_b, full_b, close_b) = mini_foot_buttons(foot);
+        // 三个按钮同一行、同在底部条内、互不重叠，靠右排列距右 10
+        assert!(pause_b.right() < full_b.left() && full_b.right() < close_b.left());
+        assert_eq!(close_b.right(), foot.right() - 10.0);
+        for b in [pause_b, full_b, close_b] {
+            assert!(b.left() >= foot.left() && b.right() <= foot.right());
+            assert!(b.top() >= foot.top() && b.bottom() <= foot.bottom());
+            assert_eq!(b.size(), Vec2::new(46.0, 26.0));
+            assert_eq!(b.center().y, foot.center().y);
+        }
+        // 标题区从左侧 12 起、到最左按钮前留 8px，至少 40 宽
+        let tw = mini_title_max_w(foot, pause_b);
+        assert_eq!(tw, pause_b.left() - foot.left() - 20.0);
+        assert!(tw > 150.0);
+        assert!(foot.left() + 12.0 + tw + 8.0 <= pause_b.left() + 0.01);
+        assert!(card.contains(foot.min) && card.contains(foot.center()));
+        assert!((foot.right() - card.right()).abs() < 0.01 && (foot.bottom() - card.bottom()).abs() < 0.01);
+        // 极窄时标题区不小于 40（防止压到按钮）
+        let tiny_foot = Rect::from_min_size(Pos2::ZERO, Vec2::new(228.0, 34.0));
+        let tiny_btn = Rect::from_min_size(Pos2::new(50.0, 4.0), Vec2::new(46.0, 26.0));
+        assert_eq!(mini_title_max_w(tiny_foot, tiny_btn), 40.0);
     }
 
 }
