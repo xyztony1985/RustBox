@@ -6,7 +6,7 @@
 >
 > 当前版本：**v0.3.32**。本工具不提供任何影视 / 直播资源，所有配置与内容均由你自己提供，请遵守当地法律法规。
 >
-> 文档只有三份：本文件（简介与用法）、[`docs/DESIGN.md`](docs/DESIGN.md)（唯一设计文档，只保留最新完整需求与界面 / 架构规范）、[`CHANGELOG.md`](CHANGELOG.md)（按版本记录改动，也是 Release 说明来源）。
+> 文档共四份：本文件（简介与用法）、[`docs/DESIGN.md`](docs/DESIGN.md)（唯一设计文档，只保留最新完整需求与界面 / 架构规范）、[`CHANGELOG.md`](CHANGELOG.md)（按版本记录改动，也是 Release 说明来源）、[`AGENTS.md`](AGENTS.md)（给 AI 的开发规则）。
 
 ---
 
