@@ -6,6 +6,30 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.47] - 2026-12-27
+
+### 修复
+
+- **老设备兼容投屏：提前转好整集 / 断线重连时整集缓存被清空重转，电视收不到数据而断连**（实际使用中「上一秒还缓存和转码了 30 分钟，下一秒就断连了」）：
+  - 根因：中继供流只在「预缓冲会话还没人连过、且还没转完（`fresh && !has_client && !finished`）」时才接管缓存。换集接管下一集预转码中继时它往往已经整集转完（`finished`，整集都在磁盘缓存里），或曾被短暂连过（`fresh=false`）；电视 GET 落入 `begin_session` → 截断缓存文件、`gen+1`、杀掉已缓存几十分钟的 ffmpeg 从头重转，电视长时间等不到数据而断连。切换失败回退旧地址、电视断线重连同样会把缓存清空重转。另外平滑切换「正在下发」阶段排队时，带来的下一集预转码中继被直接丢弃（既没保留也没停止）。
+  - `castrelay` 新增供流会话代号 `epoch`（`State.epoch`，与转码世代 `gen` 分开）：同一转码世代下每次接管 / 续供 / 重看自增，旧连接线程据此判定自己已过期、不再改 `sent` / `has_client` 等会话状态；`serve_client_inner` 供流决策改为四类：
+    1. 预缓冲 / 预转码会话（`fresh && !has_client`）→ 直接接管发缓存，**不再要求 `!finished`**（整集已转完也直接发，不重启 ffmpeg）；
+    2. 已有缓存且还有没发完的数据（`sent < produced || !finished`，含 `finished` 但未发完）→ **续供**：不截断缓存、不重启 ffmpeg，从上次已发送位置 `sent` 接着发；
+    3. 整集已转完且上次已全部发完又再次 GET（重看）→ 直接从已有完整缓存从头重发（`sent` / `played_ms` 归零），不重转；
+    4. 仅转码出错时才 `begin_session` 从头重转。
+  - `Relay::stop` 置位 `Shared.stopped`：`pump_output` 在背压等待循环（到达提前缓存上限、电视未连 / 暂停时）与读写路径都检查它并及时退出，解决停止 / 换集 / 断开后读线程永不退出、`Arc<Shared>` 不释放导致单集数百 MB 缓存文件永不删除的问题（本机实测临时目录曾残留 157 个文件共 6.0 GB）。
+  - `gui`：`CastSwitch.queued_relay` 在下发阶段排队新目标时一并保留带来的预转码中继（替换时停掉旧的），提交后 `cast_switch_to(goal, queued_relay)` 直接接上；`CastSwitchReady` / `CastSwitchDone` 失败与取消路径同步停止未用的 `queued_relay`。
+  - 自动续播 `try_resume_cast`：兼容模式中继仍在且还可续供（`!stopped && err.is_empty() && (sent < produced || !finished)`）时**不再重建中继**，只对同一地址重新下发播放，由续供机制从上次已发送位置接着发（已缓存的几十分钟不丢）；中继已不可续供才按原逻辑重建。
+  - 断线自动续播条件放宽：提前转完整集（`finished`）但尚未发完（`sent < produced`）时断开也会自动续播（此前要求 `!finished`，预转完的下一集一断就停）。
+  - 进度估算 `pos_base_ms`：`poll_cast_relay` 在电视连上 / 断开时按实际已播估算位置 `st.start_ms + st.played_ms` 重置（预转码接管、断线续供都不是从 0 开始），断开瞬间 `pos_t0` 置空冻住进度，自动跳片头片尾 / 续播目标 / 记进度更准。
+
+### 测试
+
+- `cargo test --release` → **164 passed / 0 failed / 1 ignored**（`castrelay::tests` 新增 3 项：`finished_fresh_relay_is_taken_over_without_restart`、`reconnect_resumes_from_sent_offset_without_restart`（含整集发完后再 GET 从缓存重看、不重启 ffmpeg）、`stop_unblocks_throttled_pump_and_removes_cache_file`）。
+- 真窗口回归（`.tools/cast_mock.py` 新增 `MOCK_FETCH=1` 模拟电视真实拉流、`MOCK_FETCH_BYTES` 模拟播到一半断线；`.tools/drive_v324.py` 新增 `d` 模式）：
+  - `drive_v324.py b`（换集接管预转码整集）**21/21 通过**：第二集中继 `finished=true produced=889240`，电视 GET 日志 `take gen=1 epoch=2 from=0 fresh=true replay=false ... finished=true` → `stream_done written=889240`（2ms 内发完整集，无 `begin_session`、无重转）。
+  - `drive_v324.py d`（断线续供）**11/11 通过**：电视收到 250KB 后主动断开 → 1.2s 后自动续播 `auto_resume keep_relay sent=524288 produced=889240 finished=true` → 对同一地址重新 Play → 日志 `take gen=1 epoch=3 from=524288 fresh=false replay=false`（同 gen 不重启 ffmpeg、epoch 递增）→ 电视第二次拉流恰好收到剩余 365328 字节 = 889240 − 524288。
+
 ## [v0.3.46] - 2026-12-27
 
 ### 修复

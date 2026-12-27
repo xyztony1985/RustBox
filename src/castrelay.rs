@@ -19,7 +19,9 @@
 //!    同时立刻启动 ffmpeg 预转一小段，电视的 GET 一到就有数据可发；
 //! 3. ffmpeg 写到 stdout 的 MPEG-TS 由读线程追加进共享缓冲；缓冲最多领先已发送字节
 //!    `AHEAD_MAX`（无客户端时 `PREBUF_MAX`）——电视播到哪、转码就转到哪，内存有界；
-//! 4. 电视的 GET 直接接管预缓冲会话；若中途断开后重新 GET，则丢弃旧会话、从头重新转码；
+//! 4. 电视的 GET 直接接管预缓冲 / 预转码好的会话（整集已转完 `finished` 也直接发缓存，不重转）；
+//!    中途断开后重新 GET 则从上次已发送位置续供（不截断缓存、不重启 ffmpeg，v0.3.47）；
+//!    整集已发完又再次 GET（重看）直接从缓存从头再发；只有转码出错才重开会话从头转；
 //! 5. `status()` 给出阶段 / 已转码时长 / 总时长 / 已发送字节 / 客户端地址 / 错误，供界面显示。
 //!
 //! 只用标准库 + 外部 `ffmpeg.exe`（放 `rustbox.exe` 同目录，或加入 PATH，或设环境变量 `RUSTBOX_FFMPEG`）。
@@ -979,6 +981,10 @@ struct State {
     waiting_ahead: bool,
     /// 电视已播到的估算位置（毫秒，单调递增；v0.3.24）
     played_ms: i64,
+    /// 供流会话代号（v0.3.47）：每次「预缓冲接管 / 断线续供 / 重开会话」自增。
+    /// 同一转码世代（`gen`）下可能换连接（续供不重启 ffmpeg），旧连接线程据此判定自己已过期，
+    /// 不再改 `sent` / `has_client` 等会话状态。
+    epoch: u64,
 }
 
 /// 估算电视已播到的输出时间（毫秒，相对本会话起点；纯函数便于单测）：
@@ -1046,6 +1052,10 @@ struct Shared {
     /// 在途客户端连接（`peer` → 克隆句柄）：换会话 / 停止中继时 `shutdown` 它们，
     /// 让阻塞在写上的连接线程立刻醒来退出（电视播放器缓冲满时会长时间不读 socket）。
     clients: Mutex<Vec<(SocketAddr, TcpStream)>>,
+    /// 中继已被要求停止（v0.3.47）：`pump_output` 在背压等待里也要看它并及时退出——
+    /// 否则「到达提前缓存上限后停读」的线程永远卡在等待循环里，持有 `Arc<Shared>` 不释放，
+    /// 缓存文件（单集可达数百 MB）永远不会被 `Shared::drop` 删掉。
+    stopped: AtomicBool,
     started: Instant,
 }
 
@@ -1093,10 +1103,12 @@ fn shutdown_clients(shared: &Shared) {
 }
 
 /// 启动一次新的 ffmpeg 会话（先作废旧会话）。`fresh=true` 表示这是预缓冲会话（可被第一个 GET 接管）。
-fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str) -> u64 {
-    let gen = {
+/// 返回 `(gen, epoch)`：转码世代与供流会话代号，供连接线程核对。
+fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str) -> (u64, u64) {
+    let (gen, epoch) = {
         let mut st = shared.st.lock().unwrap();
         st.gen += 1;
+        st.epoch = st.epoch.wrapping_add(1);
         // 新会话从头转：截断磁盘缓存文件（同一句柄，锁内操作避免与旧读线程交叠）
         let _ = st.file.set_len(0);
         let _ = st.file.seek(SeekFrom::Start(0));
@@ -1119,21 +1131,22 @@ fn begin_session(shared: &Arc<Shared>, fresh: bool, has_client: bool, peer: &str
         } else {
             st.peer.clear();
         }
-        st.gen
+        (st.gen, st.epoch)
     };
     // 旧进程在锁外杀掉（gen 已变，旧读线程不会再往新缓冲里写）
     shutdown_clients(shared);
     kill_child(shared);
     dbg_log(&format!(
-        "begin_session gen={} fresh={} has_client={} peer={} precache_ms={}",
+        "begin_session gen={} epoch={} fresh={} has_client={} peer={} precache_ms={}",
         gen,
+        epoch,
         fresh,
         has_client,
         peer,
         shared.precache_ms.load(Ordering::Relaxed)
     ));
     spawn_ffmpeg(shared, gen);
-    gen
+    (gen, epoch)
 }
 
 fn spawn_ffmpeg(shared: &Arc<Shared>, gen: u64) {
@@ -1180,7 +1193,8 @@ fn pump_output(shared: Arc<Shared>, mut out: impl Read, gen: u64) {
         {
             let mut st = shared.st.lock().unwrap();
             loop {
-                if st.gen != gen {
+                if st.gen != gen || shared.stopped.load(Ordering::Relaxed) {
+                    // 会话已换或中继已停止：必须退出等待循环，否则线程与 Arc<Shared> 会一直挂着
                     return;
                 }
                 let precache = shared.precache_ms.load(Ordering::Relaxed);
@@ -1207,13 +1221,16 @@ fn pump_output(shared: Arc<Shared>, mut out: impl Read, gen: u64) {
                 st.waiting_ahead = false;
                 shared.cv.notify_all();
             }
+            if shared.stopped.load(Ordering::Relaxed) {
+                return;
+            }
         }
         match out.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 // 写缓存文件与读端共用 State 里的同一句柄：全程持锁，换会话时 truncate 不会与写交叠
                 let mut st = shared.st.lock().unwrap();
-                if st.gen != gen {
+                if st.gen != gen || shared.stopped.load(Ordering::Relaxed) {
                     return;
                 }
                 let off = st.produced;
@@ -1410,16 +1427,59 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
         return;
     }
 
-    // 接管预缓冲会话；否则重启一次转码（从头出流）
-    let gen = {
+    // 决定这次 GET 怎么供流（v0.3.47）：
+    // 1) 预缓冲 / 预转码好的会话（fresh，还没人连过）→ 直接接管，从缓存偏移 0 开始发
+    //    （已全部转完的 `finished` 也一样：数据都在缓存里，不再截断重转，避免电视干等 / 断连）；
+    // 2) 已有缓存但上次连接已断（电视自己重连、切换失败恢复原内容等）→ 续供：不截断缓存、不重启转码，
+    //    从「上次已发送位置」接着发，电视几乎立刻接着播，已缓存的几十分钟不丢；
+    // 3) 整集已转完且上次已全部发完（电视看完 / 整集下载完）又再次 GET → 重看：直接从已有缓存从头再发，不重转；
+    // 4) 只有转码出错时，才重开会话从头转。
+    let (gen, epoch) = {
         let mut st = shared.st.lock().unwrap();
-        if st.fresh && !st.has_client && !st.finished && st.gen > 0 {
+        let fresh_take = st.fresh && !st.has_client;
+        let has_more = st.sent < st.produced || !st.finished;
+        let healthy = st.gen > 0 && st.err.is_empty();
+        let take = healthy && (st.produced > 0 || !st.finished) && (fresh_take || has_more);
+        let replay = healthy
+            && !take
+            && st.finished
+            && !st.live
+            && st.produced > 0
+            && st.sent >= st.produced;
+        if take || replay {
+            let g = st.gen;
+            if replay {
+                // 整集缓存都在：从 0 重新发给电视，进度估算一起归零（不截断缓存、不重启 ffmpeg）
+                st.sent = 0;
+                st.played_ms = 0;
+            }
+            let resume_from = st.sent;
+            let produced = st.produced;
+            let finished = st.finished;
             st.fresh = false;
             st.has_client = true;
             st.had_client = true;
             st.peer = peer.ip().to_string();
+            st.epoch = st.epoch.wrapping_add(1);
+            let e = st.epoch;
             shared.cv.notify_all();
-            st.gen
+            drop(st);
+            if !fresh_take {
+                // 叫醒旧连接线程（epoch 已变，它们不再改会话状态）；不杀 ffmpeg、不截断缓存
+                shutdown_clients(shared);
+            }
+            dbg_log(&format!(
+                "conn peer={} take gen={} epoch={} from={} fresh={} replay={} produced={} finished={}",
+                peer.ip(),
+                g,
+                e,
+                resume_from,
+                fresh_take,
+                replay,
+                produced,
+                finished
+            ));
+            (g, e)
         } else {
             drop(st);
             begin_session(shared, false, true, &peer.ip().to_string())
@@ -1427,7 +1487,7 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
     };
     if sock.write_all(head.as_bytes()).is_err() {
         let mut st = shared.st.lock().unwrap();
-        if st.gen == gen {
+        if st.gen == gen && st.epoch == epoch {
             st.has_client = false;
         }
         shared.cv.notify_all();
@@ -1449,12 +1509,14 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
         let (chunk, done) = {
             let mut st = shared.st.lock().unwrap();
             loop {
-                if st.gen != gen {
+                if st.gen != gen || st.epoch != epoch {
                     dbg_log(&format!(
-                        "conn peer={} superseded gen={}->{} written={} chunks={} after={}ms",
+                        "conn peer={} superseded gen={}->{} epoch={}->{} written={} chunks={} after={}ms",
                         peer,
                         gen,
                         st.gen,
+                        epoch,
+                        st.epoch,
                         total_written,
                         write_chunks,
                         t_conn.elapsed().as_millis()
@@ -1467,12 +1529,14 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
                 let (g, _) = shared.cv.wait_timeout(st, Duration::from_millis(200)).unwrap();
                 st = g;
             }
-            if st.gen != gen {
+            if st.gen != gen || st.epoch != epoch {
                 dbg_log(&format!(
-                    "conn peer={} superseded gen={}->{} written={} chunks={} after={}ms",
+                    "conn peer={} superseded gen={}->{} epoch={}->{} written={} chunks={} after={}ms",
                     peer,
                     gen,
                     st.gen,
+                    epoch,
+                    st.epoch,
                     total_written,
                     write_chunks,
                     t_conn.elapsed().as_millis()
@@ -1507,7 +1571,7 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
                 // 写失败：电视真断开（RST）、被新会话取代、或中继停止（shutdown 唤醒）。
                 // 停止发送并把「已发送」记到实际写出之前，后续转码自然被背压刹住。
                 let mut st = shared.st.lock().unwrap();
-                let superseded = st.gen != gen;
+                let superseded = st.gen != gen || st.epoch != epoch;
                 dbg_log(&format!(
                     "conn peer={} write_err={} written={} chunks={} after={}ms gen={} superseded={} stopped={}",
                     peer,
@@ -1519,7 +1583,7 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
                     superseded,
                     stop.load(Ordering::Relaxed)
                 ));
-                if st.gen == gen {
+                if st.gen == gen && st.epoch == epoch {
                     st.has_client = false;
                     st.fresh = false;
                 }
@@ -1530,7 +1594,7 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
             total_written += chunk.len() as u64;
             write_chunks += 1;
             let mut st = shared.st.lock().unwrap();
-            if st.gen == gen {
+            if st.gen == gen && st.epoch == epoch {
                 st.sent += chunk.len() as u64;
                 // 更新电视已播估算位置（单调递增；电视暂停 / 断开时 sent 不再增长，估算随之停住）
                 let est = estimate_served_ms(st.out_ms, st.produced, st.sent);
@@ -1559,9 +1623,9 @@ fn serve_client_inner(shared: &Arc<Shared>, stop: &AtomicBool, mut sock: TcpStre
         t_conn.elapsed().as_millis()
     ));
     let mut st = shared.st.lock().unwrap();
-    if st.gen == gen {
+    if st.gen == gen && st.epoch == epoch {
         st.has_client = false;
-        st.fresh = false; // 已服务过客户端，下次 GET 需要重启会话
+        st.fresh = false; // 已服务过客户端，下次 GET 从头重开会话（或续供剩余缓存）
     }
     shared.cv.notify_all();
 }
@@ -1727,10 +1791,12 @@ impl Relay {
                 exit: None,
                 waiting_ahead: false,
                 played_ms: 0,
+                epoch: 0,
             }),
             cv: Condvar::new(),
             child: Mutex::new(None),
             clients: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
             started: Instant::now(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -1847,6 +1913,8 @@ impl Relay {
     /// 停止服务并结束 ffmpeg。
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        // 也标记到共享状态：卡在背压等待里的 pump 线程据此退出，否则 Arc<Shared> 不释放、缓存文件删不掉（v0.3.47）
+        self.shared.stopped.store(true, Ordering::Relaxed);
         shutdown_clients(&self.shared);
         kill_child(&self.shared);
         self.shared.cv.notify_all();
@@ -2742,6 +2810,198 @@ mod tests {
         r2.stop();
         drop(r2);
         stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────────── v0.3.47：接管预转码完成的缓存 / 断线续供 / 停止后释放缓存 ─────────────
+
+    /// 测试辅助：GET 中继地址并读完整响应体（跳过 HTTP 头）。读超时 30 秒。
+    fn http_get_body(port: u16, path: &str) -> Vec<u8> {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(sock, "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", path).unwrap();
+        let mut all = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        let sep = find_bytes(&all, b"\r\n\r\n").expect("应有 HTTP 响应头");
+        assert!(all.starts_with(b"HTTP/1.1 200"), "应返回 200");
+        all[sep + 4..].to_vec()
+    }
+
+    /// 测试辅助：生成一段本地 MP4 并启动中继预转码（提前缓存足够大，转完即 finished），
+    /// 返回 (relay, 临时目录, ffmpeg 路径)。
+    fn start_finished_prefetch_relay(tag: &str) -> Option<(Relay, PathBuf, PathBuf)> {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let status = hidden_cmd(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+            .args(["-t", "10", "-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac", "-b:a", "64k"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 MP4 失败");
+        let relay = Relay::start_prefetch_with_ffmpeg(
+            &ff,
+            src.to_str().unwrap(),
+            "",
+            "",
+            "192.168.3.23:9197",
+            0,
+            60_000,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < deadline {
+            let st = relay.status();
+            if st.finished || !st.err.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let st = relay.status();
+        assert!(st.err.is_empty(), "预转码出错：{}", st.err);
+        assert!(st.finished, "10 秒片源应在超时前转完");
+        Some((relay, dir, ff))
+    }
+
+    /// 回归（v0.3.47）：提前转完整集（`finished=true`、还没人连过）时电视首次 GET 必须直接接管缓存，
+    /// 不能截断缓存重启 ffmpeg——换集接管下一集预转码中继时正因此前要求 `!finished` 而把整集缓存清掉重转，
+    /// 电视长时间等不到数据而断连。
+    #[test]
+    fn finished_fresh_relay_is_taken_over_without_restart() {
+        let Some((relay, dir, _ff)) = start_finished_prefetch_relay("fresh") else { return };
+        let produced = relay.status().produced;
+        let full = std::fs::read(&relay.shared.cache_path).unwrap();
+        assert_eq!(full.len() as u64, produced);
+        assert!(full.len() > 50_000, "测试片源转出过小：{}", full.len());
+        let gen0 = relay.shared.st.lock().unwrap().gen;
+        let body = http_get_body(relay.port(), relay.path());
+        assert_eq!(body.len(), full.len(), "首次 GET 应收到整段已转好的缓存");
+        assert_eq!(body, full, "应原样发送缓存内容");
+        assert_eq!(body[0], 0x47, "MPEG-TS 应以 0x47 同步字节开头");
+        let st = relay.status();
+        assert_eq!(relay.shared.st.lock().unwrap().gen, gen0, "不应重启 ffmpeg 会话（gen 不变）");
+        assert_eq!(st.produced, produced, "缓存不应被截断重转");
+        assert!(st.sent == produced, "应把缓存全部发给电视：sent={} produced={}", st.sent, produced);
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（v0.3.47）：上次连接已断（`fresh=false`、已发过一部分）后电视重连 GET，
+    /// 必须从上次已发送位置续供剩余缓存——不截断缓存、不重启 ffmpeg，已预转/已缓存的内容不丢。
+    #[test]
+    fn reconnect_resumes_from_sent_offset_without_restart() {
+        let Some((relay, dir, _ff)) = start_finished_prefetch_relay("resume") else { return };
+        let produced = relay.status().produced;
+        let full = std::fs::read(&relay.shared.cache_path).unwrap();
+        assert_eq!(full.len() as u64, produced);
+        let half = (produced / 2) as u64;
+        assert!(half > 10_000);
+        // 模拟上一次连接已经发到一半后断开
+        {
+            let mut st = relay.shared.st.lock().unwrap();
+            st.fresh = false;
+            st.has_client = false;
+            st.had_client = true;
+            st.sent = half;
+        }
+        let gen0 = relay.shared.st.lock().unwrap().gen;
+        let body = http_get_body(relay.port(), relay.path());
+        assert_eq!(body.len() as u64, produced - half, "重连应从 sent 续发剩余字节");
+        assert_eq!(body, &full[half as usize..], "续发内容应正好是缓存 sent 之后的部分");
+        assert_eq!(body[0], 0x47, "MPEG-TS 应以 0x47 同步字节开头");
+        let st = relay.status();
+        assert_eq!(relay.shared.st.lock().unwrap().gen, gen0, "续供不应重启 ffmpeg（gen 不变）");
+        assert_eq!(st.produced, produced, "缓存不应被截断");
+        assert_eq!(st.sent, produced);
+        assert!(!st.client);
+        assert!(st.had_client);
+        // 整集已发完后再 GET（重看）：直接复用完整缓存从 0 重发，仍不重启 ffmpeg
+        let st_mid_epoch = relay.shared.st.lock().unwrap().epoch;
+        let again = http_get_body(relay.port(), relay.path());
+        assert_eq!(again, full, "重看应直接从已有缓存从头再发整段");
+        let st2 = relay.status();
+        assert_eq!(relay.shared.st.lock().unwrap().gen, gen0, "重看也不应重启 ffmpeg（gen 不变）");
+        assert!(relay.shared.st.lock().unwrap().epoch > st_mid_epoch, "重看应开启新的供流会话（epoch 递增）");
+        assert_eq!(st2.sent, produced);
+        assert_eq!(st2.played_ms, st2.out_ms, "重看后进度估算随重发字节重新推进到片尾");
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（v0.3.47）：中继停在背压等待（到达提前缓存上限、电视尚未连上）时被 stop 并丢弃，
+    /// 读线程必须退出并释放 `Arc<Shared>`，让磁盘缓存文件被删除——否则单集几十分钟的缓存
+    /// （数百 MB）会一直残留在临时目录里。
+    #[test]
+    fn stop_unblocks_throttled_pump_and_removes_cache_file() {
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("bin").join("ffmpeg.exe");
+        if !ff.is_file() {
+            eprintln!("跳过：{} 不存在", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustbox_relay_stopcache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let status = hidden_cmd(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"])
+            .args(["-t", "30", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "64k"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success(), "生成测试 MP4 失败");
+        // 4 秒提前缓存、30 秒片源：转一小段后必停在背压等待里
+        let relay = Relay::start_prefetch_with_ffmpeg(
+            &ff,
+            src.to_str().unwrap(),
+            "",
+            "",
+            "192.168.3.23:9197",
+            0,
+            4_000,
+        )
+        .unwrap();
+        let cache = relay.shared.cache_path.clone();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut throttled = false;
+        while Instant::now() < deadline {
+            let st = relay.status();
+            if st.throttled {
+                throttled = true;
+                break;
+            }
+            if st.finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(throttled, "应停在提前缓存上限的背压等待里");
+        assert!(cache.is_file(), "缓存文件应存在：{}", cache.display());
+        // 停止并丢弃中继（等同切换 / 断开后 drop_relay）：读线程退出 → Arc<Shared> 归零 → 删缓存文件
+        relay.stop();
+        drop(relay);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && cache.exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!cache.exists(), "停止后卡在背压等待的读线程应退出并删除缓存文件：{}", cache.display());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

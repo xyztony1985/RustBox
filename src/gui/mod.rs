@@ -259,6 +259,9 @@ pub struct CastSwitch {
     pub committing: bool,
     /// 下发期间又来的最新目标：本次下发成功后立刻接着准备（不打断电视刚切过去的新会话）
     pub queued: Option<CastGoal>,
+    /// 与 `queued` 一起排队的下一集预转码中继（v0.3.47）：排队期间保留、不下发也不停，
+    /// 等本次下发成功后直接用它接管（否则预转好的几十分钟缓存被白白扔掉、还得重新转码）
+    pub queued_relay: Option<Arc<crate::castrelay::Relay>>,
 }
 
 impl CastSwitch {
@@ -276,11 +279,18 @@ impl CastSwitch {
     /// - 下发阶段：只把最新目标排队并返回 false（等 `CastSwitchDone` 成功后取 `queued` 再准备）。
     pub fn accept_new_goal(&mut self, seq: u64, goal: CastGoal) -> bool {
         if self.committing {
+            // 排队目标被更新的目标取代：旧排队中继不再需要，立即停掉（释放 ffmpeg 与缓存）
+            if let Some(r) = self.queued_relay.take() {
+                r.stop();
+            }
             self.queued = Some(goal);
             return false;
         }
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(r) = self.relay.take() {
+            r.stop();
+        }
+        if let Some(r) = self.queued_relay.take() {
             r.stop();
         }
         // 新目标用新的取消标记（被替换的旧线程仍持有已置 true 的旧标记）
@@ -1757,6 +1767,9 @@ impl App {
             if let Some(r) = sw.relay.take() {
                 r.stop();
             }
+            if let Some(r) = sw.queued_relay.take() {
+                r.stop();
+            }
         }
     }
 
@@ -1914,6 +1927,8 @@ impl App {
             if st.client {
                 if !self.cast.relay_client {
                     self.cast.relay_client = true;
+                    // v0.3.47：连上时的实际位置作为进度估算起点——预转码接管、断线续供（从中断处接着发）都不是从 0 开始
+                    self.cast.pos_base_ms = (st.start_ms + st.played_ms).max(0);
                     self.cast.pos_t0 = Some(now);
                     // 本次会话电视已连上：清零续播计数（下一条连接再断时重新计）
                     self.cast.resume_at = None;
@@ -1923,15 +1938,25 @@ impl App {
                 }
             } else if self.cast.relay_client {
                 self.cast.relay_client = false;
+                // v0.3.47：断开瞬间冻住电视进度估算（played_ms 不再增长），避免 pos_t0 继续走表把进度 / 自动跳片尾算过；
+                // 续播也以这个位置为起点
+                self.cast.pos_base_ms = (st.start_ms + st.played_ms).max(0);
+                self.cast.pos_t0 = None;
                 // v0.3.29：平滑切换中电视会主动从旧中继断开（马上改连新中继），这不是掉线，不安排自动续播
-                if active && !switching && !st.finished && st.err.is_empty() && st.had_client {
+                // v0.3.47：提前转完整集（finished=true）但还没发完时断开（电视掉线 / 暂停超时）也要续播——
+                // 只要还有没发完的数据（sent < produced）或转码还没结束就续；整集全部发完才算播完，不续
+                if active
+                    && !switching
+                    && st.err.is_empty()
+                    && st.had_client
+                    && (st.sent < st.produced || !st.finished)
+                {
                     // 电视播放途中主动断开（旧电视长连接超时等）：稍后用当前位置重建中继并重新投屏
                     self.cast.resume_at = Some(now + Duration::from_millis(1200));
                     if self.cast.resume_since.is_none() {
                         self.cast.resume_since = Some(now);
                     }
                 }
-                // 注意：pos_t0 保留到 try_resume_cast 里算出续播位置后，由 cast_target_url 清掉
             }
         }
         // 自动续播（正在下发 dlna::play / 等预热时 busy=true，不重复触发；中继已被清掉时也靠这里恢复）
@@ -2150,10 +2175,19 @@ impl App {
                 .as_mut()
                 .map(|sw| sw.accept_new_goal(seq, goal.clone()))
                 .unwrap_or(false);
+            let has_prebuilt = prebuilt.is_some();
             if !accepted {
+                // 下发阶段：排队。若带来下一集预转码好的中继，一并排队保留（v0.3.47：不再丢弃）
+                if let Some(r) = prebuilt {
+                    if let Some(sw) = self.cast.switch.as_mut() {
+                        if let Some(old) = sw.queued_relay.replace(r) {
+                            old.stop();
+                        }
+                    }
+                }
                 crate::castrelay::dbg_log(&format!(
-                    "switch_queue seq={} target_ms={} (正在下发旧切换，排队)",
-                    seq, goal.start_ms
+                    "switch_queue seq={} target_ms={} prebuilt={} (正在下发旧切换，排队)",
+                    seq, goal.start_ms, has_prebuilt
                 ));
                 return true;
             }
@@ -2183,6 +2217,7 @@ impl App {
             relay: prebuilt,
             committing: false,
             queued: None,
+            queued_relay: None,
         });
         if self.cast.switch.as_ref().and_then(|s| s.relay.as_ref()).is_some() {
             self.begin_cast_switch_push(seq);
@@ -2531,6 +2566,24 @@ impl App {
             p.time = target as f64 / 1000.0;
         }
         if self.cast.compat {
+            // v0.3.47：中继仍在（缓存 / 转码进度都在）时不重建——只让电视重连同一地址，
+            // 由中继从上次已发送位置续供（不截断缓存、不重启 ffmpeg，已预缓的几十分钟不丢）；
+            // 只有中继已被清掉 / 已停止 / 出错 / 整集已发完时才退回按当前位置重建。
+            if let Some(r) = self.cast.relay.clone() {
+                let st = r.status();
+                let can_resume = !r.is_stopped()
+                    && st.err.is_empty()
+                    && (st.sent < st.produced || !st.finished);
+                if can_resume {
+                    let target_url = r.url().to_string();
+                    crate::castrelay::dbg_log(&format!(
+                        "auto_resume keep_relay sent={} produced={} finished={} from={}ms",
+                        st.sent, st.produced, st.finished, target
+                    ));
+                    self.spawn_cast_play(dev, target_url, title, "cast-resume");
+                    return;
+                }
+            }
             // 后台重建中继（不阻塞界面）；失败由 Msg::CastRelayReady 按续播策略退避重试
             self.spawn_cast_relay(dev, title, url, ua, referer, target);
             return;
@@ -3155,6 +3208,9 @@ impl App {
                             if let Some(r) = sw.relay {
                                 r.stop();
                             }
+                            if let Some(r) = sw.queued_relay {
+                                r.stop();
+                            }
                         }
                         crate::castrelay::dbg_log(&format!("switch_failed seq={} err={}", seq, e));
                         if manual {
@@ -3206,17 +3262,24 @@ impl App {
                             seq, pst.start_ms, pst.produced, pst.out_ms
                         ));
                         if let Some(goal) = sw.take_queued() {
+                            // v0.3.47：排队时可能一并保留了下一集预转码好的中继，直接接上不重转
+                            let qr = sw.queued_relay.take();
                             crate::castrelay::dbg_log(&format!(
-                                "switch_queued_start seq={} target_ms={}",
-                                seq, goal.start_ms
+                                "switch_queued_start seq={} target_ms={} prebuilt={}",
+                                seq, goal.start_ms, qr.is_some()
                             ));
-                            self.cast_switch_to(goal, None);
+                            self.cast_switch_to(goal, qr);
+                        } else if let Some(r) = sw.queued_relay.take() {
+                            r.stop();
                         }
                         ctx.request_repaint();
                     }
                     Err(e) => {
                         let Some(sw) = self.cast.switch.take() else { return };
                         if let Some(r) = sw.relay {
+                            r.stop();
+                        }
+                        if let Some(r) = sw.queued_relay {
                             r.stop();
                         }
                         crate::castrelay::dbg_log(&format!(
@@ -4851,6 +4914,7 @@ mod tests {
             relay: None,
             committing: false,
             queued: None,
+            queued_relay: None,
         };
         assert_eq!(sw.target_ms(), 10_000);
         assert!(sw.overlay_text().contains("正在准备新位置"));
@@ -4869,6 +4933,7 @@ mod tests {
             relay: None,
             committing: true,
             queued: None,
+            queued_relay: None,
         };
         assert!(!sw2.accept_new_goal(6, switch_goal(40_000, true)));
         assert_eq!(sw2.goal.start_ms, 30_000, "正在下发的目标不变");
