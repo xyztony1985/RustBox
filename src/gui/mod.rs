@@ -1098,7 +1098,7 @@ impl App {
 
     fn open_list(&mut self, site_key: String, tid: String, name: String) {
         let Some(site) = self.sites.iter().find(|s| s.key == site_key).cloned() else {
-            self.toast("该站点不在当前配置中");
+            self.toast("该站点不在当前订阅源中");
             return;
         };
         self.back_stack.push(self.route.clone());
@@ -1119,7 +1119,7 @@ impl App {
         let Some(ls) = &self.list else { return };
         let Some(site) = self.sites.iter().find(|s| s.key == ls.site_key).cloned() else {
             if let Some(ls) = &mut self.list {
-                ls.load = Load::Err("站点不在当前配置中".to_string());
+                ls.load = Load::Err("站点不在当前订阅源中".to_string());
             }
             return;
         };
@@ -1146,7 +1146,7 @@ impl App {
 
     fn open_detail(&mut self, site_key: String, id: String) {
         let Some(site) = self.sites.iter().find(|s| s.key == site_key).cloned() else {
-            self.toast("该站点不在当前配置中，无法打开详情");
+            self.toast("该站点不在当前订阅源中，无法打开详情");
             return;
         };
         // 如果是历史记录里的条目，顺带恢复上次的线路/剧集
@@ -1177,7 +1177,7 @@ impl App {
         let Some(d) = &self.detail else { return };
         let Some(site) = self.sites.iter().find(|s| s.key == d.site_key).cloned() else {
             if let Some(d) = &mut self.detail {
-                d.load = Load::Err("站点不在当前配置中".to_string());
+                d.load = Load::Err("站点不在当前订阅源中".to_string());
             }
             return;
         };
@@ -1225,7 +1225,7 @@ impl App {
             self.search.total = 0;
             self.search.finished = 0;
             self.search.failed = 0;
-            self.search.error = "当前配置没有可用站点".to_string();
+            self.search.error = "当前订阅源没有可用站点".to_string();
             return;
         }
         self.search.loading = true;
@@ -1311,7 +1311,7 @@ impl App {
     fn load_config_input(&mut self) {
         let txt = self.settings_input.trim().to_string();
         if txt.is_empty() {
-            self.toast("请输入配置地址或本地路径");
+            self.toast("请输入订阅地址或本地路径");
             return;
         }
         self.start_load_source(ConfigSource::auto(&txt), true);
@@ -2512,11 +2512,11 @@ impl App {
                             .map(|s| s.key.clone())
                             .unwrap_or_default();
                         self.save_native();
-                        self.toast("配置已加载");
+                        self.toast("订阅源已加载");
                         self.load_home();
                     }
                     Err(e) => {
-                        self.toast(format!("配置加载失败：{}", e));
+                        self.toast(format!("订阅源加载失败：{}", e));
                     }
                 }
             }
@@ -2626,7 +2626,7 @@ impl App {
                     let total_sites = self.search.total;
                     let errs = self.search.failed;
                     if self.search.hits.is_empty() && errs == total_sites && total_sites > 0 {
-                        self.search.error = "所有站点的搜索都失败了，请检查网络或配置".to_string();
+                        self.search.error = "所有站点的搜索都失败了，请检查网络或订阅源".to_string();
                     } else if self.search.hits.is_empty() {
                         self.search.error = "没有找到相关影片".to_string();
                     }
@@ -3207,11 +3207,11 @@ impl App {
             }
             Act::RemoveSource(src) => {
                 if self.active_source().as_ref() == Some(&src) {
-                    self.toast("当前启用的配置不能删除，请先切换到其他配置");
+                    self.toast("当前启用的订阅源不能删除，请先切换到其他订阅源");
                 } else if self.saved_sources.contains(&src) {
                     self.saved_sources.retain(|s| s != &src);
                     self.save_sources();
-                    self.toast("已删除配置源");
+                    self.toast("已删除订阅源");
                 }
             }
             Act::LoadSettingsConfig => {
@@ -3732,7 +3732,7 @@ impl App {
             Route::Home => self
                 .focus
                 .focus_act(|a| matches!(a, Act::PickSite(i) if *i == self.site_idx)),
-            Route::Settings => false,
+            Route::Settings => self.focus.focus_act(|a| matches!(a, Act::LoadSettingsConfig)),
         };
         if !ok {
             self.focus.skip_tabs();

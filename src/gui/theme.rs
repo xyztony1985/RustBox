@@ -10,9 +10,11 @@ use super::Route;
 
 pub const TOP_H: f32 = 58.0;
 
-/// 统一的圆角半径：面板 / 卡片 / 按钮 / 芯片
+/// 统一的圆角半径：面板 / 卡片 / 列表 / 按钮 / 芯片
 pub const R_PANEL: f32 = 14.0;
 pub const R_CARD: f32 = 12.0;
+/// 选项列表容器（订阅源 / 投屏设备等）：同一圆角矩形容器 + 行间细分隔线
+pub const R_LIST: f32 = 12.0;
 pub const R_BTN: f32 = 10.0;
 pub const R_CHIP: f32 = 8.0;
 
@@ -615,6 +617,29 @@ pub fn draw_field_group(p: &egui::Painter, rect: Rect, focused: bool) {
     p.rect_stroke(rect, Rounding::same(R_BTN), stroke);
 }
 
+/// 选项列表统一容器：圆角 `R_LIST`、`card` 底 + 1px `line` 描边；内部行之间另画 `line` 细分隔线。
+/// 悬停行填 `card_hi`，选中行填 `accent_deep`，选中行右侧打勾（`icon_check`）。
+pub fn draw_list_frame(p: &egui::Painter, rect: Rect, pal: &Palette) {
+    p.rect_filled(rect, Rounding::same(R_LIST), pal.card);
+    p.rect_stroke(rect, Rounding::same(R_LIST), Stroke::new(1.0, pal.line));
+}
+
+/// 列表行圆角：首行带上圆角、末行带下圆角、中间行为直角（贴合外层圆角容器）。
+pub fn list_row_rounding(index: usize, total: usize, radius: f32) -> Rounding {
+    let top = index == 0;
+    let bottom = index + 1 >= total.max(1);
+    let mut r = Rounding::same(0.0);
+    if top {
+        r.nw = radius;
+        r.ne = radius;
+    }
+    if bottom {
+        r.sw = radius;
+        r.se = radius;
+    }
+    r
+}
+
 /// 标题（左侧一条强调色竖条 + 正文色标题）：首页分区标题 / 设置卡片标题用。
 pub fn section_head(p: &egui::Painter, left_top: Pos2, label: &str, size: f32) {
     let pal = palette();
@@ -829,6 +854,25 @@ pub fn icon_close(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
     let st = Stroke::new((s * 0.15).max(1.4), color);
     p.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], st);
     p.line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], st);
+}
+
+/// 勾选（✓），用于选项列表右侧的选中标识。
+pub fn icon_check(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    let st = Stroke::new((s * 0.11).max(1.6), color);
+    p.line_segment(
+        [
+            c + Vec2::new(-s * 0.36, s * 0.02),
+            c + Vec2::new(-s * 0.09, s * 0.28),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            c + Vec2::new(-s * 0.09, s * 0.28),
+            c + Vec2::new(s * 0.42, -s * 0.28),
+        ],
+        st,
+    );
 }
 
 /// 播放（实心三角，朝右）。
@@ -1180,6 +1224,18 @@ mod tests {
         f.moved = false;
         f.begin("test");
         assert!(!f.moved, "没有按键/落地时 moved 应为 false");
+    }
+
+    #[test]
+    fn list_row_rounding_only_rounds_container_edges() {
+        let f = list_row_rounding(0, 3, 12.0);
+        assert_eq!((f.nw, f.ne, f.sw, f.se), (12.0, 12.0, 0.0, 0.0));
+        let m = list_row_rounding(1, 3, 12.0);
+        assert_eq!((m.nw, m.ne, m.sw, m.se), (0.0, 0.0, 0.0, 0.0));
+        let l = list_row_rounding(2, 3, 12.0);
+        assert_eq!((l.nw, l.ne, l.sw, l.se), (0.0, 0.0, 12.0, 12.0));
+        let only = list_row_rounding(0, 1, 12.0);
+        assert_eq!((only.nw, only.ne, only.sw, only.se), (12.0, 12.0, 12.0, 12.0));
     }
 
     #[test]

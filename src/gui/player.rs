@@ -4550,7 +4550,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         };
                         theme::text_c(&p, c + Vec2::new(0.0, 24.0), &msg, 20.0, pal.text);
                         let hint = if snap.status == PlayStatus::Resolving && snap.kind == PlayerKind::Vod && parse_total > 0 {
-                            "自动尝试配置里的解析器，也可以用 [换解析] 手动切换"
+                            "自动尝试订阅源里的解析器，也可以用 [换解析] 手动切换"
                         } else if snap.status == PlayStatus::Starting && snap.kind == PlayerKind::Vod && parse_total > 0 {
                             "如长时间无画面，可按 ↑ 选中 [换解析] 或 [换线路]"
                         } else if snap.status == PlayStatus::Starting {
@@ -5307,8 +5307,7 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
     let w = 566.0f32.min(screen.width() - 40.0);
     let rows = s.devices.len().min(6);
     let row_h = 44.0f32;
-    let row_step = 48.0f32;
-    let list_h = rows.max(1) as f32 * row_step - 4.0;
+    let list_h = rows.max(1) as f32 * row_h;
     // 78（标题+状态） + 列表 + 8 + 30（老设备兼容开关） + 10 + 36（按钮） + 9 + 16（提示） + 14（下边距）
     // 缺 ffmpeg 时的警告分两行显示，面板加高一行的量
     let ff_warn = s.compat && s.ffmpeg_missing;
@@ -5403,16 +5402,16 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 scolor,
             );
 
-            // 设备列表
+            // 设备列表：与设置页订阅源统一的「选项列表」样式——一个圆角矩形容器 + 行间细分隔线；
+            // 悬停行变色（card_hi），选中 / 已投屏行另一种颜色（accent_deep）且右侧打勾
+            let list_rect = Rect::from_min_size(
+                Pos2::new(card.left() + 20.0, list_top),
+                Vec2::new(w - 40.0, rows.max(1) as f32 * row_h),
+            );
+            theme::draw_list_frame(&p, list_rect, &pal);
             if rows == 0 {
-                let r = Rect::from_min_size(
-                    Pos2::new(card.left() + 20.0, list_top),
-                    Vec2::new(w - 40.0, row_h),
-                );
-                p.rect_filled(r, Rounding::same(10.0), Color32::from_rgb(22, 27, 40));
-                p.rect_stroke(r, Rounding::same(10.0), Stroke::new(1.0, Color32::from_rgb(42, 50, 68)));
                 p.text(
-                    r.center(),
+                    list_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     if s.scanning { "搜索中…" } else { "暂无可用投屏设备" },
                     egui::FontId::proportional(13.5),
@@ -5422,49 +5421,42 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                 for i in 0..rows {
                     let d = &s.devices[i];
                     let r = Rect::from_min_size(
-                        Pos2::new(card.left() + 20.0, list_top + i as f32 * row_step),
-                        Vec2::new(w - 40.0, row_h),
+                        Pos2::new(list_rect.left(), list_rect.top() + i as f32 * row_h),
+                        Vec2::new(list_rect.width(), row_h),
                     );
                     let dr = ui
                         .interact(r, ui.id().with(("cast_dev", i)), egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let hov = dr.hovered();
-                    // v0.3.23：未开始连接前不默认选中任何一项；点哪一行就选中并触发连接
+                    // 未开始连接前不默认选中任何一项；点哪一行就选中并触发连接
                     let selected = s.sel == Some(i);
                     let connected = s.active.as_deref().map(|a| a == d.name).unwrap_or(false);
-                    let fill = if connected {
-                        Color32::from_rgb(24, 50, 40)
-                    } else if selected {
-                        Color32::from_rgb(32, 43, 68)
+                    let picked = selected || connected;
+                    let rnd = theme::list_row_rounding(i, rows, theme::R_LIST);
+                    if picked {
+                        p.rect_filled(
+                            r,
+                            rnd,
+                            if hov { theme::mix(pal.accent_deep, pal.accent, 0.10) } else { pal.accent_deep },
+                        );
                     } else if hov {
-                        Color32::from_rgb(25, 31, 47)
-                    } else {
-                        Color32::from_rgb(22, 27, 40)
-                    };
-                    p.rect_filled(r, Rounding::same(10.0), fill);
-                    let border = if selected && !connected {
-                        pal.accent
-                    } else if connected {
-                        Color32::from_rgb(48, 120, 92)
-                    } else if hov {
-                        Color32::from_rgb(62, 76, 108)
-                    } else {
-                        Color32::from_rgb(42, 50, 68)
-                    };
-                    p.rect_stroke(
-                        r,
-                        Rounding::same(10.0),
-                        Stroke::new(if selected { 2.0 } else { 1.0 }, border),
-                    );
+                        p.rect_filled(r, rnd, pal.card_hi);
+                    }
                     // 左侧投屏图标
-                    theme::icon_cast(&p, Pos2::new(r.left() + 24.0, r.center().y), 20.0, pal.accent);
-                    let name = theme::truncate(&d.name, r.width() - 150.0, 14.5);
+                    theme::icon_cast(
+                        &p,
+                        Pos2::new(r.left() + 24.0, r.center().y),
+                        20.0,
+                        if picked { pal.accent_soft } else { pal.accent },
+                    );
+                    let right_reserve = 112.0;
+                    let name = theme::truncate(&d.name, r.width() - 46.0 - right_reserve, 14.5);
                     p.text(
                         Pos2::new(r.left() + 46.0, r.top() + 5.0),
                         egui::Align2::LEFT_TOP,
                         name,
                         egui::FontId::proportional(14.5),
-                        pal.text,
+                        if picked { pal.accent_soft } else { pal.text },
                     );
                     let sub = if d.model.is_empty() {
                         d.addr.clone()
@@ -5474,32 +5466,48 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                     p.text(
                         Pos2::new(r.left() + 46.0, r.top() + 24.0),
                         egui::Align2::LEFT_TOP,
-                        &theme::truncate(&sub, r.width() - 150.0, 11.5),
+                        &theme::truncate(&sub, r.width() - 46.0 - right_reserve, 11.5),
                         egui::FontId::proportional(11.5),
-                        pal.dim,
+                        if picked { pal.accent_soft } else { pal.dim },
                     );
-                    if connected {
-                        p.text(
-                            Pos2::new(r.right() - 14.0, r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            "已投屏",
-                            egui::FontId::proportional(12.5),
-                            pal.ok,
-                        );
-                    } else if s.busy && selected {
-                        p.text(
-                            Pos2::new(r.right() - 14.0, r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            "连接中…",
-                            egui::FontId::proportional(12.5),
-                            pal.dim,
-                        );
+                    if picked {
+                        let cc = Pos2::new(r.right() - 24.0, r.center().y);
+                        theme::icon_check(&p, cc, 20.0, pal.accent);
+                        let label = if connected {
+                            Some("已投屏")
+                        } else if s.busy && selected {
+                            Some("连接中…")
+                        } else {
+                            None
+                        };
+                        if let Some(label) = label {
+                            p.text(
+                                Pos2::new(cc.x - 18.0, r.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                label,
+                                egui::FontId::proportional(11.5),
+                                pal.accent_soft,
+                            );
+                        }
                     }
                     if dr.clicked() && !s.busy && !s.scanning {
                         intent = Some(CastIntent::Connect(i));
                     }
                 }
+                // 行间细分隔线（最后一行下方不画）
+                for j in 1..rows {
+                    let y = list_rect.top() + j as f32 * row_h;
+                    p.line_segment(
+                        [
+                            Pos2::new(list_rect.left() + 14.0, y),
+                            Pos2::new(list_rect.right() - 14.0, y),
+                        ],
+                        Stroke::new(1.0, pal.line),
+                    );
+                }
             }
+            // 容器描边最后重描一遍，保证行填充不压住边线
+            p.rect_stroke(list_rect, Rounding::same(theme::R_LIST), Stroke::new(1.0, pal.line));
 
             // 老设备兼容开关（列表下方）：先由本机转码为 MPEG-TS 再发给电视
             let trow = Rect::from_min_size(
