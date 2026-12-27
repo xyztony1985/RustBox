@@ -677,7 +677,16 @@ fn run_download(
                 "连接超时，请检查网络；可在 native.json 配置 component_mirror 换下载源".to_string(),
             )
         } else {
-            DlErr::Failed(format!("网络错误：{}", short_err(&e.to_string())))
+            // 带上错误链（如 connection refused / 代理握手失败 / 证书错误），一条文案就能定位原因
+            let mut msg = e.to_string();
+            let mut cur = std::error::Error::source(&e);
+            while let Some(c) = cur {
+                msg.push_str(" <- ");
+                msg.push_str(&c.to_string());
+                cur = c.source();
+            }
+            let clipped: String = msg.chars().take(160).collect();
+            DlErr::Failed(format!("网络错误：{}", clipped))
         }
     })?;
     let status = resp.status();
