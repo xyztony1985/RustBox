@@ -649,10 +649,16 @@ fn run_download(
     let tmp = dir.join(format!("{}.tmp", id.file_name()));
     let url = archive_url(id, mirror);
 
-    let client = reqwest::blocking::Client::builder()
+    let mut cb = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30 * 60))
-        .user_agent(crate::util::DEFAULT_UA)
+        .user_agent(crate::util::DEFAULT_UA);
+    // 单元测试下载到本机临时 HTTP 服务：禁用任何系统 / 环境代理，避免 CI 主机代理把 127.0.0.1 也劫走
+    #[cfg(test)]
+    {
+        cb = cb.no_proxy();
+    }
+    let client = cb
         .build()
         .map_err(|e| DlErr::Failed(format!("网络组件初始化失败：{}", short_err(&e.to_string()))))?;
 
@@ -1070,10 +1076,16 @@ mod tests {
         let mirror = format!("http://{}/", addr);
         let mut s = CompStore::default();
         assert!(s.start(CompId::Ffmpeg, Some(mirror.clone())));
-        // 等到进入下载阶段
+        // 等到进入下载阶段（失败 / 提前结束时记下原因便于排查，CI 慢机给足 10 秒）
         let mut mid = false;
-        for _ in 0..100 {
-            if s.poll().into_iter().any(|e| matches!(e, CompEvent::Done(..) | CompEvent::Failed(..))) {
+        let mut fail_err = String::new();
+        for _ in 0..400 {
+            for e in s.poll() {
+                if let CompEvent::Failed(_, msg) = e {
+                    fail_err = msg;
+                }
+            }
+            if !fail_err.is_empty() {
                 break;
             }
             if let Some(p) = s.row(CompId::Ffmpeg).progress {
@@ -1081,10 +1093,14 @@ mod tests {
                     mid = true;
                     break;
                 }
+                if p.phase == Phase::Failed {
+                    fail_err = p.err;
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(mid, "download never entered Downloading phase");
+        assert!(mid, "download never entered Downloading phase (err={})", fail_err);
         s.cancel(CompId::Ffmpeg);
         let mut events = Vec::new();
         for _ in 0..150 {
