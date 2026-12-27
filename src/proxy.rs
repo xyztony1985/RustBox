@@ -131,7 +131,9 @@ async fn proxy_inner(
     {
         let text = resp.text().await?;
         if text.contains("#EXTM3U") || text.contains("#EXT-X-") {
-            let rewritten = rewrite_m3u8(&text, &final_url, ref_s.as_deref(), ua_s.as_deref());
+            // v0.3.45：m3u8 广告过滤（开关在播放界面「更多」里，默认开）：清理插播广告分片后再改写
+            let clean = crate::adfilter::filter_if_enabled(&text);
+            let rewritten = rewrite_m3u8(&clean, &final_url, ref_s.as_deref(), ua_s.as_deref());
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")

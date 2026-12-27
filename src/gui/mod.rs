@@ -690,6 +690,10 @@ pub struct NativeData {
     /// 可填镜像地址（如 https://mirror.example.com/rb/）。环境变量 RUSTBOX_COMPONENT_MIRROR 优先级更高
     #[serde(default)]
     pub component_mirror: String,
+    /// 广告过滤开关（v0.3.45）：自动删除 m3u8 片源里插播的广告分片（片头 / 片中 / 片尾）；
+    /// 默认开（旧 native.json 没有该字段时按开处理），在播放界面「更多」菜单里切换
+    #[serde(default = "default_true")]
+    pub ad_filter: bool,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -725,6 +729,7 @@ impl Default for NativeData {
             ctrl_hide_secs: player::CTRL_IDLE_SECS,
             cast_precache_secs: crate::castrelay::PRECACHE_DEFAULT_SECS,
             component_mirror: String::new(),
+            ad_filter: true,
         }
     }
 }
@@ -914,6 +919,8 @@ impl App {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // v0.3.45：广告过滤开关按 native.json 同步到全局（代理 / 投屏中继读取）
+        crate::adfilter::set_enabled(native.ad_filter);
         // 先把保存的外观偏好交给 egui（默认 System = 跟随系统），再初始化双主题样式
         cc.egui_ctx.set_theme(native.theme.to_egui());
         theme::setup(&cc.egui_ctx);
@@ -1805,6 +1812,14 @@ impl App {
                     .map(Arc::new);
                 let _ = tx.send(Msg::CastRelayReady { seq, dev, title, start_ms, res });
             });
+    }
+
+    /// 切换广告过滤开关（v0.3.45）并写入 native.json；返回切换后的状态。
+    pub fn ad_filter_toggle(&mut self) -> bool {
+        self.native.ad_filter = !self.native.ad_filter;
+        crate::adfilter::set_enabled(self.native.ad_filter);
+        self.save_native();
+        self.native.ad_filter
     }
 
     /// 切换投屏「老设备兼容」（本机转码）开关并写入 native.json；返回切换后的状态。

@@ -767,7 +767,13 @@ struct HlsCacheEntry {
 static HLS_CACHE: Mutex<Vec<HlsCacheEntry>> = Mutex::new(Vec::new());
 
 fn hls_cache_key(src: &str, ua: &str, referer: &str) -> String {
-    format!("{}\n{}\n{}", src.trim(), ua.trim(), referer.trim())
+    format!(
+        "{}\n{}\n{}\n{}",
+        src.trim(),
+        ua.trim(),
+        referer.trim(),
+        crate::adfilter::enabled()
+    )
 }
 
 fn hls_cache_get(key: &str) -> Option<HlsPlaylist> {
@@ -862,10 +868,13 @@ fn plan_hls(
         // master 列表：取第一个变体（与 ffmpeg 选择一致）
         let variant = pick_master_variant(&text, &base)?;
         let (v_final, v_text) = http_get_text(&variant, ua, referer, HLS_FETCH_TIMEOUT).ok()?;
+        // v0.3.45：媒体列表先过广告过滤（开关关闭时原样返回），再解析裁剪
+        let v_text = crate::adfilter::filter_if_enabled(&v_text);
         let pl = parse_hls_media(&v_text, &v_final)?;
         hls_cache_put(key, &pl);
         return Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl));
     }
+    let text = crate::adfilter::filter_if_enabled(&text);
     let pl = parse_hls_media(&text, &base)?;
     hls_cache_put(key, &pl);
     Some(plan_hls_with(ffmpeg, src, ua, referer, start_ms, playlist_url, pl))

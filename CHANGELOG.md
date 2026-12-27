@@ -6,6 +6,29 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.45] - 2026-12-27
+
+### 新增
+
+- **m3u8 广告过滤（`src/adfilter.rs`）**：在 m3u8 文本层把插播广告分片整条删除（连同它的标签行），播放器 / 转码器根本不会下载广告分片。纯函数、不联网、零延迟；五条独立规则逐条叠加，全部「宁可漏不可误删」：
+  - `ad-marker`：分片标签含非标准广告标记注释（`ad-injected` / `ad_insert` / `ppvod-ad` / `广告` 等）→ 所在不连续组整组删除；
+  - `discontinuity`：`#EXT-X-DISCONTINUITY` 夹住的短片组（1~8 段、3~35 秒、≤ 全片 10%，全片 ≥12 段）；
+  - `key-none`：整体 AES-128 加密（≥80%）的流中途 `METHOD=NONE` 的少数明文段（≤30 段、≤120 秒、≤10%）；
+  - `repeat-block`：同一组地址（3~6 段、≤30 秒）在列表中重复出现 ≥2 次（广告素材复用）；
+  - `minority-group`：按「主机 + 目录（+ 文件名数字归一样式）」聚类，主体 ≥75% 时少数派组删除（≤12 组、≤15% 段数、2~60 秒、≤主体时长 1/10）。
+  - 保守边界：只处理点播媒体列表；直播（无结束标记）/ master / 解析失败 / 无命中时原样返回（无广告的列表字节完全相同）；任一规则使累计删除超过 25% 段数或 20% 时长则整条放弃；重建时把开头被删段数加到 `#EXT-X-MEDIA-SEQUENCE`，保留被删组的 `#EXT-X-DISCONTINUITY` 前导；生效时打印 `[adfilter] 已过滤广告分片 N/M 段（共 X 秒，规则：…）`。
+- **播放界面「更多」菜单新增「广告过滤」开关（默认开启）**：位于菜单最后一行（片头 / 片尾 / 换线路 / 换解析之后），右侧 72px 辅助列显示强调色「开」或灰色「关」；左键点击切换并 toast「广告过滤已开启 / 已关闭（下次起播生效）」，写回 `native.json` 的 `ad_filter`（旧文件缺字段按开启）；悬停 / 键盘选中显示 5 行说明浮窗（自动删除 m3u8 插播广告分片、左键切换且默认开启、下次起播 / 换集 / 换线路生效、已烧进画面的广告 / 水印无法去除）。
+
+### 变更
+
+- **三条播放链路统一接入广告过滤**：WebView2 引擎（本就经本机 `/api/proxy`）在重写 m3u8 前先过滤；**mpv 引擎**在开关开启且地址为 http(s) 时改为加载本机代理 `http://127.0.0.1:<端口>/api/proxy?...`（随机端口，与 WebView2 共用本机服务；`User-Agent` / `Referer` 照常传递），关闭或本机服务启动失败时直连；**老设备兼容投屏中继**（`castrelay`）取到 m3u8 后先过滤再解析裁剪（master 取变体媒体列表后过滤），HLS 列表缓存键包含开关状态（切换后不复用旧列表）。
+- `adfilter::enabled / set_enabled / filter_if_enabled`（进程级原子开关，默认开）；`App::ad_filter_toggle()` 切换并写回 `native.json`；GUI 启动时按 `native.json.ad_filter` 同步；`NativeData.ad_filter` 用 serde 默认 `true`。
+
+### 测试
+
+- `cargo test --release` → **160 passed / 0 failed / 1 ignored**（新增 `adfilter::tests` 11 项，覆盖 5 条规则、片头广告与 `MEDIA-SEQUENCE` 顺延、直播 / master / 短片不动、无广告字节相同、累计上限、开关；`gui::player::tests` 3 项补广告过滤行与开 / 关显示）。
+- 真窗口回归 `.tools/drive_v345.py` **20 项全 PASS**（`.tools/ad_mock.py` 假站点 `mockad`：第 1 集 mp4 直链，第 2 集 m3u8 = 60×6s 正片 + 断点 + 4×5s 广告分片 + 断点 + 40×6s 正片，`MEDIA-SEQUENCE 200`）：更多菜单「广告过滤」默认强调色「开」、悬停 5 行说明；经本机 `/api/proxy` 取列表 104 → 100 段（日志 `已过滤广告分片 4/104 段（共 20 秒，规则：discontinuity）`）；mpv 起播第 1 集走本机代理成功（上游收到 `Referer`）；点「广告过滤」→ 灰色「关」、`native.json.ad_filter=false`、代理返回 104 段；再点 → 开、`true`、100 段；第 2 集起播后 mock 日志只收到 `main_*.ts`、无任何 `ad_*.ts`。截图 `.tools/v345_menu_ad_on.png`、`v345_menu_ad_off.png`、`v345_ep2_ad.png`（菜单裁剪 `v345_menu_ad_on_crop.png`、`v345_menu_ad_off_crop.png`）。
+
 ## [v0.3.44] - 2026-12-27
 
 ### 变更

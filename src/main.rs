@@ -7,6 +7,7 @@
 //（调试构建与测试保持控制台子系统，便于看输出；从终端启动 release 版时由 attach_parent_console 接回父控制台）
 #![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
+mod adfilter;
 mod cache;
 mod castrelay;
 mod cms;
