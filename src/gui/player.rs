@@ -966,6 +966,7 @@ pub fn close_player(app: &mut App, ctx: &egui::Context) {
     crate::win::hide_menu_panel();
     crate::win::hide_menu_tip();
     crate::win::hide_time_bubble();
+    crate::win::hide_toast();
     // 关闭播放器时一并结束投屏、清掉投屏面板；若处于全屏则先退回窗口
     app.cast_forget();
     if app.fullscreen {
@@ -3348,6 +3349,183 @@ pub(crate) fn time_bubble_ops(rect: Rect, text: &str) -> Vec<crate::win::Overlay
     ]
 }
 
+// ───────────────────────────── toast 样式与排版（v0.3.32） ─────────────────────────────
+// 统一改为窗口上部居中（播放界面在画面顶部居中，非播放页面在顶栏下方居中）：
+// 圆角 12 的简洁卡片，左侧状态圆点 + 14px 主文字；去掉亮黄整圈粗描边，改柔和细描边 + 轻阴影；
+// 超过最大宽度自动折行（最多 3 行），停留时长按文字长度自适应，入场淡入 + 轻微下滑。
+pub(crate) const TOAST_RADIUS: f32 = 12.0;
+pub(crate) const TOAST_FONT: f32 = 14.0;
+pub(crate) const TOAST_LINE_H: f32 = 20.0;
+pub(crate) const TOAST_PAD_X: f32 = 16.0;
+pub(crate) const TOAST_PAD_Y: f32 = 9.0;
+pub(crate) const TOAST_DOT_D: f32 = 7.0;
+pub(crate) const TOAST_DOT_GAP: f32 = 9.0;
+pub(crate) const TOAST_MAX_LINES: usize = 3;
+/// 入场 / 退场淡入淡出时长（ms）
+pub(crate) const TOAST_FADE_MS: u64 = 120;
+/// 入场从上方滑入的距离（px）
+pub(crate) const TOAST_SLIDE: f32 = 6.0;
+/// 播放画面上的 toast 固定暗色底与描边（与页面主题无关）
+pub(crate) const TOAST_BG_DARK: (u8, u8, u8) = (18, 22, 33);
+pub(crate) const TOAST_STROKE_DARK: (u8, u8, u8) = (69, 78, 95);
+
+/// 单字宽度估算：ASCII 半角 ≈ 0.5em，中日韩等全角 = 1em（与雅黑 14px 渲染接近）。
+pub(crate) fn toast_char_w(c: char, size: f32) -> f32 {
+    if c.is_ascii() {
+        size * 0.5
+    } else {
+        size
+    }
+}
+
+/// toast 停留时长：按字数自适应 `2.2 秒 + 60ms/字`，夹在 2.2～5 秒。
+pub(crate) fn toast_duration_ms(msg: &str) -> u64 {
+    (2200 + 60 * msg.chars().count() as u64).clamp(2200, 5000)
+}
+
+/// 按最大文字宽度折行（最多 3 行；超出时末行以 `…` 结尾）。
+pub(crate) fn toast_lines(msg: &str, max_w: f32) -> Vec<String> {
+    let max_w = max_w.max(TOAST_FONT * 3.0);
+    let chars: Vec<char> = msg.trim().chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut truncated = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            i += 1;
+            if out.len() >= TOAST_MAX_LINES {
+                truncated = i < chars.len();
+                break;
+            }
+            continue;
+        }
+        let cw = toast_char_w(c, TOAST_FONT);
+        if cur_w + cw > max_w && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            if out.len() >= TOAST_MAX_LINES {
+                truncated = true;
+                break;
+            }
+        }
+        cur.push(c);
+        cur_w += cw;
+        i += 1;
+    }
+    if !truncated && !cur.is_empty() {
+        out.push(cur);
+    }
+    if truncated {
+        out.truncate(TOAST_MAX_LINES);
+        if let Some(last) = out.last_mut() {
+            let mut w: f32 = last.chars().map(|c| toast_char_w(c, TOAST_FONT)).sum();
+            while !last.is_empty() && w + toast_char_w('…', TOAST_FONT) > max_w {
+                if let Some(ch) = last.pop() {
+                    w -= toast_char_w(ch, TOAST_FONT);
+                }
+            }
+            last.push('…');
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// toast 卡片排版：返回 (折好的行, 卡片宽, 卡片高)；`max_w` 为卡片最大宽度。
+pub(crate) fn toast_layout(msg: &str, max_w: f32) -> (Vec<String>, f32, f32) {
+    let pad = TOAST_PAD_X * 2.0 + TOAST_DOT_D + TOAST_DOT_GAP;
+    let text_max = (max_w - pad).max(TOAST_FONT * 3.0);
+    let lines = toast_lines(msg, text_max);
+    let text_w = lines
+        .iter()
+        .map(|l| l.chars().map(|c| toast_char_w(c, TOAST_FONT)).sum::<f32>())
+        .fold(0.0_f32, f32::max);
+    let w = (pad + text_w).ceil().max(96.0).min(max_w.max(96.0));
+    let h = (TOAST_PAD_Y * 2.0 + lines.len() as f32 * TOAST_LINE_H).ceil();
+    (lines, w, h)
+}
+
+/// toast 卡片最大宽度：播放画面 `min(560, 屏宽 − 64)`，非播放页面 `min(520, 屏宽 − 48)`。
+pub(crate) fn toast_max_w(screen_w: f32, in_player: bool) -> f32 {
+    let (cap, margin): (f32, f32) = if in_player { (560.0, 64.0) } else { (520.0, 48.0) };
+    cap.min((screen_w - margin).max(200.0))
+}
+
+/// toast 卡片位置：水平居中；播放界面窗口模式在画面（客户区）顶部下方 16px、全屏 18px；
+/// 非播放页面在顶栏下方 12px。
+pub(crate) fn toast_rect(screen: Rect, w: f32, h: f32, in_player: bool, fullscreen: bool) -> Rect {
+    let top = if in_player {
+        screen.top() + if fullscreen { 18.0 } else { 16.0 }
+    } else {
+        screen.top() + theme::TOP_H + 12.0
+    };
+    Rect::from_min_size(Pos2::new(screen.center().x - w / 2.0, top), Vec2::new(w, h))
+}
+
+/// 入场 / 退场动画：返回 (整体不透明度 0..1, 纵向偏移 px)。
+/// 入场 120ms 淡入并从上方 6px 滑到位（ease-out），退场 120ms 淡出。
+pub(crate) fn toast_anim(elapsed_ms: u64, total_ms: u64) -> (f32, f32) {
+    let total = total_ms.max(1) as f32;
+    let t = (elapsed_ms as f32).clamp(0.0, total);
+    let fade = TOAST_FADE_MS as f32;
+    let p_in = (t / fade).clamp(0.0, 1.0);
+    let p_out = ((total - t) / fade).clamp(0.0, 1.0);
+    let alpha = p_in.min(p_out);
+    let ease = 1.0 - (1.0 - p_in) * (1.0 - p_in);
+    let dy = -(1.0 - ease) * TOAST_SLIDE;
+    (alpha, dy)
+}
+
+/// 播放界面 toast 的浮窗绘制指令（固定暗色底 + 柔和细描边 + 左侧状态圆点 + 逐行文字）。
+pub(crate) fn toast_ops(lines: &[String], w: f32, h: f32) -> Vec<crate::win::OverlayOp> {
+    use crate::win::OverlayOp;
+    let pal = &theme::PLAYER_PAL;
+    let rgb = |c: Color32| (c.r(), c.g(), c.b());
+    let mut ops = Vec::new();
+    ops.push(OverlayOp::RoundRect {
+        rect: [0.0, 0.0, w, h],
+        radius: TOAST_RADIUS,
+        fill: Some(TOAST_BG_DARK),
+        stroke: Some((TOAST_STROKE_DARK, 1.0)),
+    });
+    let dot_x = TOAST_PAD_X;
+    let dot_y = (h - TOAST_DOT_D) / 2.0;
+    ops.push(OverlayOp::RoundRect {
+        rect: [dot_x, dot_y, TOAST_DOT_D, TOAST_DOT_D],
+        radius: TOAST_DOT_D / 2.0,
+        fill: Some(rgb(pal.accent)),
+        stroke: None,
+    });
+    let text_x = TOAST_PAD_X + TOAST_DOT_D + TOAST_DOT_GAP;
+    let text_h = lines.len() as f32 * TOAST_LINE_H;
+    let top = (h - text_h) / 2.0;
+    for (i, line) in lines.iter().enumerate() {
+        ops.push(OverlayOp::Text {
+            rect: [
+                text_x,
+                top + i as f32 * TOAST_LINE_H,
+                (w - text_x - TOAST_PAD_X).max(1.0),
+                TOAST_LINE_H,
+            ],
+            text: line.clone(),
+            size: TOAST_FONT,
+            rgb: rgb(pal.text),
+            align: 0,
+        });
+    }
+    ops
+}
+
 /// 「投屏中」按钮（v0.3.30）：投屏期间改为绿色边框 + 绿色文字，一眼可辨当前正在投屏。
 pub(crate) fn draw_cast_active_button(
     p: &egui::Painter,
@@ -3747,7 +3925,6 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         || snap.more_open
         || snap.more_hover
         || info_open
-        || app.toast_visible()
         || snap.btn_focus
         || pointer_down
         || near_bottom
@@ -4406,6 +4583,37 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     }
     #[cfg(not(windows))]
     let _ = &time_bubble_view;
+
+    // toast 浮窗（v0.3.32）：操作提示改到画面顶部居中、独立分层浮窗（不被视频子窗口遮挡，
+    // 也不压在底部控制条上，更不会迫使控制条弹出）；按文字长度自适应时长，入场淡入 + 轻微下滑。
+    #[cfg(windows)]
+    if let Some(h) = app.main_hwnd {
+        if let Some((msg, at)) = app.toast.as_ref() {
+            let total = toast_duration_ms(msg);
+            let elapsed = at.elapsed().as_millis() as u64;
+            if elapsed < total {
+                let (alpha, dy) = toast_anim(elapsed, total);
+                let max_w = toast_max_w(screen.width(), true);
+                let (lines, w, hgt) = toast_layout(msg, max_w);
+                let r = toast_rect(screen, w, hgt, true, fullscreen).translate(Vec2::new(0.0, dy));
+                let a = (alpha * 255.0).round().clamp(1.0, 255.0) as u8;
+                let ops = toast_ops(&lines, w, hgt);
+                crate::win::sync_toast(
+                    h as windows_sys::Win32::Foundation::HWND,
+                    true,
+                    (r.min.x, r.min.y, r.width(), r.height()),
+                    ppp,
+                    ctx,
+                    ops,
+                    a,
+                );
+            } else {
+                crate::win::hide_toast();
+            }
+        } else {
+            crate::win::hide_toast();
+        }
+    }
 
     // 「选集」按钮被点击：悬停展开态 → 固定展开；已固定 → 收起
     if ep_clicked {
@@ -6054,4 +6262,131 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn toast_duration_scales_with_text_length_and_clamps() {
+        assert_eq!(toast_duration_ms(""), 2200);
+        // 3 个字：2200 + 180 = 2380ms
+        assert_eq!(toast_duration_ms("已复制"), 2380);
+        // 20 个字：2200 + 1200 = 3400ms
+        assert_eq!(toast_duration_ms(&"字".repeat(20)), 3400);
+        // 超长夹在 5 秒
+        assert_eq!(toast_duration_ms(&"字".repeat(80)), 5000);
+    }
+
+    #[test]
+    fn toast_wraps_long_text_and_caps_at_three_lines() {
+        // 短句单行：圆角卡片高 = 上下 9*2 + 行高 20
+        let (lines, w, h) = toast_layout("已复制播放地址", toast_max_w(1280.0, true));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(h, 38.0);
+        assert!(w >= 96.0 && w <= 560.0);
+        // 最大宽度按场景：播放画面 min(560, 宽-64)，页面 min(520, 宽-48)
+        assert_eq!(toast_max_w(1280.0, true), 560.0);
+        assert_eq!(toast_max_w(1280.0, false), 520.0);
+        assert_eq!(toast_max_w(500.0, true), 436.0);
+        assert_eq!(toast_max_w(500.0, false), 452.0);
+        // 长句折成多行：宽不超过最大宽度，最多 3 行，末行以省略号结尾，高度随行数增加
+        let long = "已切换到 MPV 引擎：未找到 libmpv-2.dll（自动下载为预留功能，暂未实现；请先手动放到 rustbox.exe 同目录）".repeat(3);
+        let (lines, w, h) = toast_layout(&long, 560.0);
+        assert_eq!(lines.len(), 3);
+        assert!(w <= 560.0);
+        assert!(h > 38.0, "多行高度随行数变化: {}", h);
+        assert!(lines[2].ends_with('…'), "截断时末行以省略号结尾: {:?}", lines);
+        // 两行文本的高度 = 18 + 2*20
+        let two = "一".repeat(50);
+        let (l2, w2, h2) = toast_layout(&two, 560.0);
+        assert_eq!(l2.len(), 2);
+        assert!(w2 <= 560.0);
+        assert_eq!(h2, 58.0);
+        // 显式换行也折行，但同样最多 3 行
+        let multi = "第一行\n第二行\n第三行\n第四行";
+        let (lm, _, _) = toast_layout(multi, 560.0);
+        assert_eq!(lm.len(), 3);
+        assert!(lm[2].ends_with('…'));
+    }
+
+    #[test]
+    fn toast_sits_top_centered_in_player_and_below_topbar_on_pages() {
+        let sc = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        // 播放窗口模式：客户区（画面）顶部下方 16px，水平居中
+        let win = toast_rect(sc, 200.0, 38.0, true, false);
+        assert_eq!(win.top(), 16.0);
+        assert_eq!(win.center().x, 640.0);
+        // 全屏：顶部下方 18px
+        let fs = toast_rect(sc, 200.0, 38.0, true, true);
+        assert_eq!(fs.top(), 18.0);
+        assert_eq!(fs.center().x, 640.0);
+        // 非播放页面：顶栏（58px）下方 12px
+        let page = toast_rect(sc, 200.0, 38.0, false, false);
+        assert_eq!(page.top(), theme::TOP_H + 12.0);
+        assert_eq!(page.center().x, 640.0);
+        // 不遮挡底部控制条（窗口控制条高 104、全屏 84 起于底部）
+        assert!(win.bottom() < 720.0 - 104.0);
+        assert!(fs.bottom() < 720.0 - 84.0);
+    }
+
+    #[test]
+    fn toast_anim_fades_slides_in_and_fades_out() {
+        let total = 3000u64;
+        let (a0, dy0) = toast_anim(0, total);
+        assert_eq!(a0, 0.0);
+        assert_eq!(dy0, -TOAST_SLIDE);
+        let (amid, dym) = toast_anim(60, total);
+        assert!((amid - 0.5).abs() < 0.02);
+        assert!(dym < 0.0 && dym > -TOAST_SLIDE);
+        let (a1, dy1) = toast_anim(TOAST_FADE_MS, total);
+        assert!((a1 - 1.0).abs() < 0.001);
+        assert_eq!(dy1, 0.0);
+        // 中段保持全不透明
+        let (asteady, dyst) = toast_anim(1500, total);
+        assert_eq!(asteady, 1.0);
+        assert_eq!(dyst, 0.0);
+        // 退场 120ms 淡出
+        let (aout, _) = toast_anim(total - 60, total);
+        assert!((aout - 0.5).abs() < 0.02);
+        let (aend, _) = toast_anim(total, total);
+        assert_eq!(aend, 0.0);
+    }
+
+    #[test]
+    fn toast_ops_uses_soft_card_with_status_dot_and_lines() {
+        let (lines, w, h) = toast_layout("已投屏到 客厅电视", 560.0);
+        let ops = toast_ops(&lines, w, h);
+        assert_eq!(ops.len(), 2 + lines.len());
+        match &ops[0] {
+            crate::win::OverlayOp::RoundRect { rect, radius, fill, stroke } => {
+                assert_eq!(*rect, [0.0, 0.0, w, h]);
+                assert_eq!(*radius, 12.0);
+                assert_eq!(*fill, Some((18, 22, 33)));
+                assert_eq!(*stroke, Some(((69, 78, 95), 1.0)));
+            }
+            _ => panic!("first op should be RoundRect"),
+        }
+        // 左侧 7px 状态圆点（圆角矩形半径 = 一半 → 圆）
+        match &ops[1] {
+            crate::win::OverlayOp::RoundRect { rect, radius, fill, stroke } => {
+                assert_eq!(*rect, [16.0, (h - 7.0) / 2.0, 7.0, 7.0]);
+                assert_eq!(*radius, 3.5);
+                assert_eq!(*fill, Some((255, 198, 64)));
+                assert_eq!(*stroke, None);
+            }
+            _ => panic!("second op should be dot"),
+        }
+        // 文字：14px、亮色、左中对齐，位于圆点右侧
+        match &ops[2] {
+            crate::win::OverlayOp::Text { rect, text, size, rgb, align } => {
+                assert_eq!(text, &lines[0]);
+                assert_eq!(*size, 14.0);
+                assert_eq!(*rgb, (234, 238, 246));
+                assert_eq!(*align, 0);
+                assert_eq!(rect[0], 16.0 + 7.0 + 9.0);
+                assert_eq!(rect[1], (h - 20.0) / 2.0);
+                assert_eq!(rect[2], w - rect[0] - 16.0);
+                assert_eq!(rect[3], 20.0);
+            }
+            _ => panic!("third op should be Text"),
+        }
+    }
+
 }

@@ -6,6 +6,21 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.32] - 2026-12-27
+
+### 变更
+
+- **操作提示（toast）统一改到窗口上部居中并重做样式**：提示不再出现在底部（原先播放界面压在控制条上、页面贴在窗口底部），改为水平居中的圆角 12 简洁卡片——左侧 7px 状态圆点 + 14px 主文字（左右内边距 16、上下 9、行高 20、圆点与文字间距 9），1px 柔和细描边 + 两层轻阴影，去掉原先的亮黄整圈粗描边。**播放界面（窗口 / 全屏）**用独立分层浮窗 `RustBoxToast`（`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT` + `WM_NCHITTEST → HTTRANSPARENT` 鼠标穿透，圆角 12）浮在视频子窗口之上：固定深色底 `rgb(18,22,33)`、`rgb(69,78,95)` 描边、`rgb(234,238,246)` 文字、`accent` 圆点；窗口模式位于画面（客户区）顶部下方 16px、全屏 18px；**非播放页面**由 egui 画在顶栏（58px）下方 12px 处、跟随主题（深色卡片底 + 柔化描边 / 浅色白底 + `line` 描边）；最大宽播放界面 `min(560, 屏宽 − 64)`、页面 `min(520, 屏宽 − 48)`。
+- **自动换行与自适应时长**：超过最大宽度按字符宽度估算自动折行（最多 3 行，末行超出以 `…` 结尾），卡片高度随行数变化（单行 38）；停留时长按字数 `2.2 秒 + 60ms/字` 自适应、夹在 2.2～5 秒；入场 120ms 淡入 + 从上方 6px 轻微下滑（ease-out），消失前 120ms 淡出（浮窗用 `SetLayeredWindowAttributes` 整窗透明度，页面用 egui 颜色 alpha）。
+- **提示不再迫使底部控制条弹出**：`show_ctrl` 去掉 `app.toast_visible()`（`toast_visible` 一并删除），提示显示期间控制条照常按静止时长自动隐藏；播放器关闭 / 离开播放界面时收起 `RustBoxToast`（`close_player` 与主界面 `player.is_none()` 块加 `hide_toast()`）。
+- 代码：`player.rs` 新增 `toast_duration_ms / toast_lines / toast_layout / toast_max_w / toast_rect / toast_anim / toast_ops` 与 `TOAST_*` 常量，`draw_player` 每帧同步浮窗（按 elapsed 计算透明度与下滑偏移，超出总时长收起）；`win.rs` 新增 `TOAST_SLOT`、`toast_proc`、`sync_toast(..., alpha)`、`hide_toast`，import 增加 `SetLayeredWindowAttributes` / `LWA_ALPHA`；`mod.rs` 重写 `draw_toast`（页面绘制 + 过渡期间 16ms 重绘）。
+
+### 测试
+
+- `cargo test --release` → **122 passed / 0 failed / 1 ignored**（新增 `toast_duration_scales_with_text_length_and_clamps`、`toast_wraps_long_text_and_caps_at_three_lines`、`toast_sits_top_centered_in_player_and_below_topbar_on_pages`、`toast_anim_fades_slides_in_and_fades_out`、`toast_ops_uses_soft_card_with_status_dot_and_lines`）。
+- 真窗口回归 `.tools/drive_v332.py` 17 项全 PASS（播放窗口模式 `RustBoxToast` 顶部 16px 居中、单行 38px 高 / 188px 宽、不压控制条；控制条自动隐藏时提示仍显示；短句提示约 2.75 秒自动收起；页面空搜索提示在顶栏下方居中显示、旧底部位置不再出现、自动收起；全屏 `RustBoxToast` 顶部 18px 居中、在全屏控制条上方，复制图标写入剪贴板仍正常）。
+- 文档按约定直接改写正文（`docs/DESIGN.md` §2.4 / §3.3 / §4 / §5 / §7、`README.md`），不新增版本文档副本。
+
 ## [v0.3.31] - 2026-12-27
 
 ### 变更

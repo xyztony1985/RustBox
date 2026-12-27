@@ -28,8 +28,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect,
     GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
-    RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    GWL_STYLE, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow,
+    GWL_STYLE, IDC_ARROW, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WNDPROC,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -1213,6 +1215,12 @@ static TIP_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
 static TIP_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
 static TIP_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
+static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOAST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static TOAST_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
+static TOAST_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
+static TOAST_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+
 /// 选集浮窗（可交互、圆角 14）
 static EP_SLOT: OverlaySlot = OverlaySlot {
     class: "RustBoxEpPanel",
@@ -1259,6 +1267,18 @@ static TIP_SLOT: OverlaySlot = OverlaySlot {
     state: &TIP_STATE,
     events: &TIP_EVENTS,
     ctx: &TIP_CTX,
+};
+
+/// toast 浮窗（v0.3.32：播放界面的操作反馈；鼠标穿透 + 分层窗口（整窗透明度做淡入淡出），圆角 12）
+static TOAST_SLOT: OverlaySlot = OverlaySlot {
+    class: "RustBoxToast",
+    radius: 12.0,
+    ex: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+    hwnd: &TOAST_HWND,
+    rect: &TOAST_RECT,
+    state: &TOAST_STATE,
+    events: &TOAST_EVENTS,
+    ctx: &TOAST_CTX,
 };
 
 /// 按指令列表绘制浮窗内容（GDI）。
@@ -1518,6 +1538,13 @@ unsafe extern "system" fn menu_tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     slot_proc(&TIP_SLOT, hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return -1; // HTTRANSPARENT：toast 不挡鼠标，点击仍落到视频 / 主窗口
+    }
+    slot_proc(&TOAST_SLOT, hwnd, msg, wp, lp)
+}
+
 fn slot_sync(
     slot: &OverlaySlot,
     proc: WNDPROC,
@@ -1693,6 +1720,35 @@ pub fn hide_menu_tip() {
     slot_hide(&TIP_SLOT);
 }
 
+/// 每帧同步播放界面 toast（v0.3.32：独立分层浮窗、鼠标穿透，浮在画面顶部居中，不压底部控制条；
+/// `alpha` 为整窗不透明度 0..=255，用于入场 / 退场淡入淡出）。
+pub fn sync_toast(
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    ops: Vec<OverlayOp>,
+    alpha: u8,
+) {
+    if !show {
+        slot_hide(&TOAST_SLOT);
+        return;
+    }
+    slot_sync(&TOAST_SLOT, Some(toast_proc), main, true, rect, ppp, ctx, ops);
+    let h = TOAST_HWND.load(Ordering::Relaxed) as HWND;
+    if !h.is_null() {
+        unsafe {
+            SetLayeredWindowAttributes(h, 0, alpha.max(1), LWA_ALPHA);
+        }
+    }
+}
+
+/// 收起 toast 浮窗（播放器关闭 / 离开播放界面时调用）。
+pub fn hide_toast() {
+    slot_hide(&TOAST_SLOT);
+}
+
 /// 取走选集浮窗这段时间攒下的鼠标事件（每帧调用一次）。
 pub fn take_ep_events() -> Vec<EpEvent> {
     slot_take_events(&EP_SLOT)
@@ -1774,3 +1830,4 @@ mod tests {
         assert!(dark & 0xFF < 60, "disk colour should be dark");
     }
 }
+

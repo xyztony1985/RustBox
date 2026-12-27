@@ -3481,47 +3481,96 @@ impl App {
         }
     }
 
-    /// toast 当前是否正在显示（全屏播放时控制条据此保持可见，否则 toast 会被视频画面挡住）
-    pub fn toast_visible(&self) -> bool {
-        self.toast
-            .as_ref()
-            .map(|(_, at)| at.elapsed() < Duration::from_millis(2600))
-            .unwrap_or(false)
-    }
-
+    /// toast（v0.3.32）：统一改为窗口上部居中、圆角简洁卡片（状态圆点 + 主文字），按文字长度自适应时长，
+    /// 超过最大宽度自动折行（最多 3 行），入场淡入 + 轻微下滑。播放界面由独立浮窗 RustBoxToast 显示
+    /// （见 player::draw_player），不被视频子窗口遮挡，也不再压住底部控制条 / 迫使控制条弹出；
+    /// 非播放页面在这里用 egui 绘制，位置在顶栏下方居中。
     fn draw_toast(&mut self, ctx: &egui::Context) {
         let Some((msg, at)) = self.toast.clone() else {
             return;
         };
-        if at.elapsed() > Duration::from_millis(2600) {
+        let total = player::toast_duration_ms(&msg);
+        let elapsed = at.elapsed().as_millis() as u64;
+        if elapsed >= total {
             self.toast = None;
             return;
         }
-        let pal = theme::palette();
+        // 入场 / 退场过渡期间高频重绘（淡入淡出 + 轻微下滑），其余时段低频
+        let animating = elapsed < player::TOAST_FADE_MS || total - elapsed < player::TOAST_FADE_MS;
+        ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 80 }));
+        let in_player = self.player.is_some();
+        #[cfg(windows)]
+        if in_player {
+            // 播放界面交给独立浮窗 RustBoxToast（player::draw_player 每帧同步），避免被视频子窗口遮挡
+            return;
+        }
+        let (alpha, dy) = player::toast_anim(elapsed, total);
+        let pal = if in_player { theme::PLAYER_PAL } else { theme::palette() };
         let screen = ctx.screen_rect();
+        let max_w = player::toast_max_w(screen.width(), in_player);
+        let (lines, w, h) = player::toast_layout(&msg, max_w);
+        let rect = player::toast_rect(screen, w, h, in_player, self.fullscreen)
+            .translate(Vec2::new(0.0, dy));
+        let fade = |c: Color32| -> Color32 {
+            let a = ((c.a() as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+        };
+        let black = |a: f32| -> Color32 {
+            Color32::from_black_alpha((a * alpha).round().clamp(0.0, 255.0) as u8)
+        };
+        let (bg, border) = if in_player {
+            (
+                Color32::from_rgb(
+                    player::TOAST_BG_DARK.0,
+                    player::TOAST_BG_DARK.1,
+                    player::TOAST_BG_DARK.2,
+                ),
+                Color32::from_rgb(
+                    player::TOAST_STROKE_DARK.0,
+                    player::TOAST_STROKE_DARK.1,
+                    player::TOAST_STROKE_DARK.2,
+                ),
+            )
+        } else if theme::is_dark() {
+            (pal.toast_bg, theme::mix(pal.line, pal.text, 0.14))
+        } else {
+            (pal.toast_bg, pal.line)
+        };
         let p = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("toast"),
         ));
-        let w = (msg.chars().map(|c| if c.is_ascii() { 7.5 } else { 15.0 }).sum::<f32>() + 44.0)
-            .clamp(160.0, screen.width() - 80.0);
-        // 全屏播放时 toast 放在底部控制条内（mpv 子窗口盖住了视频区，画在画面区会被挡住）；
-        // 全屏控制条会因 toast 在显示期间保持可见，见 player::draw_player 的 show_ctrl
-        let y = if self.player.is_some() && self.fullscreen {
-            screen.bottom() - 35.0
-        } else {
-            screen.bottom() - 76.0
-        };
-        let rect = Rect::from_center_size(Pos2::new(screen.center().x, y), Vec2::new(w, 40.0));
-        p.rect_filled(rect, Rounding::same(10.0), pal.toast_bg);
-        p.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, pal.accent));
-        p.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &msg,
-            egui::FontId::proportional(15.0),
-            pal.text,
+        // 轻阴影：两层柔边（极浅黑，贴近卡片、不抢画面）
+        p.rect_filled(
+            rect.translate(Vec2::new(0.0, 3.0)).expand(2.0),
+            Rounding::same(player::TOAST_RADIUS + 2.0),
+            black(30.0),
         );
+        p.rect_filled(
+            rect.translate(Vec2::new(0.0, 1.5)).expand(1.0),
+            Rounding::same(player::TOAST_RADIUS + 1.0),
+            black(26.0),
+        );
+        let rad = Rounding::same(player::TOAST_RADIUS);
+        p.rect_filled(rect, rad, fade(bg));
+        p.rect_stroke(rect, rad, Stroke::new(1.0, fade(border)));
+        let dot = Pos2::new(
+            rect.left() + player::TOAST_PAD_X + player::TOAST_DOT_D / 2.0,
+            rect.center().y,
+        );
+        p.circle_filled(dot, player::TOAST_DOT_D / 2.0, fade(pal.accent));
+        let tx = rect.left() + player::TOAST_PAD_X + player::TOAST_DOT_D + player::TOAST_DOT_GAP;
+        let top = rect.top() + player::TOAST_PAD_Y;
+        for (i, line) in lines.iter().enumerate() {
+            let cy = top + i as f32 * player::TOAST_LINE_H + player::TOAST_LINE_H / 2.0;
+            p.text(
+                Pos2::new(tx, cy),
+                egui::Align2::LEFT_CENTER,
+                line,
+                egui::FontId::proportional(player::TOAST_FONT),
+                fade(pal.text),
+            );
+        }
     }
 
     /// 进入新页面（或数据刚到达）时，把焦点落到该页最合适的位置，而不是停在顶栏首个标签。
@@ -3716,6 +3765,7 @@ impl eframe::App for App {
             crate::win::hide_menu_panel();
             crate::win::hide_menu_tip();
             crate::win::hide_time_bubble();
+            crate::win::hide_toast();
         }
 
         if let Some(a) = self.pending.take() {
@@ -4046,3 +4096,4 @@ mod tests {
         );
     }
 }
+
