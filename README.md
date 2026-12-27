@@ -4,7 +4,7 @@
 >
 > 它直接使用你已有的 **TVBox 配置源**（订阅地址 / 本地 JSON / 苹果 CMS 接口），在电脑上完成点播、直播、搜索、选集与解析播放；**特色功能是投屏**——普通 DLNA 投屏之外，还能让**只要支持 DLNA 的老旧电视**也流畅投屏。
 >
-> 当前版本：**v0.3.45**。本工具不提供任何影视 / 直播资源，所有配置与内容均由你自己提供，请遵守当地法律法规。
+> 当前版本：**v0.3.46**。本工具不提供任何影视 / 直播资源，所有配置与内容均由你自己提供，请遵守当地法律法规。
 >
 > 文档共四份：本文件（简介与用法）、[`docs/DESIGN.md`](docs/DESIGN.md)（唯一设计文档，只保留最新完整需求与界面 / 架构规范）、[`CHANGELOG.md`](CHANGELOG.md)（按版本记录改动，也是 Release 说明来源）、[`AGENTS.md`](AGENTS.md)（给 AI 的开发规则）。
 
@@ -87,7 +87,7 @@ bin\rustbox.exe --web                                      :: 浏览器 / 局域
 ```bash
 cd tvbox-rs
 source scripts/env.sh          # 把 .tools/mingw64/bin 与 ~/.cargo/bin 加入 PATH
-cargo test --release           # 160 个单元测试（另有 1 项需真实局域网的手动测试默认 ignored）
+cargo test --release           # 161 个单元测试（另有 1 项需真实局域网的手动测试默认 ignored）
 cargo build --release          # 产物：target/release/rustbox.exe
 cp target/release/rustbox.exe bin/rustbox.exe
 cp target/release/WebView2Loader.dll bin/WebView2Loader.dll

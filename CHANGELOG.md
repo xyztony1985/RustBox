@@ -6,6 +6,18 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.46] - 2026-12-27
+
+### 修复
+
+- **顶栏品牌「RustBox」两词之间多出一段空白**：原先 `Rust` 与 `Box` 分两次绘制，`Box` 的起点用估算字宽 `text_w("Rust", 22)`（4 字 × 0.56em）+ 1px 计算，比实际字形宽约多 7px，看起来像「Rust Box」。改为把两段（`Rust` 主文字色 / `Box` 强调色）放进同一个 `LayoutJob` 按实际字形宽度紧贴排布，中间无空隙且保留两段配色（`App::brand_galley`）。
+- **品牌文字与左侧图标垂直不对齐**：原先文字左上角固定在 `bar.top() + 14`，22px 字形的大写墨迹中心比 28×28 图标中心（顶栏中线 29）高约 3.6px。改为 `App::brand_y`：取 galley 实际基线，按实测大写墨迹视觉中心到基线的比例（`BRAND_CENTER_RATIO = 0.311`，字号 `BRAND_SIZE = 22`）把文字中心落在图标中心上。
+
+### 测试
+
+- `cargo test --release` → **161 passed / 0 failed / 1 ignored**（新增 `gui::tests::brand_text_packs_rust_and_box_without_gap_and_centers_on_mark`：两段字形位置与整串 `RustBox` 逐字一致、`Rust` / `Box` 配色分段正确、文字视觉中心 = 图标中心）。
+- 真窗口像素测量 `.tools/check_brand.py`：`Rust` → `Box` 墨迹间距 ≈ 2.5px（与词内字距一致；改前 ≈ 13px）；文字墨迹中心与图标中心差 ≈ 0.25 逻辑像素（改前 ≈ 3.6px 偏高）。截图 `.tools/v346_brand_topbar.png`。
+
 ## [v0.3.45] - 2026-12-27
 
 ### 新增

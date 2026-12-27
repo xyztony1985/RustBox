@@ -3915,6 +3915,39 @@ impl App {
 
     // ───────────── 绘制：顶栏 / toast ─────────────
 
+    /// 顶栏品牌字号（px）。
+    const BRAND_SIZE: f32 = 22.0;
+    /// 品牌文字大写墨迹的视觉中心到基线的距离（占字号比例）：22px 下实测大写墨迹（含圆体过冲与
+    /// 抗锯齿）高约 15.5px，视觉中心在基线上方约 6.85px ≈ 0.311 × 字号；按它把文字对齐到图标中心。
+    const BRAND_CENTER_RATIO: f32 = 0.311;
+
+    /// 顶栏品牌文字「RustBox」（v0.3.46）：`Rust`（主色）+ `Box`（强调色）放进同一个布局，
+    /// 按实际字形宽度紧贴排列、中间不留空隙（原先按估算字宽定位 `Box`，多出了一段空白）。
+    fn brand_galley(p: &egui::Painter, pal: theme::Palette) -> std::sync::Arc<egui::Galley> {
+        let fmt = |color| egui::TextFormat {
+            font_id: egui::FontId::proportional(Self::BRAND_SIZE),
+            color,
+            ..Default::default()
+        };
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        job.append("Rust", 0.0, fmt(pal.text));
+        job.append("Box", 0.0, fmt(pal.accent));
+        p.layout_job(job)
+    }
+
+    /// 品牌文字 galley 左上角 y（v0.3.46）：按实际基线换算大写墨迹的视觉中心，让它落在图标中心
+    /// `center_y` 上（不依赖字体的行高 / 上伸部，取 galley 实际基线动态换算）。
+    fn brand_y(center_y: f32, galley: &egui::Galley) -> f32 {
+        let baseline = galley
+            .rows
+            .first()
+            .and_then(|r| r.glyphs.first())
+            .map(|g| g.pos.y)
+            .unwrap_or(Self::BRAND_SIZE);
+        center_y - (baseline - Self::BRAND_SIZE * Self::BRAND_CENTER_RATIO)
+    }
+
     fn draw_topbar(&mut self, ui: &mut egui::Ui, bar: Rect) {
         let pal = theme::palette();
         let p = ui.painter().clone();
@@ -3927,18 +3960,16 @@ impl App {
             Stroke::new(1.0, pal.line),
         );
 
-        // 品牌：圆角播放标记 + RustBox（Rust 主文字 + Box 强调色）
+        // 品牌：圆角播放标记 + RustBox（Rust 主文字 + Box 强调色，v0.3.46 两段紧贴无空隙、与图标垂直居中）
         let mark = Rect::from_min_size(
             Pos2::new(bar.left() + 20.0, bar.top() + (theme::TOP_H - 28.0) / 2.0),
             Vec2::new(28.0, 28.0),
         );
         p.rect_filled(mark, Rounding::same(8.0), pal.accent);
         theme::icon_play(&p, mark.center() + Vec2::new(1.0, 0.0), 15.0, pal.accent_text);
-        let bx = mark.right() + 10.0;
-        let by = bar.top() + 14.0;
-        theme::text(&p, Pos2::new(bx, by), "Rust", 22.0, pal.text);
-        let w_rust = theme::text_w("Rust", 22.0);
-        theme::text(&p, Pos2::new(bx + w_rust + 1.0, by), "Box", 22.0, pal.accent);
+        let brand = Self::brand_galley(&p, pal);
+        let by = Self::brand_y(mark.center().y, &brand);
+        p.galley(Pos2::new(mark.right() + 10.0, by), brand, pal.text);
 
         // 三个顶层入口（胶囊样式，支持悬停反馈）
         let on_vod = matches!(
@@ -5019,5 +5050,50 @@ mod tests {
         }
         assert!(CastRemote { state: "PAUSED_PLAYBACK".into(), ..Default::default() }.is_paused());
         assert!(!CastRemote { state: "PLAYING".into(), ..Default::default() }.is_paused());
+    }
+
+    #[test]
+    fn brand_text_packs_rust_and_box_without_gap_and_centers_on_mark() {
+        let ctx = egui::Context::default();
+        let mut checked = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("brand-test"),
+            ));
+            let pal = theme::palette();
+            let g = App::brand_galley(&painter, pal);
+            assert_eq!(g.job.text, "RustBox");
+            assert_eq!(g.rows.len(), 1);
+            let glyphs = &g.rows[0].glyphs;
+            assert_eq!(glyphs.len(), 7);
+            // v0.3.46：两段紧贴排布，字形位置与整串 "RustBox" 完全一致（不再有多出来的空白）
+            let reference = painter.layout_no_wrap(
+                "RustBox".to_owned(),
+                egui::FontId::proportional(App::BRAND_SIZE),
+                pal.text,
+            );
+            let ref_glyphs = &reference.rows[0].glyphs;
+            assert_eq!(glyphs.len(), ref_glyphs.len());
+            for (a, b) in glyphs.iter().zip(ref_glyphs.iter()) {
+                assert!((a.pos.x - b.pos.x).abs() < 0.01, "{} vs {}", a.pos.x, b.pos.x);
+            }
+            assert!((g.size().x - reference.size().x).abs() < 0.01);
+            // 两段配色：Rust 主文字色（section 0）、Box 强调色（section 1）
+            assert_eq!(glyphs[0].section_index, 0);
+            assert_eq!(glyphs[3].section_index, 0);
+            assert_eq!(glyphs[4].section_index, 1);
+            assert_eq!(glyphs[6].section_index, 1);
+            assert_eq!(g.job.sections[0].format.color, pal.text);
+            assert_eq!(g.job.sections[1].format.color, pal.accent);
+            // 垂直：大写字高的视觉中心与图标中心（顶栏中线 29）重合
+            let center_y = theme::TOP_H / 2.0;
+            let top = App::brand_y(center_y, &g);
+            let baseline = glyphs[0].pos.y;
+            let cap_center = top + baseline - App::BRAND_SIZE * App::BRAND_CENTER_RATIO;
+            assert!((cap_center - center_y).abs() < 0.01, "{} vs {}", cap_center, center_y);
+            checked = true;
+        });
+        assert!(checked);
     }
 }
