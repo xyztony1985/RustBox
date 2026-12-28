@@ -11,7 +11,7 @@ name: CI/CD
 #   - 创建 GitHub Release 并顺带打上标签 v<version>（指向本次构建的提交）；
 #   - 上传 zip 与 SHA256SUMS.txt。
 # 同一版本已发布过（Release 已存在）则只构建、不重复发版；版本号没改的普通提交不会再打标签。
-# 只改文档 / 配置 / 说明（README.md、CHANGELOG.md、docs/**、configs/** 等）的推送不会触发编译与发布；
+# 只改文档 / 说明（README.md、CHANGELOG.md、docs/** 等）的推送不会触发编译与发布；
 # v* 标签推送不受 paths 过滤影响，照常触发发版。
 # 以后发新版：改 Cargo.toml 的 version + 更新 docs/DESIGN.md 正文（只留最新需求）+ 写 CHANGELOG.md 新小节（用「新增 / 优化 / 修复」分类）→ 推送到 main 即可自动打标签发布。
 

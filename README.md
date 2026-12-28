@@ -4,7 +4,7 @@
 >
 > 它直接使用你已有的 **TVBox 配置源**（订阅地址 / 本地 JSON / 苹果 CMS 接口），在电脑上完成点播、直播、搜索、选集与解析播放；**特色功能是投屏**——普通 DLNA 投屏之外，还能让**只要支持 DLNA 的老旧电视**也流畅投屏。
 >
-> 当前版本：**v0.3.46**。本工具不提供任何影视 / 直播资源，所有配置与内容均由你自己提供，请遵守当地法律法规。
+> 当前版本见 [Releases](https://github.com/xyztony1985/RustBox/releases) 与 `Cargo.toml`。本工具不提供任何影视 / 直播资源，所有配置与内容均由你自己提供，请遵守当地法律法规。
 >
 > 文档共四份：本文件（简介与用法）、[`docs/DESIGN.md`](docs/DESIGN.md)（唯一设计文档，只保留最新完整需求与界面 / 架构规范）、[`CHANGELOG.md`](CHANGELOG.md)（按版本记录改动，也是 Release 说明来源）、[`AGENTS.md`](AGENTS.md)（给 AI 的开发规则）。
 
@@ -54,14 +54,12 @@ tvbox-rs\
 ├─ bin\rustbox.exe        可执行文件（约 14MB，双击不弹黑窗）
 ├─ bin\WebView2Loader.dll  WebView2 引擎加载器（约 160KB，必须与 rustbox.exe 放在一起）
 ├─ bin\libmpv-2.dll        可选：MPV 引擎播放库（默认 WebView2 引擎不需要；设置页「可选组件」可一键下载）
-├─ bin\ffmpeg.exe          可选：仅勾选「老设备兼容」投屏时才需要（设置页「可选组件」可一键下载，也可自行放置，需含 libx264 的构建）
-└─ start.bat               双击启动（参数透传给 rustbox.exe）
+└─ bin\ffmpeg.exe          可选：仅勾选「老设备兼容」投屏时才需要（设置页「可选组件」可一键下载，也可自行放置，需含 libx264 的构建）
 ```
 
 ```bat
 bin\rustbox.exe                                            :: 原生窗口，沿用上次保存的配置
 bin\rustbox.exe --config https://example.com/tvbox.json    :: 指定 TVBox 订阅地址
-bin\rustbox.exe --config configs\demo.json                 :: 自带演示配置（仅公开直播源）
 bin\rustbox.exe --data-dir D:\rustbox-data                 :: 自定义数据目录（默认 ./data）
 bin\rustbox.exe --web                                      :: 浏览器 / 局域网模式（见下）
 ```
@@ -95,7 +93,7 @@ cp target/release/WebView2Loader.dll bin/WebView2Loader.dll
 
 - 工具链：Rust `x86_64-pc-windows-gnu` + mingw-w64 gcc；主要依赖 `eframe`（egui）、`wry`（WebView2）、`reqwest`、`windows-sys`。Linux / macOS 可编译 `--web`，原生界面目前仅 Windows。
 - 图标：`python scripts/make_icon.py` 生成 `assets/rustbox.ico` 与 `rustbox_preview.png`，`build.rs` 把图标编进 exe 资源。
-- **CI / CD**：推送到 GitHub 后 `.github/workflows/ci.yml` 自动构建 + 测试并打包 zip（仅含运行必备的 `rustbox.exe` 与 `WebView2Loader.dll`，不打包 README / docs / CHANGELOG / configs 等文档）；`push` 带 `paths` 过滤，只有改动涉及代码（`src/**`、`web/**`、`assets/**`、`build.rs`、`Cargo.toml`、`Cargo.lock`、`scripts/**`、`.github/**`）才触发编译与发布，只改文档 / CHANGELOG / 配置的推送不触发（`v*` 标签推送照常触发）；`main` 上版本号变化时自动打 `v<版本>` 标签并用 `CHANGELOG.md` 对应小节生成 Release 说明（只保留按功能归类的「新增 / 优化 / 修复」三类，`新增文件` / 测试 / 文档等非功能小节自动去掉）。
+- **CI / CD**：推送到 GitHub 后 `.github/workflows/ci.yml` 自动构建 + 测试并打包 zip（仅含运行必备的 `rustbox.exe` 与 `WebView2Loader.dll`，不打包 README / docs / CHANGELOG / configs 等文档）；`push` 带 `paths` 过滤，只有改动涉及代码（`src/**`、`web/**`、`assets/**`、`build.rs`、`Cargo.toml`、`Cargo.lock`、`scripts/**`、`.github/**`）才触发编译与发布，只改文档 / CHANGELOG 的推送不触发（`v*` 标签推送照常触发）；`main` 上版本号变化时自动打 `v<版本>` 标签并用 `CHANGELOG.md` 对应小节生成 Release 说明（只保留按功能归类的「新增 / 优化 / 修复」三类，`新增文件` / 测试 / 文档等非功能小节自动去掉）。
 - **发版流程**：更新 `docs/DESIGN.md` 正文为最新口径 → 在 `CHANGELOG.md` 顶部加 `## [v<版本>] - 日期`（用「新增 / 优化 / 修复」分类，不写测试小节）→ 需要时更新本 README → 改 `Cargo.toml` 版本号 → 提交推送 `main`。
 - **自测**：`cargo test --release`（单元测试，真实 ffmpeg 相关测试在缺少 `bin/ffmpeg.exe` 时自动跳过）；`scripts/mock_server.py` + `scripts/e2e_check.py` 可跑 67 项内核 / Web 接口断言；另有真窗口驱动脚本在仓库外 `.tools/`。
 
