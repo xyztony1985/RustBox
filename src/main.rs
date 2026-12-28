@@ -14,6 +14,7 @@ mod cms;
 mod components;
 mod config;
 mod dlna;
+mod download;
 mod error;
 mod gui;
 mod httpc;

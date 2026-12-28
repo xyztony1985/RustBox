@@ -255,6 +255,29 @@ pub enum Act {
     LocalClearSearch,
     /// 把输入焦点交给本地页搜索框
     FocusLocalSearch,
+    // ── 下载页（v0.3.54）
+    /// 暂停一个下载任务
+    DlPause(u64),
+    /// 继续 / 重试一个下载任务
+    DlResume(u64),
+    /// 删除任务：未完成 = 取消下载并删临时文件（先弹确认）；已完成 = 只移除记录（不删文件）
+    DlDelete(u64),
+    /// 播放已下载好的视频（走本地播放器）
+    DlPlay(u64),
+    /// 在资源管理器里定位已下载的文件
+    DlOpenFile(u64),
+    /// 打开下载目录
+    DlOpenDir,
+    /// 暂停全部 / 继续全部
+    DlPauseAll,
+    DlResumeAll,
+    /// 清除已完成记录（不删文件）
+    DlClearDone,
+    /// 空状态「去点播」
+    DlGoVod,
+    /// 确认 / 取消「取消下载并删除临时文件」
+    DlConfirmYes,
+    DlConfirmNo,
     DetailSource(usize),
     DetailEp(usize),
     Favorite,

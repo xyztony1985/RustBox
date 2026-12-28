@@ -51,6 +51,8 @@ pub enum PlayerBtn {
     Reparse,
     /// 广告过滤开关（v0.3.45）：自动删除 m3u8 片源里插播的广告分片，默认开
     AdFilter,
+    /// 「更多」菜单里的「下载本集」（v0.3.54）：把当前这一集加入后台下载
+    Download,
     PrevCh,
     NextCh,
     /// 进度条点击 / 拖动后跳转到绝对秒数
@@ -1707,6 +1709,10 @@ pub fn on_btn(app: &mut App, btn: PlayerBtn, ctx: &egui::Context) {
                 "广告过滤已关闭（下次起播生效）"
             });
         }
+        PlayerBtn::Download => {
+            more_close(app);
+            app.download_current();
+        }
         PlayerBtn::PrevCh => step_ch(app, -1),
         PlayerBtn::NextCh => step_ch(app, 1),
         PlayerBtn::SeekTo(sec) => seek_abs(app, sec),
@@ -1811,7 +1817,15 @@ pub fn handle_keys(app: &mut App, ctx: &egui::Context) {
             let marks = skip_mark_key(p)
                 .and_then(|k| app.native.skip_marks.get(&k).copied())
                 .unwrap_or_default();
-            let items = more_menu_items(p.sources.len(), parse_total, marks.intro, marks.outro, app.native.ad_filter);
+            let dl = app.dl_hint_label(p);
+            let items = more_menu_items(
+                p.sources.len(),
+                parse_total,
+                marks.intro,
+                marks.outro,
+                app.native.ad_filter,
+                dl.as_deref(),
+            );
             count = items.len();
             if count > 0 && enter {
                 choose = items.get(p.more_idx.min(count - 1)).map(|it| it.btn);
@@ -2623,13 +2637,15 @@ pub(crate) struct MoreRow {
 }
 
 /// 「更多」菜单项（v0.3.30）：固定有「片头」「片尾」（原底栏按钮移入），多线路时加「换线路」，
-/// 配置了解析器时加「换解析」；v0.3.45 起末尾固定有「广告过滤」开关（右侧显示 开 / 关）。
+/// 配置了解析器时加「换解析」；v0.3.45 起有「广告过滤」开关（右侧显示 开 / 关）；
+/// v0.3.54 起末尾固定有「下载本集」，`download` 为该集任务状态文字（无任务传 None）。
 pub(crate) fn more_menu_items(
     src_total: usize,
     parse_total: usize,
     intro: Option<f64>,
     outro: Option<f64>,
     ad_filter: bool,
+    download: Option<&str>,
 ) -> Vec<MoreRow> {
     let mark = |btn: PlayerBtn, label: &'static str, val: Option<f64>| MoreRow {
         btn,
@@ -2662,6 +2678,13 @@ pub(crate) fn more_menu_items(
         label: "广告过滤",
         sub: Some(if ad_filter { "开".to_string() } else { "关".to_string() }),
         sub_active: ad_filter,
+    });
+    // v0.3.54：下载本集（右侧：空 / 42% / 已完成 / 已暂停 / 排队中 / 失败）
+    v.push(MoreRow {
+        btn: PlayerBtn::Download,
+        label: "下载本集",
+        sub: download.map(|s| s.to_string()),
+        sub_active: download.is_some(),
     });
     v
 }
@@ -2745,8 +2768,8 @@ pub(crate) fn more_menu_ops(
             });
         }
         let is_mark = matches!(row.btn, PlayerBtn::MarkIntro | PlayerBtn::MarkOutro);
-        // v0.3.45：广告过滤行同样占右侧辅助列（显示 开 / 关）
-        let has_sub = is_mark || matches!(row.btn, PlayerBtn::AdFilter);
+        // v0.3.45：广告过滤行同样占右侧辅助列（显示 开 / 关）；v0.3.54：下载本集行显示任务状态
+        let has_sub = is_mark || matches!(row.btn, PlayerBtn::AdFilter | PlayerBtn::Download);
         let sub_w = if has_sub { 72.0 } else { 0.0 };
         ops.push(OverlayOp::Text {
             rect: [rx + 14.0, ry, r.width() - 28.0 - sub_w, r.height()],
@@ -2760,18 +2783,22 @@ pub(crate) fn more_menu_ops(
             align: 0,
         });
         if has_sub {
-            let (text, rgb) = match (&row.sub, row.sub_active) {
-                (Some(t), true) => (t.clone(), (255, 226, 156)),
-                (Some(t), false) if !is_mark => (t.clone(), (140, 150, 170)),
-                _ => ("未设置".to_string(), (140, 150, 170)),
+            // 片头 / 片尾未记录显示灰色「未设置」；下载本集无任务时不显示右侧文字
+            let sub_opt = match (&row.sub, row.sub_active) {
+                (Some(t), true) => Some((t.clone(), (255, 226, 156))),
+                (Some(t), false) if !is_mark => Some((t.clone(), (140, 150, 170))),
+                _ if is_mark => Some(("未设置".to_string(), (140, 150, 170))),
+                _ => None,
             };
-            ops.push(OverlayOp::Text {
-                rect: [rx + r.width() - 14.0 - sub_w, ry, sub_w, r.height()],
-                text,
-                size: 12.5,
-                rgb,
-                align: 2,
-            });
+            if let Some((text, rgb)) = sub_opt {
+                ops.push(OverlayOp::Text {
+                    rect: [rx + r.width() - 14.0 - sub_w, ry, sub_w, r.height()],
+                    text,
+                    size: 12.5,
+                    rgb,
+                    align: 2,
+                });
+            }
         }
     }
     ops
@@ -2812,6 +2839,13 @@ pub(crate) fn more_row_help(btn: PlayerBtn) -> Option<&'static [&'static str]> {
             "左键点击切换 开 / 关，默认开启；",
             "切换后从下一次起播 / 换集 / 换线路开始生效",
             "已烧进画面的广告、水印无法通过本功能去除",
+        ],
+        PlayerBtn::Download => &[
+            "把当前这一集加入后台下载（用当前线路 / 当前解析结果；",
+            "开启广告过滤时，HLS 下载自动跳过广告分片）",
+            "下载中再点 = 提示进度；已暂停 / 失败时点 = 继续 / 重试",
+            "退出播放界面不中断，进度与任务在顶栏「下载」页查看",
+            "下载完成后自动进入本地视频，可播放 / 投屏",
         ],
         _ => return None,
     })
@@ -4980,7 +5014,15 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             more_hover: p.kind == PlayerKind::Vod && p.more_hover_until.is_some(),
             more_idx: p.more_idx,
             more_items: if p.kind == PlayerKind::Vod {
-                more_menu_items(p.sources.len(), parse_total, mark.intro, mark.outro, app.native.ad_filter)
+                let dl = app.dl_hint_label(p);
+                more_menu_items(
+                    p.sources.len(),
+                    parse_total,
+                    mark.intro,
+                    mark.outro,
+                    app.native.ad_filter,
+                    dl.as_deref(),
+                )
             } else {
                 Vec::new()
             },
@@ -7094,7 +7136,7 @@ mod tests {
         // 多线路 + 有解析器：主按钮行不变，换线路 / 换解析在「更多」菜单里
         let rich = btn_list(PlayerKind::Vod, 2, 1, 24);
         assert_eq!(kinds(&rich), btns);
-        let items = more_menu_items(2, 1, None, None, true);
+        let items = more_menu_items(2, 1, None, None, true, None);
         let order: Vec<(PlayerBtn, &str)> = items.iter().map(|r| (r.btn, r.label)).collect();
         assert_eq!(
             order,
@@ -7103,22 +7145,36 @@ mod tests {
                 (PlayerBtn::MarkOutro, "片尾"),
                 (PlayerBtn::Source, "换线路"),
                 (PlayerBtn::Reparse, "换解析"),
-                (PlayerBtn::AdFilter, "广告过滤")
+                (PlayerBtn::AdFilter, "广告过滤"),
+                (PlayerBtn::Download, "下载本集")
             ]
         );
-        // 单线路、无解析器：菜单仍有片头 / 片尾 / 广告过滤（片头片尾未设置时无辅助文字，也不强调）
-        let only_marks = more_menu_items(1, 0, None, None, true);
+        // 单线路、无解析器：菜单仍有片头 / 片尾 / 广告过滤 / 下载本集（片头片尾未设置时无辅助文字，也不强调）
+        let only_marks = more_menu_items(1, 0, None, None, true, None);
         let order: Vec<PlayerBtn> = only_marks.iter().map(|r| r.btn).collect();
-        assert_eq!(order, vec![PlayerBtn::MarkIntro, PlayerBtn::MarkOutro, PlayerBtn::AdFilter]);
+        assert_eq!(
+            order,
+            vec![
+                PlayerBtn::MarkIntro,
+                PlayerBtn::MarkOutro,
+                PlayerBtn::AdFilter,
+                PlayerBtn::Download
+            ]
+        );
         assert!(only_marks[..2].iter().all(|r| r.sub.is_none() && !r.sub_active));
+        // 下载本集：无任务时右侧为空；有任务时显示状态并强调（v0.3.54）
+        assert!(only_marks[3].sub.is_none() && !only_marks[3].sub_active);
+        let with_dl = more_menu_items(1, 0, None, None, true, Some("42%"));
+        assert_eq!(with_dl[3].sub.as_deref(), Some("42%"));
+        assert!(with_dl[3].sub_active);
         // 广告过滤默认开：右侧辅助文字「开」且强调；关闭后显示灰色「关」
         assert_eq!(only_marks[2].sub.as_deref(), Some("开"));
         assert!(only_marks[2].sub_active);
-        let off = more_menu_items(1, 0, None, None, false);
+        let off = more_menu_items(1, 0, None, None, false, None);
         assert_eq!(off[2].sub.as_deref(), Some("关"));
         assert!(!off[2].sub_active);
         // 已记录片头 / 片尾偏移：右侧显示 mm:ss 且强调
-        let marked = more_menu_items(1, 0, Some(92.5), Some(5.5), true);
+        let marked = more_menu_items(1, 0, Some(92.5), Some(5.5), true, None);
         assert_eq!(marked[0].sub.as_deref(), Some("01:32"));
         assert!(marked[0].sub_active);
         assert_eq!(marked[1].sub.as_deref(), Some("00:05"));
@@ -7268,8 +7324,8 @@ mod tests {
         assert_eq!(outro_mark_at(10.0, f64::NAN), None);
         assert_eq!(outro_mark_at(f64::NAN, 20.0), None);
         // v0.3.30：片头 / 片尾移入「更多」菜单，菜单项右侧辅助文字用同一套 mm:ss 格式（见 more_menu_items）
-        assert_eq!(more_menu_items(1, 0, Some(92.5), Some(5.5), true)[0].sub.as_deref(), Some("01:32"));
-        assert_eq!(more_menu_items(1, 0, Some(3725.0), None, true)[0].sub.as_deref(), Some("1:02:05"));
+        assert_eq!(more_menu_items(1, 0, Some(92.5), Some(5.5), true, None)[0].sub.as_deref(), Some("01:32"));
+        assert_eq!(more_menu_items(1, 0, Some(3725.0), None, true, None)[0].sub.as_deref(), Some("1:02:05"));
         // 滚轮加减偏移值（±1 秒/格，0.1 秒精度，夹在 [1 秒, 时长 - 5 秒]）
         assert_eq!(wheel_adjust_mark(Some(92.5), 1.0, 1200.0), Some(93.5));
         assert_eq!(wheel_adjust_mark(Some(92.5), -1.0, 1200.0), Some(91.5));
@@ -7957,32 +8013,32 @@ mod tests {
         let sc = screen();
         let bar_top = sc.bottom() - BAR_H_WIN;
         let anchor = Rect::from_min_size(Pos2::new(1180.0, bar_top + 47.0), Vec2::new(68.0, 42.0));
-        let items = more_menu_items(2, 1, Some(92.5), None, true);
-        assert_eq!(items.len(), 5);
+        let items = more_menu_items(2, 1, Some(92.5), None, true, Some("42%"));
+        assert_eq!(items.len(), 6);
         let panel = more_menu_geom(sc, bar_top, anchor, items.len());
         // 面板浮在控制条上方 10px，右缘对齐「更多」按钮右缘
         assert_eq!(panel.bottom(), bar_top - 10.0);
         assert_eq!(panel.right(), anchor.right());
         assert_eq!(panel.width(), MORE_MENU_W);
-        assert_eq!(panel.height(), MORE_PAD * 2.0 + 5.0 * MORE_ROW_H);
+        assert_eq!(panel.height(), MORE_PAD * 2.0 + 6.0 * MORE_ROW_H);
         // 行命中：第 1 行中点 → Some(1)，卡片内边距处 / 外部 → None
         let r0 = more_menu_row_rect(panel, 0);
         let r1 = more_menu_row_rect(panel, 1);
         assert!(r0.bottom() <= r1.top());
-        assert_eq!(more_menu_row_at(panel, 5, r0.center()), Some(0));
-        assert_eq!(more_menu_row_at(panel, 5, r1.center()), Some(1));
-        assert_eq!(more_menu_row_at(panel, 5, Pos2::new(panel.left() + 1.0, panel.top() + 1.0)), None);
-        assert_eq!(more_menu_row_at(panel, 5, Pos2::new(10.0, 10.0)), None);
+        assert_eq!(more_menu_row_at(panel, 6, r0.center()), Some(0));
+        assert_eq!(more_menu_row_at(panel, 6, r1.center()), Some(1));
+        assert_eq!(more_menu_row_at(panel, 6, Pos2::new(panel.left() + 1.0, panel.top() + 1.0)), None);
+        assert_eq!(more_menu_row_at(panel, 6, Pos2::new(10.0, 10.0)), None);
         // 贴近屏幕右缘时面板被夹回屏幕内
         let edge = Rect::from_min_size(Pos2::new(1260.0, bar_top + 47.0), Vec2::new(60.0, 42.0));
         let p2 = more_menu_geom(sc, bar_top, edge, 5);
         assert!(p2.right() <= sc.right() - 8.0 + 0.01);
         assert!(p2.left() >= sc.left() + 8.0 - 0.01);
-        // 绘制指令：底卡 + 每行文案 + 片头 / 片尾 / 广告过滤右侧辅助文字（换线路 / 换解析无辅助文字）
+        // 绘制指令：底卡 + 每行文案 + 片头 / 片尾 / 广告过滤 / 下载本集右侧辅助文字（换线路 / 换解析无）
         let ops = more_menu_ops(panel, &items, None);
-        assert_eq!(ops.len(), 1 + 5 + 3);
+        assert_eq!(ops.len(), 1 + 6 + 4);
         let ops_h = more_menu_ops(panel, &items, Some(3));
-        assert_eq!(ops_h.len(), 1 + 5 + 3 + 1);
+        assert_eq!(ops_h.len(), 1 + 6 + 4 + 1);
         let texts: Vec<(String, u8)> = ops
             .iter()
             .filter_map(|o| match o {
@@ -7991,10 +8047,10 @@ mod tests {
             })
             .collect();
         let labels: Vec<&str> = texts.iter().filter(|t| t.1 == 0).map(|t| t.0.as_str()).collect();
-        assert_eq!(labels, vec!["片头", "片尾", "换线路", "换解析", "广告过滤"]);
+        assert_eq!(labels, vec!["片头", "片尾", "换线路", "换解析", "广告过滤", "下载本集"]);
         let subs: Vec<&str> = texts.iter().filter(|t| t.1 == 2).map(|t| t.0.as_str()).collect();
-        // 片头已记录 → 01:32（强调色）；片尾未记录 → 未设置（灰字）；广告过滤开启 → 开（强调色）
-        assert_eq!(subs, vec!["01:32", "未设置", "开"]);
+        // 片头已记录 → 01:32（强调色）；片尾未记录 → 未设置（灰字）；广告过滤开启 → 开；下载中 → 42%
+        assert_eq!(subs, vec!["01:32", "未设置", "开", "42%"]);
         let sub_colors: Vec<(u8, u8, u8)> = ops
             .iter()
             .filter_map(|o| match o {
@@ -8002,9 +8058,21 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(sub_colors, vec![(255, 226, 156), (140, 150, 170), (255, 226, 156)]);
+        assert_eq!(
+            sub_colors,
+            vec![
+                (255, 226, 156),
+                (140, 150, 170),
+                (255, 226, 156),
+                (255, 226, 156)
+            ]
+        );
+        // 无下载任务时：下载本集行不画右侧文字
+        let nd_items = more_menu_items(2, 1, Some(92.5), None, true, None);
+        let nd_ops = more_menu_ops(panel, &nd_items, None);
+        assert_eq!(nd_ops.len(), 1 + 6 + 3);
         // 广告过滤关闭时：显示灰色「关」
-        let off_items = more_menu_items(2, 1, Some(92.5), None, false);
+        let off_items = more_menu_items(2, 1, Some(92.5), None, false, None);
         let off_ops = more_menu_ops(panel, &off_items, None);
         let off_subs: Vec<(String, (u8, u8, u8))> = off_ops
             .iter()
@@ -8080,6 +8148,8 @@ mod tests {
         assert!(reparse.contains("解析") && reparse.contains("失败"));
         let adf = more_row_help(PlayerBtn::AdFilter).unwrap().join("\n");
         assert!(adf.contains("广告") && adf.contains("默认开启") && adf.contains("下一次"));
+        let dlh = more_row_help(PlayerBtn::Download).unwrap().join("\n");
+        assert!(dlh.contains("下载") && dlh.contains("广告过滤") && dlh.contains("不中断"));
         assert!(more_row_help(PlayerBtn::PlayPause).is_none());
         assert!(more_row_help(PlayerBtn::Fullscreen).is_none());
         // 说明浮窗在菜单左侧、与悬停行中心对齐、整块在屏幕内

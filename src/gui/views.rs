@@ -2264,6 +2264,519 @@ impl App {
         });
     }
 
+    // ───────────── 下载（v0.3.54） ─────────────
+
+    /// 下载页页头小按钮：登记焦点 / 绘制 / 点击写 pending。
+    fn dl_head_btn(&mut self, ui: &mut Ui, rect: Rect, label: &str, act: Act, primary: bool) {
+        let resp = theme::hit(ui, rect, ("dl_head_btn", label));
+        let focused = self.focus.push(rect, act.clone());
+        theme::draw_button(ui.painter(), rect, focused, resp.hovered(), label, primary);
+        theme::ensure_visible(ui, rect, focused, self.focus.moved);
+        if resp.clicked() {
+            self.pending = Some(act);
+        }
+    }
+
+    /// 下载页：页头汇总 + 任务列表（按状态给出操作按钮）+ 空状态 + 取消确认弹窗。
+    pub fn view_download(&mut self, ui: &mut Ui, rect: Rect) {
+        use crate::download::{fmt_eta, fmt_speed, DlState, TaskView};
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        let tasks: Vec<TaskView> = self.dl_snap.clone();
+        let confirm: Option<(u64, String)> = self.dl_confirm.map(|id| {
+            let name = tasks
+                .iter()
+                .find(|v| v.task.id == id)
+                .map(|v| v.task.display_name())
+                .unwrap_or_else(|| "该任务".to_string());
+            (id, name)
+        });
+        scope(ui, area, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let head = Rect::from_min_size(avail.min, Vec2::new(avail.width(), 44.0));
+            let rp = ui.painter().clone();
+            theme::section_head(&rp, Pos2::new(head.left(), head.top() + 8.0), "下载", 16.0);
+
+            // ── 页头汇总文字
+            let n_active = tasks.iter().filter(|v| v.task.is_active()).count();
+            let n_running = tasks.iter().filter(|v| v.task.state == DlState::Running).count();
+            let n_wait = tasks
+                .iter()
+                .filter(|v| matches!(v.task.state, DlState::Paused | DlState::Failed))
+                .count();
+            let n_paused = tasks.iter().filter(|v| v.task.state == DlState::Paused).count();
+            let n_failed = tasks.iter().filter(|v| v.task.state == DlState::Failed).count();
+            let n_done = tasks.iter().filter(|v| v.task.state == DlState::Done).count();
+            let speed_sum: u64 = tasks
+                .iter()
+                .filter(|v| v.task.state == DlState::Running)
+                .map(|v| v.speed_bps)
+                .sum();
+            let mut parts: Vec<String> = Vec::new();
+            if n_active > 0 {
+                let mut s = format!("{} 个下载中", n_active);
+                if n_running > 0 && speed_sum > 0 {
+                    s.push_str(&format!(" · 合计 {}", fmt_speed(speed_sum)));
+                }
+                parts.push(s);
+            }
+            if n_paused > 0 {
+                parts.push(format!("已暂停 {}", n_paused));
+            }
+            if n_failed > 0 {
+                parts.push(format!("失败 {}", n_failed));
+            }
+            if n_done > 0 {
+                parts.push(format!("已完成 {}", n_done));
+            }
+            let meta = if tasks.is_empty() {
+                "还没有下载任务".to_string()
+            } else {
+                parts.join(" · ")
+            };
+            rp.text(
+                Pos2::new(head.left() + 72.0, head.center().y),
+                Align2::LEFT_CENTER,
+                &meta,
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+
+            // ── 页头右侧按钮（从右往左排）：打开文件夹 / 清除已完成 / 全部暂停|全部继续
+            let hb = 34.0;
+            let hby = head.top() + (44.0 - hb) / 2.0;
+            let mut bx = head.right();
+            let mut place = |w: f32| -> Rect {
+                bx -= w;
+                let r = Rect::from_min_size(Pos2::new(bx, hby), Vec2::new(w, hb));
+                bx -= 8.0;
+                r
+            };
+            let r_open = place(104.0);
+            let has_done = n_done > 0;
+            let r_clear = if has_done { Some(place(100.0)) } else { None };
+            let all_btn: Option<(Rect, &'static str, Act, bool)> = if n_active > 0 {
+                Some((place(96.0), "全部暂停", Act::DlPauseAll, false))
+            } else if n_wait > 0 {
+                Some((place(96.0), "全部继续", Act::DlResumeAll, true))
+            } else {
+                None
+            };
+            if let Some((r, label, act, primary)) = all_btn {
+                self.dl_head_btn(ui, r, label, act, primary);
+            }
+            if let Some(r) = r_clear {
+                self.dl_head_btn(ui, r, "清除已完成", Act::DlClearDone, false);
+            }
+            self.dl_head_btn(ui, r_open, "打开文件夹", Act::DlOpenDir, false);
+
+            // ── 列表区
+            let list_rect = Rect::from_min_max(
+                Pos2::new(avail.left(), head.bottom() + 6.0),
+                avail.max,
+            );
+            if tasks.is_empty() {
+                self.local_empty_card(
+                    ui,
+                    list_rect,
+                    "还没有下载任务",
+                    "在点播播放器的「更多」菜单里点「下载本集」即可离线下载",
+                    Some(("去点播", Act::DlGoVod)),
+                    Some(("打开文件夹", Act::DlOpenDir)),
+                );
+                return;
+            }
+            ui.allocate_ui_at_rect(list_rect, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("dl_list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                        let w = ui.available_width();
+                        for (i, v) in tasks.iter().enumerate() {
+                            let t = &v.task;
+                            let (rect, _resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 92.0), Sense::hover());
+                            let p = ui.painter().clone();
+                            p.rect_filled(rect, Rounding::same(14.0), pal.card);
+                            p.rect_stroke(
+                                rect,
+                                Rounding::same(14.0),
+                                Stroke::new(1.0, pal.line),
+                            );
+
+                            // 左侧状态图标块
+                            let ib = Rect::from_min_size(
+                                Pos2::new(rect.left() + 16.0, rect.center().y - 24.0),
+                                Vec2::new(48.0, 48.0),
+                            );
+                            let (ibg, ic) = match t.state {
+                                DlState::Running | DlState::Queued | DlState::Merging => {
+                                    (pal.accent_deep, pal.accent)
+                                }
+                                DlState::Paused => (pal.card_hi, pal.dim),
+                                DlState::Done => (theme::mix(pal.panel, pal.ok, 0.20), pal.ok),
+                                DlState::Failed => (theme::mix(pal.panel, pal.bad, 0.16), pal.bad),
+                            };
+                            p.rect_filled(ib, Rounding::same(12.0), ibg);
+                            let c = ib.center();
+                            match t.state {
+                                DlState::Paused => {
+                                    p.rect_filled(
+                                        Rect::from_center_size(
+                                            c + Vec2::new(-4.5, 0.0),
+                                            Vec2::new(3.5, 13.0),
+                                        ),
+                                        Rounding::same(1.5),
+                                        ic,
+                                    );
+                                    p.rect_filled(
+                                        Rect::from_center_size(
+                                            c + Vec2::new(4.5, 0.0),
+                                            Vec2::new(3.5, 13.0),
+                                        ),
+                                        Rounding::same(1.5),
+                                        ic,
+                                    );
+                                }
+                                DlState::Done => {
+                                    theme::icon_check(&p, c, 10.0, ic);
+                                }
+                                DlState::Failed => {
+                                    theme::icon_close(&p, c, 8.0, ic);
+                                }
+                                _ => {
+                                    // 下载箭头 + 底座
+                                    p.line_segment(
+                                        [Pos2::new(c.x, c.y - 9.0), Pos2::new(c.x, c.y + 4.0)],
+                                        Stroke::new(2.4, ic),
+                                    );
+                                    p.line_segment(
+                                        [
+                                            Pos2::new(c.x - 5.0, c.y - 0.5),
+                                            Pos2::new(c.x, c.y + 4.5),
+                                        ],
+                                        Stroke::new(2.4, ic),
+                                    );
+                                    p.line_segment(
+                                        [
+                                            Pos2::new(c.x + 5.0, c.y - 0.5),
+                                            Pos2::new(c.x, c.y + 4.5),
+                                        ],
+                                        Stroke::new(2.4, ic),
+                                    );
+                                    p.line_segment(
+                                        [
+                                            Pos2::new(c.x - 7.5, c.y + 9.0),
+                                            Pos2::new(c.x + 7.5, c.y + 9.0),
+                                        ],
+                                        Stroke::new(2.4, ic),
+                                    );
+                                }
+                            }
+
+                            // 右侧操作按钮
+                            let mut btns: Vec<(&str, Act, bool)> = Vec::new();
+                            match t.state {
+                                DlState::Running | DlState::Queued => {
+                                    btns.push(("取消", Act::DlDelete(t.id), false));
+                                    btns.push(("暂停", Act::DlPause(t.id), true));
+                                }
+                                DlState::Merging => {
+                                    btns.push(("取消", Act::DlDelete(t.id), false));
+                                }
+                                DlState::Paused => {
+                                    btns.push(("删除", Act::DlDelete(t.id), false));
+                                    btns.push(("继续", Act::DlResume(t.id), true));
+                                }
+                                DlState::Failed => {
+                                    btns.push(("删除", Act::DlDelete(t.id), false));
+                                    btns.push(("重试", Act::DlResume(t.id), true));
+                                }
+                                DlState::Done => {
+                                    btns.push(("位置", Act::DlOpenFile(t.id), false));
+                                    btns.push(("播放", Act::DlPlay(t.id), true));
+                                }
+                            }
+                            let bw = 72.0;
+                            let bh = 32.0;
+                            let bgap = 8.0;
+                            let btns_w = btns.len() as f32 * bw
+                                + (btns.len().saturating_sub(1)) as f32 * bgap;
+                            let mut bxx = rect.right() - 16.0 - btns_w;
+                            let byy = rect.center().y - bh * 0.5;
+                            for (label, act, primary) in btns {
+                                let br = Rect::from_min_size(
+                                    Pos2::new(bxx, byy),
+                                    Vec2::new(bw, bh),
+                                );
+                                let resp = theme::hit(ui, br, ("dl_row_btn", i, label));
+                                let focused = self.focus.push(br, act.clone());
+                                theme::draw_button(
+                                    &p,
+                                    br,
+                                    focused,
+                                    resp.hovered(),
+                                    label,
+                                    primary,
+                                );
+                                theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                                if resp.clicked() {
+                                    self.pending = Some(act);
+                                }
+                                bxx += bw + bgap;
+                            }
+
+                            // 文本区
+                            let tx = ib.right() + 14.0;
+                            let tx_right = rect.right() - 16.0 - btns_w - 14.0;
+                            let text_w_max = (tx_right - tx).max(80.0);
+
+                            // 第一行：片名 + 集标签胶囊
+                            let ep = t.ep_label.trim();
+                            let ep_w = if ep.is_empty() {
+                                0.0
+                            } else {
+                                theme::text_w(ep, 11.5) + 16.0 + 8.0
+                            };
+                            let title_txt =
+                                theme::truncate(&t.title, (text_w_max - ep_w).max(40.0), 15.0);
+                            p.text(
+                                Pos2::new(tx, rect.top() + 3.0 + 12.0),
+                                Align2::LEFT_TOP,
+                                &title_txt,
+                                egui::FontId::proportional(15.0),
+                                pal.text,
+                            );
+                            if !ep.is_empty() {
+                                let cx0 = tx + theme::text_w(&title_txt, 15.0) + 8.0;
+                                let chip = Rect::from_min_size(
+                                    Pos2::new(cx0, rect.top() + 3.0 + 12.0),
+                                    Vec2::new(ep_w - 8.0, 20.0),
+                                );
+                                p.rect_filled(chip, Rounding::same(6.0), pal.accent_deep);
+                                p.text(
+                                    chip.center(),
+                                    Align2::CENTER_CENTER,
+                                    ep,
+                                    egui::FontId::proportional(11.5),
+                                    pal.accent_soft,
+                                );
+                            }
+
+                            // 第二行：状态 + 进度详情（单行省略）
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = text_w_max;
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            job.wrap.overflow_character = Some('…');
+                            let f12 = |c: Color32| egui::TextFormat {
+                                font_id: egui::FontId::proportional(12.5),
+                                color: c,
+                                ..Default::default()
+                            };
+                            let pct = t.percent();
+                            let (status, st_col): (String, Color32) = match t.state {
+                                DlState::Running => (
+                                    match pct {
+                                        Some(x) => format!("下载中 {}%", x),
+                                        None => "下载中".to_string(),
+                                    },
+                                    pal.accent,
+                                ),
+                                DlState::Queued => ("排队中".to_string(), pal.dim),
+                                DlState::Merging => ("正在合并为 MP4…".to_string(), pal.accent_soft),
+                                DlState::Paused => (
+                                    if t.auto_resume {
+                                        "已暂停 · 重启后空闲时自动继续".to_string()
+                                    } else {
+                                        "已暂停".to_string()
+                                    },
+                                    pal.dim,
+                                ),
+                                DlState::Done => ("已完成".to_string(), pal.ok),
+                                DlState::Failed => (
+                                    if t.error.trim().is_empty() {
+                                        "下载失败".to_string()
+                                    } else {
+                                        format!("下载失败：{}", t.error.trim())
+                                    },
+                                    pal.bad,
+                                ),
+                            };
+                            job.append(&status, 0.0, f12(st_col));
+                            let mut more: Vec<String> = Vec::new();
+                            match t.state {
+                                DlState::Running => {
+                                    let sp = fmt_speed(v.speed_bps);
+                                    if !sp.is_empty() {
+                                        more.push(sp);
+                                    }
+                                    if t.kind == crate::download::DlKind::Direct {
+                                        if t.total_bytes > 0 {
+                                            more.push(format!(
+                                                "{} / {}",
+                                                crate::local::fmt_size(t.done_bytes),
+                                                crate::local::fmt_size(t.total_bytes)
+                                            ));
+                                            if v.speed_bps > 0 && t.total_bytes > t.done_bytes {
+                                                let left = (t.total_bytes - t.done_bytes)
+                                                    / v.speed_bps;
+                                                more.push(format!("剩余 {}", fmt_eta(left)));
+                                            }
+                                        } else if t.done_bytes > 0 {
+                                            more.push(format!(
+                                                "已下载 {}",
+                                                crate::local::fmt_size(t.done_bytes)
+                                            ));
+                                        }
+                                    } else if t.done_bytes > 0 {
+                                        more.push(format!(
+                                            "已下载 {}",
+                                            crate::local::fmt_size(t.done_bytes)
+                                        ));
+                                    }
+                                }
+                                DlState::Paused | DlState::Queued => {
+                                    if let Some(x) = pct {
+                                        if x > 0 {
+                                            more.push(format!("已完成 {}%", x));
+                                        }
+                                    }
+                                    if t.done_bytes > 0 {
+                                        more.push(crate::local::fmt_size(t.done_bytes));
+                                    }
+                                }
+                                DlState::Done => {
+                                    let sz = crate::local::fmt_size(
+                                        t.done_bytes.max(t.total_bytes),
+                                    );
+                                    if !sz.is_empty() {
+                                        more.push(sz);
+                                    }
+                                    if !t.file_rel.trim().is_empty() {
+                                        more.push(t.file_rel.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if !more.is_empty() {
+                                job.append(
+                                    &format!(" · {}", more.join(" · ")),
+                                    0.0,
+                                    f12(pal.dim),
+                                );
+                            }
+                            let g = p.layout_job(job);
+                            p.galley(Pos2::new(tx, rect.top() + 28.0 + 12.0), g, pal.dim);
+
+                            // 第三行：进度条
+                            let bar = Rect::from_min_size(
+                                Pos2::new(tx, rect.top() + 68.0),
+                                Vec2::new((rect.right() - 16.0 - tx).max(20.0), 6.0),
+                            );
+                            p.rect_filled(bar, Rounding::same(3.0), pal.line);
+                            let frac = t.fraction();
+                            if frac > 0.0 || t.state == DlState::Done {
+                                let fill_col = match t.state {
+                                    DlState::Done => pal.ok,
+                                    DlState::Failed => pal.bad,
+                                    DlState::Paused => theme::mix(pal.accent, pal.line, 0.45),
+                                    _ => pal.accent,
+                                };
+                                let fw = (bar.width() * frac).clamp(6.0, bar.width());
+                                let fr = Rect::from_min_size(
+                                    bar.min,
+                                    Vec2::new(fw, bar.height()),
+                                );
+                                p.rect_filled(fr, Rounding::same(3.0), fill_col);
+                            }
+                        }
+                    });
+            });
+        });
+
+        // ── 取消确认弹窗（遮罩 + 卡片）：点击遮罩不关闭，Esc = 继续下载
+        if let Some((id, name)) = confirm {
+            let full = rect;
+            let p = ui.painter().clone();
+            let _bg = theme::hit(ui, full, ("dl_modal_bg", id));
+            p.rect_filled(full, Rounding::ZERO, pal.overlay);
+            let w = 420.0f32.min((full.width() - 24.0).max(280.0));
+            let h = 190.0;
+            let card = Rect::from_center_size(full.center(), Vec2::new(w, h));
+            theme::float_shadow(&p, card, theme::R_PANEL);
+            theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
+            p.rect_stroke(
+                card,
+                Rounding::same(theme::R_PANEL),
+                Stroke::new(1.0, pal.line),
+            );
+            p.text(
+                Pos2::new(card.left() + 22.0, card.top() + 20.0),
+                Align2::LEFT_TOP,
+                "取消下载并删除临时文件？",
+                egui::FontId::proportional(16.5),
+                pal.text,
+            );
+            let desc = format!("「{}」已下载的临时分片会被删除，且无法恢复。", name);
+            theme::wrapped(
+                &p,
+                Rect::from_min_size(
+                    Pos2::new(card.left() + 22.0, card.top() + 54.0),
+                    Vec2::new(w - 44.0, 48.0),
+                ),
+                &desc,
+                13.0,
+                pal.dim,
+                2,
+            );
+            let bw = 118.0;
+            let bh = 34.0;
+            let gap = 10.0;
+            let by = card.bottom() - 22.0 - bh;
+            let r_yes = Rect::from_min_size(
+                Pos2::new(card.right() - 22.0 - bw, by),
+                Vec2::new(bw, bh),
+            );
+            let r_no = Rect::from_min_size(
+                Pos2::new(r_yes.left() - gap - bw, by),
+                Vec2::new(bw, bh),
+            );
+            let resp_no = theme::hit(ui, r_no, ("dl_confirm_no", id));
+            let foc_no = self.focus.push(r_no, Act::DlConfirmNo);
+            theme::draw_button(&p, r_no, foc_no, resp_no.hovered(), "继续下载", false);
+            if resp_no.clicked() {
+                self.pending = Some(Act::DlConfirmNo);
+            }
+            let resp_yes = theme::hit(ui, r_yes, ("dl_confirm_yes", id));
+            let foc_yes = self.focus.push(r_yes, Act::DlConfirmYes);
+            let fill = if resp_yes.hovered() {
+                theme::mix(pal.bad, Color32::WHITE, 0.12)
+            } else {
+                pal.bad
+            };
+            p.rect_filled(r_yes, Rounding::same(theme::R_BTN), fill);
+            if foc_yes {
+                p.rect_stroke(
+                    r_yes.expand(2.0),
+                    Rounding::same(theme::R_BTN + 2.0),
+                    Stroke::new(2.5, pal.ring_strong),
+                );
+            }
+            p.text(
+                r_yes.center(),
+                Align2::CENTER_CENTER,
+                "确认删除",
+                egui::FontId::proportional(15.0),
+                Color32::WHITE,
+            );
+            if resp_yes.clicked() {
+                self.pending = Some(Act::DlConfirmYes);
+            }
+        }
+    }
+
     // ───────────── 设置 ─────────────
 
     pub fn view_settings(&mut self, ui: &mut Ui, rect: Rect) {

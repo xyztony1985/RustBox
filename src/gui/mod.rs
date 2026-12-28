@@ -171,6 +171,8 @@ pub enum Route {
     Live,
     /// 本地视频（v0.3.53）
     Local,
+    /// 下载管理（v0.3.54）
+    Download,
     Fav,
     Settings,
 }
@@ -653,6 +655,7 @@ pub(crate) fn route_window_title(route: &Route, detail_name: Option<&str>) -> St
         Route::Search => "搜索 - RustBox".to_string(),
         Route::Live => "直播 - RustBox".to_string(),
         Route::Local => "本地 - RustBox".to_string(),
+        Route::Download => "下载 - RustBox".to_string(),
         Route::Fav => "收藏 - RustBox".to_string(),
         Route::Settings => "设置 - RustBox".to_string(),
     }
@@ -800,6 +803,9 @@ pub struct NativeData {
     /// 本地视频已添加的文件夹（v0.3.53）
     #[serde(default)]
     pub local_folders: Vec<crate::local::LocalFolder>,
+    /// 下载目录是否已自动登记到本地页（v0.3.54：只在第一次下载完成时自动加，用户移出后不再加回）
+    #[serde(default)]
+    pub dl_folder_added: bool,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -838,6 +844,7 @@ impl Default for NativeData {
             ad_filter: true,
             local_files: Vec::new(),
             local_folders: Vec::new(),
+            dl_folder_added: false,
         }
     }
 }
@@ -922,6 +929,16 @@ pub struct App {
     pub live: LiveState,
     /// 本地视频页状态（v0.3.53）
     pub local: LocalState,
+    /// 下载管理器（v0.3.54）：应用级后台任务，和播放器视图解耦
+    pub dl: crate::download::DownloadManager,
+    /// 下载任务快照（每帧刷新，绘制用）
+    pub dl_snap: Vec<crate::download::TaskView>,
+    /// 已提示过完成的下载任务 id（避免重复 toast）
+    dl_done_seen: std::collections::HashSet<u64>,
+    /// 待确认「取消下载并删临时文件」的任务 id
+    dl_confirm: Option<u64>,
+    /// 空闲起点：最近一次处于播放 / 投屏的时刻（重启前未完成的任务等空闲 N 秒后自动继续）
+    dl_idle_since: Instant,
 
     pub native: NativeData,
     pub native_path: PathBuf,
@@ -1072,6 +1089,14 @@ impl App {
             sources_dirty = remember_source(&mut saved_sources, a);
         }
 
+        // v0.3.54：下载管理器（后台任务跑在同一个 tokio runtime 上，与播放器界面无关）
+        let dl = crate::download::DownloadManager::new(rt.handle().clone(), &data_dir);
+        let dl_snap = dl.snapshot();
+        let dl_done_seen: std::collections::HashSet<u64> = dl_snap
+            .iter()
+            .filter(|v| v.task.state == crate::download::DlState::Done)
+            .map(|v| v.task.id)
+            .collect();
         let mut app = App {
             rt,
             state,
@@ -1113,6 +1138,11 @@ impl App {
                 load: Load::Idle,
             },
             local: LocalState::default(),
+            dl,
+            dl_snap,
+            dl_done_seen,
+            dl_confirm: None,
+            dl_idle_since: Instant::now(),
             native,
             native_path,
             settings_input: String::new(),
@@ -1183,6 +1213,7 @@ impl App {
             ),
             Route::Fav => format!("fav:{}", self.native.favs.len()),
             Route::Settings => "settings".to_string(),
+            Route::Download => "download".to_string(),
             Route::Local => match &self.local.group {
                 LocalGroup::All => "local:all".to_string(),
                 LocalGroup::Folder(i) => format!("local:f{}", i),
@@ -4114,6 +4145,104 @@ impl App {
             Act::LoadSettingsConfig => {
                 self.load_config_input();
             }
+            Act::DlPause(id) => {
+                self.dl.pause(id);
+                self.dl_snap = self.dl.snapshot();
+                ctx.request_repaint();
+            }
+            Act::DlResume(id) => {
+                self.dl.resume(id);
+                self.dl_snap = self.dl.snapshot();
+                ctx.request_repaint();
+            }
+            Act::DlDelete(id) => {
+                let done = self
+                    .dl_snap
+                    .iter()
+                    .find(|v| v.task.id == id)
+                    .map(|v| v.task.state == crate::download::DlState::Done)
+                    .unwrap_or(false);
+                if done {
+                    self.dl.remove(id);
+                    self.dl_snap = self.dl.snapshot();
+                } else {
+                    self.dl_confirm = Some(id);
+                }
+                ctx.request_repaint();
+            }
+            Act::DlConfirmYes => {
+                if let Some(id) = self.dl_confirm.take() {
+                    self.dl.remove(id);
+                    self.dl_snap = self.dl.snapshot();
+                    self.toast("已取消下载并删除临时文件");
+                }
+                ctx.request_repaint();
+            }
+            Act::DlConfirmNo => {
+                self.dl_confirm = None;
+                ctx.request_repaint();
+            }
+            Act::DlPlay(id) => {
+                let rel = self
+                    .dl_snap
+                    .iter()
+                    .find(|v| v.task.id == id)
+                    .map(|v| v.task.file_rel.clone());
+                if let Some(rel) = rel {
+                    let path = self.dl.dir().join(&rel);
+                    let ps = path.to_string_lossy().to_string();
+                    if path.is_file() {
+                        if self.player.is_some() {
+                            player::close_player(self, ctx);
+                        }
+                        player::play_local(self, &ps);
+                    } else {
+                        self.toast("文件已被移动或删除，可从「下载」页移除这条记录");
+                    }
+                }
+            }
+            Act::DlOpenFile(id) => {
+                let rel = self
+                    .dl_snap
+                    .iter()
+                    .find(|v| v.task.id == id)
+                    .map(|v| v.task.file_rel.clone());
+                if let Some(rel) = rel {
+                    let path = self.dl.dir().join(&rel);
+                    if path.is_file() {
+                        self.open_in_explorer(&format!("/select,\"{}\"", path.display()));
+                    } else {
+                        self.toast("文件已被移动或删除");
+                    }
+                }
+            }
+            Act::DlOpenDir => {
+                let dir = self.dl.dir().to_path_buf();
+                let _ = std::fs::create_dir_all(&dir);
+                self.open_in_explorer(&dir.to_string_lossy());
+            }
+            Act::DlPauseAll => {
+                self.dl.pause_all();
+                self.dl_snap = self.dl.snapshot();
+                self.toast("已暂停全部下载");
+                ctx.request_repaint();
+            }
+            Act::DlResumeAll => {
+                self.dl.resume_all();
+                self.dl_snap = self.dl.snapshot();
+                self.toast("已继续全部下载");
+                ctx.request_repaint();
+            }
+            Act::DlClearDone => {
+                self.dl.clear_done();
+                self.dl_snap = self.dl.snapshot();
+                self.toast("已清除完成记录（视频文件仍保留在本地视频里）");
+                ctx.request_repaint();
+            }
+            Act::DlGoVod => {
+                self.dl_confirm = None;
+                self.pending = Some(Act::Go(Route::Home));
+            }
             Act::Retry => self.retry(),
             Act::NoOp => {}
         }
@@ -4130,7 +4259,153 @@ impl App {
                 self.local_fix_group();
                 self.local_rescan();
             }
+            Route::Download => {
+                self.dl_snap = self.dl.snapshot();
+            }
             _ => {}
+        }
+    }
+
+    // ───────────── 下载（v0.3.54） ─────────────
+
+    /// 每帧轮询下载任务：刷新快照、处理完成事件（toast + 自动登记本地页「下载」分组）、空闲自动继续。
+    fn poll_downloads(&mut self, ctx: &egui::Context) {
+        use crate::download::DlState;
+        let snap = self.dl.snapshot();
+        self.dl_done_seen
+            .retain(|id| snap.iter().any(|v| v.task.id == *id));
+        let mut newly_done: Vec<String> = Vec::new();
+        for v in &snap {
+            if v.task.state == DlState::Done && !self.dl_done_seen.contains(&v.task.id) {
+                self.dl_done_seen.insert(v.task.id);
+                newly_done.push(v.task.display_name());
+            }
+        }
+        self.dl_snap = snap;
+        for name in newly_done {
+            self.on_download_finished(&name);
+        }
+        // 空闲自动继续：重启前没下完的任务（auto_resume）等「不在播放 / 投屏」并空闲 N 秒后再开始，避免抢资源
+        let busy_playing =
+            self.player.is_some() || self.cast.active.is_some() || self.cast.relay.is_some();
+        if busy_playing {
+            self.dl_idle_since = Instant::now();
+        } else if self.dl.has_auto_waiting()
+            && self.dl_idle_since.elapsed()
+                >= Duration::from_secs(crate::download::IDLE_AUTO_RESUME_SECS)
+        {
+            self.dl.auto_resume_waiting();
+            self.dl_idle_since = Instant::now();
+            self.dl_snap = self.dl.snapshot();
+            self.toast("程序空闲，已自动继续上次未完成的下载");
+        }
+    }
+
+    /// 下载完成：toast + 首次自动把下载目录登记为本地页「下载」分组 + 刷新本地页
+    fn on_download_finished(&mut self, name: &str) {
+        self.toast(format!("已下载完成：{} · 已加入本地视频", name));
+        if !self.native.dl_folder_added {
+            let dir = self.dl.dir().to_string_lossy().to_string();
+            let exists = self
+                .native
+                .local_folders
+                .iter()
+                .any(|f| crate::local::same_path(&f.path, &dir));
+            if !exists && self.native.local_folders.len() < crate::local::LOCAL_FOLDERS_CAP {
+                self.native.local_folders.push(crate::local::LocalFolder {
+                    path: dir,
+                    name: "下载".to_string(),
+                });
+            }
+            self.native.dl_folder_added = true;
+            self.save_native();
+        }
+        if self.route == Route::Local {
+            self.local_fix_group();
+            self.local_rescan();
+        }
+    }
+
+    /// 播放器「更多」菜单点「下载本集」：建任务 / 继续 / 仅提示（v0.3.54）
+    pub(crate) fn download_current(&mut self) {
+        use crate::download::{AddOutcome, DlState};
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        if p.kind != player::PlayerKind::Vod {
+            return;
+        }
+        let url = if !p.resolved.trim().is_empty() {
+            p.resolved.trim().to_string()
+        } else {
+            p.raw_url.trim().to_string()
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.toast("当前播放地址不支持下载（尚未解析出直链）");
+            return;
+        }
+        let ep_total = p.sources.get(p.src_idx).map(|s| s.episodes.len()).unwrap_or(0);
+        let ep_idx = p.ep_idx;
+        let ep_label = if ep_total > 1 {
+            format!("第{}集", ep_idx + 1)
+        } else {
+            String::new()
+        };
+        let title = if p.title.trim().is_empty() {
+            "未命名".to_string()
+        } else {
+            p.title.trim().to_string()
+        };
+        let spec = crate::download::DlSpec {
+            title,
+            ep_label,
+            ep_idx,
+            ep_total,
+            url,
+            raw_url: p.raw_url.clone(),
+            ua: p.ua.clone(),
+            referer: p.referer.clone(),
+            ad_filter: self.native.ad_filter,
+        };
+        match self.dl.add(spec) {
+            AddOutcome::Created(t) => {
+                self.dl_snap = self.dl.snapshot();
+                self.toast(format!(
+                    "已加入下载：{}（在顶栏「下载」页查看）",
+                    t.display_name()
+                ));
+            }
+            AddOutcome::Existing(t) => {
+                let name = t.display_name();
+                match t.state {
+                    DlState::Paused | DlState::Failed => {
+                        self.dl.resume(t.id);
+                        self.dl_snap = self.dl.snapshot();
+                        self.toast(format!("已继续下载：{}", name));
+                    }
+                    DlState::Done => {
+                        self.toast(format!("已下载完成：{}（在「下载」页查看 / 播放）", name));
+                    }
+                    _ => {
+                        let pct = t.percent().map(|x| format!(" {}%", x)).unwrap_or_default();
+                        self.toast(format!("正在下载：{}{}", name, pct));
+                    }
+                }
+            }
+        }
+        self.dl_snap = self.dl.snapshot();
+    }
+
+    /// 播放器「更多」菜单「下载本集」右侧状态文字（无任务返回 None）
+    pub(crate) fn dl_hint_label(&self, p: &player::PlayerState) -> Option<String> {
+        self.dl
+            .hint(&p.raw_url, p.ep_idx, p.resolved.trim())
+            .map(|h| h.label())
+    }
+
+    fn open_in_explorer(&mut self, arg: &str) {
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
+            self.toast(format!("无法打开资源管理器：{}", e));
         }
     }
 
@@ -4139,6 +4414,14 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if self.player.as_ref().map(|p| !p.mini).unwrap_or(false) {
             player::handle_keys(self, ctx);
+            return;
+        }
+        // 下载页确认框（取消下载并删除临时文件）：Esc = 取消
+        if self.dl_confirm.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.dl_confirm = None;
+                ctx.request_repaint();
+            }
             return;
         }
         let focused = ctx.memory(|m| m.focused());
@@ -4391,17 +4674,19 @@ impl App {
         let by = Self::brand_y(mark.center().y, &brand);
         p.galley(Pos2::new(mark.right() + 10.0, by), brand, pal.text);
 
-        // 四个顶层入口（胶囊样式，支持悬停反馈）：点播 / 直播 / 本地 / 设置（v0.3.53 增加「本地」）
+        // 五个顶层入口（胶囊样式，支持悬停反馈）：点播 / 直播 / 本地 / 下载 / 设置（v0.3.54 增加「下载」）
         let on_vod = matches!(
             self.route,
             Route::Home | Route::List | Route::Detail | Route::Fav | Route::Search
         );
-        let tabs: [(&str, Route, bool); 4] = [
+        let tabs: [(&str, Route, bool); 5] = [
             ("点播", Route::Home, on_vod),
             ("直播", Route::Live, self.route == Route::Live),
             ("本地", Route::Local, self.route == Route::Local),
+            ("下载", Route::Download, self.route == Route::Download),
             ("设置", Route::Settings, self.route == Route::Settings),
         ];
+        let dl_active_n = self.dl_snap.iter().filter(|v| v.task.is_active()).count();
         let mut x = bar.left() + 176.0;
         for (label, r, active) in tabs {
             let rect = Rect::from_min_size(
@@ -4442,6 +4727,22 @@ impl App {
                 egui::FontId::proportional(15.5),
                 tc,
             );
+            // 下载标签：有进行中 / 排队任务时右上角带数量角标
+            if label == "下载" && dl_active_n > 0 {
+                let bc = Pos2::new(rect.right() - 8.0, rect.top() + 6.0);
+                p.circle_filled(bc, 8.0, pal.accent);
+                p.text(
+                    bc,
+                    egui::Align2::CENTER_CENTER,
+                    if dl_active_n > 99 {
+                        "99+".to_string()
+                    } else {
+                        dl_active_n.to_string()
+                    },
+                    egui::FontId::proportional(if dl_active_n > 99 { 8.0 } else { 10.0 }),
+                    pal.accent_text,
+                );
+            }
             if resp.clicked() {
                 self.pending = Some(Act::Go(r));
             }
@@ -4871,6 +5172,11 @@ impl App {
                     || self.focus.focus_act(|a| matches!(a, Act::LocalGroup(_)))
                     || self.focus.focus_act(|a| matches!(a, Act::LocalOpenFolder))
             }
+            Route::Download => {
+                self.focus
+                    .focus_act(|a| matches!(a, Act::DlPause(_) | Act::DlResume(_) | Act::DlPlay(_)))
+                    || self.focus.focus_act(|a| matches!(a, Act::DlOpenDir))
+            }
             Route::Settings => self.focus.focus_act(|a| matches!(a, Act::LoadSettingsConfig)),
         };
         if !ok {
@@ -4885,6 +5191,8 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         player::save_progress_quiet(self);
         self.persist_window_geom();
+        // 下载任务与进度落盘（运行中的任务下次启动变为「等待空闲自动继续」）
+        self.dl.flush();
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -4941,6 +5249,8 @@ impl eframe::App for App {
         self.poll_cast_relay(ctx);
         // v0.3.42：投屏面板打开时轮询电视远程状态（播放状态 / 进度 / 音量）
         self.poll_cast_remote(ctx);
+        // v0.3.54：下载任务快照 / 完成事件 / 空闲自动继续
+        self.poll_downloads(ctx);
         // 可选组件（v0.3.41）：每帧收尾已完成 / 失败 / 取消的下载线程（完成时自动刷新已就绪状态并提示）
         let comp_evs = self.comp.poll();
         if !comp_evs.is_empty() {
@@ -4980,6 +5290,7 @@ impl eframe::App for App {
                     Route::Search => self.view_search(ui, content),
                     Route::Live => self.view_live(ui, content),
                     Route::Local => self.view_local(ui, content),
+                    Route::Download => self.view_download(ui, content),
                     Route::Fav => self.view_fav(ui, content),
                     Route::Settings => self.view_settings(ui, content),
                 }
@@ -5048,7 +5359,9 @@ impl eframe::App for App {
             || self.video_visible
             || self.cast.open
             || self.cast.scanning
-            || self.comp.any_active();
+            || self.comp.any_active()
+            || self.dl.any_active()
+            || self.dl.has_auto_waiting();
         ctx.request_repaint_after(Duration::from_millis(if busy { 80 } else { 400 }));
     }
 }
