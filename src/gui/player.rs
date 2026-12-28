@@ -4238,6 +4238,25 @@ thread_local! {
 
 /// 居中自动换行文字（最多 max_lines 行，末行超出以省略号截断），返回占用高度。
 /// 按字宽估算逐字贪心折行，每行单独用 `CENTER_CENTER` 绘制（不依赖 LayoutJob 的 halign）。
+/// 投屏中画面左侧「断开投屏」按钮（v0.3.52 · 方案 D-1）：沿用控制条普通按钮的样式（卡片底 + 细描边 + 常规文字），
+/// 不引入新颜色；位置在左侧提示行正下方、以信息列中线水平居中。
+pub(crate) const CAST_DISC_BTN_W: f32 = 136.0;
+pub(crate) const CAST_DISC_BTN_H: f32 = 42.0;
+/// 按钮上缘与提示行下缘的间距
+pub(crate) const CAST_DISC_BTN_GAP: f32 = 12.0;
+pub(crate) const CAST_DISC_LABEL: &str = "断开投屏";
+/// 普通投屏（非老设备兼容）左侧提示：断开操作已由下方按钮承担，这行只说明本机续播与「投屏中」面板入口。
+pub(crate) const CAST_HINT_NORMAL: &str = "断开后本机接着播 · 点「投屏中」可切换设备或重新连接";
+
+/// 「断开投屏」按钮矩形（纯函数便于测试）：`hint_bottom` 为提示行（可能多行）的下缘，
+/// 按钮在其下方留 `CAST_DISC_BTN_GAP` 间隔、以 `cx` 水平居中。
+pub(crate) fn cast_disc_rect(cx: f32, hint_bottom: f32) -> Rect {
+    Rect::from_center_size(
+        Pos2::new(cx, hint_bottom + CAST_DISC_BTN_GAP + CAST_DISC_BTN_H / 2.0),
+        Vec2::new(CAST_DISC_BTN_W, CAST_DISC_BTN_H),
+    )
+}
+
 fn centered_wrapped(
     p: &egui::Painter,
     cx: f32,
@@ -5471,7 +5490,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         20.0,
                         pal.text,
                     );
-                    if let Some(r) = &snap.cast_relay {
+                    let hint_h = if let Some(r) = &snap.cast_relay {
                         let (line, color) = if !r.err.is_empty() {
                             (relay_overlay_text(r), pal.bad)
                         } else {
@@ -5492,18 +5511,35 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                             "老设备兼容：由本机边转边播，可拖动进度条 / 按 ← → 跳转；首次使用如弹出 Windows 防火墙提示请选「允许访问」"
                         };
                         let hint_col = if snap.cast_switch.is_some() { pal.accent } else { pal.dim };
-                        centered_wrapped(&p, cx, cy + 44.0, maxw, hint, 12.5, hint_col, 2);
+                        centered_wrapped(&p, cx, cy + 44.0, maxw, hint, 12.5, hint_col, 2)
                     } else {
                         centered_wrapped(
                             &p,
                             cx,
                             cy + 44.0,
                             maxw,
-                            "电视 / 盒子上正在播放；点「投屏中」可切换设备或断开，断开后本机接着播",
+                            CAST_HINT_NORMAL,
                             13.5,
                             pal.dim,
                             2,
-                        );
+                        )
+                    };
+                    // v0.3.52（方案 D-1）：提示行正下方给「断开投屏」按钮，直接断开、本机接着播；
+                    // 右下角绿色「投屏中」保持不变（点开面板：切设备 / 重新搜索 / 老设备兼容开关）。
+                    let disc_rect = cast_disc_rect(cx, cy + 44.0 + hint_h);
+                    let disc_resp = theme::hit(ui, disc_rect, ("cast_disc", 0usize));
+                    theme::draw_button_with_sub(
+                        &p,
+                        &pal,
+                        disc_rect,
+                        false,
+                        disc_resp.hovered(),
+                        CAST_DISC_LABEL,
+                        None,
+                        false,
+                    );
+                    if disc_resp.clicked() {
+                        cast_card_intent = Some(CastIntent::Disconnect);
                     }
                     // 中间淡竖分隔线
                     let mid_x = video_rect.center().x;
@@ -5606,6 +5642,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     // v0.3.43：画面覆盖层控制卡的点击 / 拖动结果（暂停继续 / 跳转 / ±10 秒 / 音量 / 静音）
     if let Some(intent) = cast_card_intent {
         match intent {
+            CastIntent::Disconnect => app.cast_stop(),
             CastIntent::TogglePause => app.cast_toggle_pause(),
             CastIntent::SeekMs(ms) => app.cast_seek_ms(ms),
             CastIntent::SkipMs(delta) => app.cast_skip_ms(delta),
@@ -8300,5 +8337,40 @@ mod tests {
         assert!(tip2.starts_with(plain));
         assert!(tip2.contains("转码组件 ffmpeg.exe"));
         assert!(tip2.len() > tip.len());
+    }
+
+    #[test]
+    fn cast_overlay_disconnect_button_sits_below_hint_inside_video() {
+        // 普通投屏：提示行 1 行（13.5 * 1.5 = 20.25），按钮在其下 12px、以信息列中线 cx 居中
+        let hint_h = 13.5 * 1.5;
+        let r = cast_disc_rect(320.0, 307.5 + 44.0 + hint_h);
+        assert_eq!(r.width(), CAST_DISC_BTN_W);
+        assert_eq!(r.height(), CAST_DISC_BTN_H);
+        assert!((r.center().x - 320.0).abs() < 0.01);
+        assert!((r.top() - (307.5 + 44.0 + hint_h + CAST_DISC_BTN_GAP)).abs() < 0.01);
+        // 按钮里放得下 4 个 15px 汉字 + 两侧留白（与图上 136×42 一致）
+        assert!(r.width() >= 4.0 * 15.0 + 30.0);
+        // 普通投屏 1 行提示 / 老设备兼容最多 2 行提示（12.5 * 1.5 * 2 = 37.5）：
+        // 窗口 1280×720（视频区 y 0..615）、最小窗口 960×600（约 0..495）、全屏 1920×1080（约 0..966）
+        // 下按钮都在视频区内、不压提示行、留在左半区（不越过中间分隔线）
+        for (vw, vh) in [(1280.0_f32, 615.0_f32), (960.0, 495.0), (1920.0, 966.0)] {
+            let cx = vw * 0.25;
+            let cy = vh / 2.0;
+            for hint_h in [13.5 * 1.5, 12.5 * 1.5 * 2.0] {
+                let r = cast_disc_rect(cx, cy + 44.0 + hint_h);
+                assert!(r.top() >= cy + 44.0 + hint_h, "{vw}x{vh} 不应压到提示行: {r:?}");
+                assert!(r.bottom() <= vh - 24.0, "{vw}x{vh} 按钮越出视频区: {r:?}");
+                assert!(r.left() >= 0.0 && r.right() <= vw * 0.5, "按钮应留在左半区: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cast_overlay_hint_points_to_disconnect_button_and_panel_entry() {
+        // 左侧已有「断开投屏」按钮后，提示行改说本机续播与面板入口，不再让用户去「投屏中」里找断开
+        assert_eq!(CAST_DISC_LABEL, "断开投屏");
+        assert!(CAST_HINT_NORMAL.contains("断开后本机接着播"));
+        assert!(CAST_HINT_NORMAL.contains("「投屏中」") && CAST_HINT_NORMAL.contains("切换设备"));
+        assert!(!CAST_HINT_NORMAL.contains("或断开"));
     }
 }
