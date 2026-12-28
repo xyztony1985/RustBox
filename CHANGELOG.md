@@ -2,9 +2,17 @@
 
 RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号以 `Cargo.toml` 的 `version` 为准。
 
-- 每个版本的 GitHub Release 说明自动取自本文件对应的 `## [v<版本>]` 小节；发布包见 [Releases](https://github.com/xyztony1985/RustBox/releases)。
+- 每个版本的 GitHub Release 说明自动取自本文件对应的 `## [v<版本>]` 小节，经 `.github/release_notes.py` 只保留「新增 / 优化 / 修复」三类（`新增文件` 并入新增、`变更` / `调整` 并入优化；`测试` / `文档` / `说明` 小节与正文里的测试条目不进 Release 说明）——写新小节时按这三类归类；发布包见 [Releases](https://github.com/xyztony1985/RustBox/releases)。
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
+
+## [v0.3.50] - 2026-12-28
+
+### 优化
+
+- **发布包精简为只含运行必备文件**：`RustBox-v<版本>-windows-x64.zip` 只打包 `rustbox.exe` 与 `WebView2Loader.dll`，不再附带 `README.md`、`docs/DESIGN.md`、`CHANGELOG.md`、`configs/demo.json` 等文档与示例（文档在仓库 / GitHub 页面查看）；打包步骤增加产物清单校验，出现非运行必备文件直接报错。
+- **Release 说明精简并统一分类**：`.github/release_notes.py` 只保留「新增 / 优化 / 修复」三类（`新增文件` 并入新增，`变更` / `调整` / `改进` / `重构` 并入优化），`测试` / `文档` / `说明` 等小节以及正文里与测试相关的条目（`cargo test` / `passed` / 单元测试 / 真窗口等）一律不写入 Release 说明；发布说明页脚同步改为说明包内只有 `rustbox.exe` 与 `WebView2Loader.dll`。
+- **CI 流水线仅在改动涉及代码时触发编译与发布**：`.github/workflows/ci.yml` 的 `push` 增加 `paths` 过滤（`src/**`、`web/**`、`assets/**`、`build.rs`、`Cargo.toml`、`Cargo.lock`、`scripts/**`、`.github/**`）；只改 README / CHANGELOG / docs / configs 等文档或说明的推送不再触发构建、测试与打包；`v*` 标签推送与 `workflow_dispatch` 不受影响，照常触发发版。
 
 ## [v0.3.49] - 2026-12-27
 

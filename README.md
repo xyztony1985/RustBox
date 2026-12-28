@@ -95,8 +95,8 @@ cp target/release/WebView2Loader.dll bin/WebView2Loader.dll
 
 - 工具链：Rust `x86_64-pc-windows-gnu` + mingw-w64 gcc；主要依赖 `eframe`（egui）、`wry`（WebView2）、`reqwest`、`windows-sys`。Linux / macOS 可编译 `--web`，原生界面目前仅 Windows。
 - 图标：`python scripts/make_icon.py` 生成 `assets/rustbox.ico` 与 `rustbox_preview.png`，`build.rs` 把图标编进 exe 资源。
-- **CI / CD**：推送到 GitHub 后 `.github/workflows/ci.yml` 自动构建 + 测试并打包 zip（`rustbox.exe`、`WebView2Loader.dll`、`README.md`、`docs/DESIGN.md`、`CHANGELOG.md`、`configs/demo.json`）；`main` 上版本号变化时自动打 `v<版本>` 标签并用 `CHANGELOG.md` 对应小节生成 Release 说明。
-- **发版流程**：更新 `docs/DESIGN.md` 正文为最新口径 → 在 `CHANGELOG.md` 顶部加 `## [v<版本>] - 日期` → 需要时更新本 README → 改 `Cargo.toml` 版本号 → 提交推送 `main`。
+- **CI / CD**：推送到 GitHub 后 `.github/workflows/ci.yml` 自动构建 + 测试并打包 zip（仅含运行必备的 `rustbox.exe` 与 `WebView2Loader.dll`，不打包 README / docs / CHANGELOG / configs 等文档）；`push` 带 `paths` 过滤，只有改动涉及代码（`src/**`、`web/**`、`assets/**`、`build.rs`、`Cargo.toml`、`Cargo.lock`、`scripts/**`、`.github/**`）才触发编译与发布，只改文档 / CHANGELOG / 配置的推送不触发（`v*` 标签推送照常触发）；`main` 上版本号变化时自动打 `v<版本>` 标签并用 `CHANGELOG.md` 对应小节生成 Release 说明（只保留「新增 / 优化 / 修复」三类，自动去掉测试 / 文档说明）。
+- **发版流程**：更新 `docs/DESIGN.md` 正文为最新口径 → 在 `CHANGELOG.md` 顶部加 `## [v<版本>] - 日期`（用「新增 / 优化 / 修复」分类，不写测试小节）→ 需要时更新本 README → 改 `Cargo.toml` 版本号 → 提交推送 `main`。
 - **自测**：`cargo test --release`（单元测试，真实 ffmpeg 相关测试在缺少 `bin/ffmpeg.exe` 时自动跳过）；`scripts/mock_server.py` + `scripts/e2e_check.py` 可跑 67 项内核 / Web 接口断言；另有真窗口驱动脚本在仓库外 `.tools/`。
 
 目录与模块说明见 [`docs/DESIGN.md`](docs/DESIGN.md) §4：`config.rs`（TVBox 配置）/ `maccms.rs` / `tvbox.rs`（搜索与解析）/ `adfilter.rs`（m3u8 广告过滤）/ `proxy.rs`（播放代理）/ `dlna.rs`（DLNA 发现与控制）/ `castrelay.rs`（老设备投屏中继）/ `webview.rs` + `mpv.rs`（播放引擎）/ `gui/`（界面与状态机）/ `api.rs` + `web/`（`--web` 模式）。

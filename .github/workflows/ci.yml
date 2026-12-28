@@ -1,16 +1,19 @@
 name: CI/CD
 
-# 推送到任意分支 / PR / 手动触发时：
+# 推送到任意分支 / PR / 手动触发时（push 仅在改动涉及代码时触发，见下方 paths 过滤）：
 #   1. Windows x64（x86_64-pc-windows-gnu，与本地发布一致）构建 release 版；
 #   2. 跑全部单元测试（cargo test --release）；
-#   3. 打包 rustbox.exe + WebView2Loader.dll + 当前版本文档 → 上传 Artifact（保留 30 天，可从运行页面下载）。
+#   3. 打包运行必备文件 rustbox.exe + WebView2Loader.dll（不打包 README / docs / CHANGELOG / configs 等文档）
+#      → 上传 Artifact（保留 30 天，可从运行页面下载）。
 #
 # 推送到 main（或推送 v* 标签 / 手动在 main 上触发）且 Cargo.toml 的 version 还没发布过时，release job 会自动：
-#   - 从 CHANGELOG.md 取该版本的小节作为发布说明；
+#   - 从 CHANGELOG.md 取该版本的小节，经 .github/release_notes.py 过滤为「新增 / 优化 / 修复」三类（去掉测试 / 文档等说明）作为发布说明；
 #   - 创建 GitHub Release 并顺带打上标签 v<version>（指向本次构建的提交）；
 #   - 上传 zip 与 SHA256SUMS.txt。
 # 同一版本已发布过（Release 已存在）则只构建、不重复发版；版本号没改的普通提交不会再打标签。
-# 以后发新版：改 Cargo.toml 的 version + 更新 docs/DESIGN.md 正文（只留最新需求）+ 写 CHANGELOG.md 新小节 → 推送到 main 即可自动打标签发布。
+# 只改文档 / 配置 / 说明（README.md、CHANGELOG.md、docs/**、configs/** 等）的推送不会触发编译与发布；
+# v* 标签推送不受 paths 过滤影响，照常触发发版。
+# 以后发新版：改 Cargo.toml 的 version + 更新 docs/DESIGN.md 正文（只留最新需求）+ 写 CHANGELOG.md 新小节（用「新增 / 优化 / 修复」分类）→ 推送到 main 即可自动打标签发布。
 
 on:
   push:
@@ -18,6 +21,17 @@ on:
       - "**"
     tags:
       - "v*"
+    # 仅改动涉及代码（或构建 / 流水线自身）时才触发编译与发布；仅改文档 / CHANGELOG / 配置的推送不触发
+    # 注：paths 过滤只作用于分支推送，v* 标签推送照常触发
+    paths:
+      - "src/**"
+      - "web/**"
+      - "assets/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/**"
+      - ".github/**"
   pull_request:
   workflow_dispatch:
 
@@ -92,22 +106,15 @@ jobs:
           if (-not $loader) { throw '未找到 WebView2Loader.dll（x64）' }
           Copy-Item $loader.FullName $stage
 
-          # 文档只有一份最新口径：README.md / docs/DESIGN.md（不再按版本号找历史副本），CHANGELOG.md 记录改动过程
-          Copy-Item README.md $stage
-          if (Test-Path docs/DESIGN.md) {
-            New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
-            Copy-Item docs/DESIGN.md (Join-Path $stage 'docs')
-          }
-          if (Test-Path CHANGELOG.md) { Copy-Item CHANGELOG.md $stage }
-          if (Test-Path configs/demo.json) {
-            New-Item -ItemType Directory -Force -Path (Join-Path $stage 'configs') | Out-Null
-            Copy-Item configs/demo.json (Join-Path $stage 'configs')
-          }
-
+          # 发布包只保留运行必备文件：rustbox.exe + WebView2Loader.dll。
+          # README.md / docs/DESIGN.md / CHANGELOG.md / configs 等文档与示例不随包分发（在仓库 / GitHub 页面查看）。
           $zip = "dist/$name.zip"
           if (Test-Path $zip) { Remove-Item -Force $zip }
           Compress-Archive -Path $stage -DestinationPath $zip
-          Write-Host "已生成 $zip（$((Get-Item $zip).Length) 字节）"
+          $entries = Get-ChildItem $stage -Recurse -File | ForEach-Object { $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1) }
+          Write-Host "已生成 $zip（$((Get-Item $zip).Length) 字节），包含：$($entries -join ', ')"
+          $unexpected = $entries | Where-Object { $_ -notin @('rustbox.exe', 'WebView2Loader.dll') }
+          if ($unexpected) { throw "发布包含非运行必备文件：$($unexpected -join ', ')" }
 
       - name: 校验产物版本
         shell: pwsh
