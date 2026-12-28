@@ -19,6 +19,15 @@ use crate::webview::{Engine, EnginePref};
 pub enum PlayerKind {
     Vod,
     Live,
+    /// 本地视频（v0.3.53）：本机文件，无剧集 / 无解析，进度记忆 / 投屏 / 小窗与点播一致
+    Local,
+}
+
+impl PlayerKind {
+    /// 是否是「可续播 / 可拖动进度」的按需视频（点播 + 本地视频）
+    pub fn is_vod(self) -> bool {
+        matches!(self, PlayerKind::Vod | PlayerKind::Local)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -365,19 +374,43 @@ fn ensure_webview(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+/// 本地视频（v0.3.53）：WebView2（Chromium）能直接播放的本地容器扩展名。
+/// 其余常见本地格式（mkv / avi / ts / rmvb …）在 mpv 可用时自动改用 mpv 引擎。
+pub(crate) fn local_prefers_mpv(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "webm")
+}
+
 /// 起播一个片源（v0.3.22）：按引擎偏好选择 WebView2 或 MPV。
 /// 偏好「自动」时系统装了 WebView2 Runtime 就用 WebView2，否则回退 MPV（libmpv-2.dll）。
 fn load_media(app: &mut App, url: &str, ua: &str, referer: &str) -> Result<(), String> {
     let pref = EnginePref::parse(&app.native.engine);
     let wv_ok = crate::webview::webview2_installed();
     let mpv_ok = Mpv::find_dll().is_some();
-    let engine = crate::webview::resolve_engine(pref, wv_ok, mpv_ok)?;
+    let mut engine = crate::webview::resolve_engine(pref, wv_ok, mpv_ok)?;
+    let is_remote = url.starts_with("http://") || url.starts_with("https://");
+    // 本地视频（v0.3.53）：WebView2 播不了的容器（mkv / avi / ts …）自动改用 mpv（若可用）
+    if !is_remote && engine == Engine::WebView2 && mpv_ok && local_prefers_mpv(url) {
+        engine = Engine::Mpv;
+    }
     let vol = app.player.as_ref().map(|p| p.volume).unwrap_or(100.0);
     match engine {
         Engine::WebView2 => {
             ensure_webview(app)?;
+            // 本地视频（v0.3.53）：登记文件令牌，经本机文件服务 http://127.0.0.1:<端口>/local/<令牌> 播放
+            let load_url = if is_remote {
+                url.to_string()
+            } else {
+                let token = crate::server::local_register(&app.state, std::path::Path::new(url));
+                let port = crate::webview::ensure_local_server(&app.rt, app.state.clone())?;
+                format!("http://127.0.0.1:{}/local/{}", port, token)
+            };
             if let Some(w) = app.webview.as_mut() {
-                w.load(url, ua, referer, vol);
+                w.load(&load_url, ua, referer, vol);
             }
             app.engine_active = Some(Engine::WebView2);
         }
@@ -590,6 +623,76 @@ pub fn play_live(app: &mut App, g: usize, c: usize) {
     start_current(app);
 }
 
+/// 播放本机视频文件（v0.3.53）：「本地」页点击条目即调用，复用同一播放器
+/// （进度记忆 / 投屏 / 小窗 / 全屏 / 视频信息卡片）。
+pub fn play_local(app: &mut App, path: &str) {
+    let p = std::path::Path::new(path);
+    let ok = std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false);
+    if !ok {
+        app.toast("视频文件不存在或无法读取");
+        return;
+    }
+    let name = crate::local::file_name_of(p);
+    let key = crate::local::resume_key(path);
+    let volume = app.native.volume;
+    app.player = Some(PlayerState {
+        kind: PlayerKind::Local,
+        title: name,
+        site_key: String::new(),
+        site_name: String::new(),
+        poster: String::new(),
+        detail_id: String::new(),
+        sources: Vec::new(),
+        src_idx: 0,
+        ep_idx: 0,
+        parse_force: None,
+        raw_url: path.to_string(),
+        resolved: path.to_string(),
+        via: "本地".to_string(),
+        seq: 0,
+        live_group: 0,
+        live_ch: 0,
+        live_channels: Vec::new(),
+        ua: String::new(),
+        referer: String::new(),
+        status: PlayStatus::Starting,
+        err: String::new(),
+        tried: Vec::new(),
+        time: 0.0,
+        dur: 0.0,
+        buf_end: 0.0,
+        speed: RateTracker::default(),
+        paused: false,
+        mini: false,
+        btn_focus: false,
+        btn_idx: 0,
+        volume,
+        started: Instant::now(),
+        ep_pinned: false,
+        ep_hover_until: None,
+        ep_hover_off: false,
+        ep_reveal: false,
+        ep_scroll: 0.0,
+        ep_cursor: 0,
+        ep_kbd: false,
+        skip_intro_done: false,
+        skip_outro_done: false,
+        resume_key: Some(key),
+        resume_to: None,
+        progress_saved_at: Instant::now(),
+        info: MediaInfo::default(),
+        info_probed: false,
+        info_at: None,
+        info_hover_until: None,
+        video_click_down: true, // 初始视为已按下：进入播放器的那一下点击不切暂停
+        more_open: false,
+        more_hover_until: None,
+        more_hover_off: false,
+        more_idx: 0,
+    });
+    start_current(app);
+}
+
 // ───────────────────────────── 播放进度记忆（v0.3.14） ─────────────────────────────
 
 /// 一次进度记录的判定（纯函数，便于单测）：由当前播放位置与总时长决定 记下 / 清除 / 不动。
@@ -634,7 +737,7 @@ fn clear_resume_entry(app: &mut App, key: &str) -> bool {
 pub(crate) fn save_progress(app: &mut App, completed: bool, notify: bool) -> Option<f64> {
     let (key, pos, dur, allowed) = {
         let p = app.player.as_ref()?;
-        if p.kind != PlayerKind::Vod {
+        if !p.kind.is_vod() {
             return None;
         }
         let key = p.resume_key.clone()?;
@@ -710,6 +813,10 @@ pub fn start_current(app: &mut App) {
             ua: String,
             referer: String,
         },
+        /// 本地视频（v0.3.53）：直接加载本机文件
+        Local {
+            path: String,
+        },
         None,
     }
     let job = {
@@ -718,6 +825,7 @@ pub fn start_current(app: &mut App) {
         save_progress(app, false, false);
         let resume_key = app.player.as_ref().and_then(|p| match p.kind {
             PlayerKind::Vod => super::resume_key_for(&p.site_key, &p.detail_id, p.ep_idx),
+            PlayerKind::Local => p.resume_key.clone(),
             PlayerKind::Live => None,
         });
         let resume_to = resume_key.as_ref().and_then(|k| {
@@ -779,6 +887,13 @@ pub fn start_current(app: &mut App) {
                     force,
                 }
             }
+            PlayerKind::Local => {
+                // 本地视频：路径保存在 raw_url（resolved 上面已清空，这里重新填回）
+                let path = p.raw_url.clone();
+                p.resolved = path.clone();
+                p.status = PlayStatus::Starting;
+                Job::Local { path }
+            }
         }
     };
 
@@ -828,6 +943,31 @@ pub fn start_current(app: &mut App) {
                 let out = crate::parse::resolve(&http, &url, &parses, force).await;
                 let _ = tx.send(Msg::Resolved { seq, out });
             });
+        }
+        Job::Local { path } => {
+            if path.trim().is_empty() {
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Failed;
+                    p.err = "本地视频路径为空".to_string();
+                }
+                return;
+            }
+            if app.cast.active.is_some() {
+                // 正在投屏：本地文件交给投屏（普通模式转成局域网文件地址 / 兼容模式走中继），本机不再加载
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Playing;
+                    p.time = 0.0;
+                    p.dur = 0.0;
+                    p.buf_end = 0.0;
+                }
+                let title = app.player.as_ref().map(|p| p.title.clone()).unwrap_or_default();
+                app.cast_play_remote(&path, &title);
+            } else if let Err(e) = load_media(app, &path, "", "") {
+                if let Some(p) = app.player.as_mut() {
+                    p.status = PlayStatus::Failed;
+                    p.err = e;
+                }
+            }
         }
     }
 
@@ -906,7 +1046,7 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
                     p.status = PlayStatus::Playing;
                 }
                 // 文件加载完成：切到上次退出时的播放位置（v0.3.14），只执行一次
-                if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
+                if p.kind.is_vod() && matches!(p.status, PlayStatus::Playing) {
                     if let Some(sec) = p.resume_to.take() {
                         p.time = sec;
                         resume = Some(sec);
@@ -959,7 +1099,7 @@ pub fn on_mpv_event(app: &mut App, ev: MpvEvent) {
                     } else {
                         format!("播放失败：{}", error_text)
                     };
-                } else if reason == REASON_EOF && p.kind == PlayerKind::Vod {
+                } else if reason == REASON_EOF && p.kind.is_vod() {
                     let n = p
                         .sources
                         .get(p.src_idx)
@@ -1008,7 +1148,7 @@ pub fn on_webview_msg(app: &mut App, raw: &str) {
                 if matches!(p.status, PlayStatus::Starting) {
                     p.status = PlayStatus::Playing;
                 }
-                if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
+                if p.kind.is_vod() && matches!(p.status, PlayStatus::Playing) {
                     if let Some(sec) = p.resume_to.take() {
                         p.time = sec;
                         resume = Some(sec);
@@ -1092,7 +1232,7 @@ pub fn on_webview_msg(app: &mut App, raw: &str) {
         "ended" => {
             let auto_next = {
                 let Some(p) = app.player.as_mut() else { return };
-                if p.kind != PlayerKind::Vod || !matches!(p.status, PlayStatus::Playing) {
+                if !p.kind.is_vod() || !matches!(p.status, PlayStatus::Playing) {
                     return;
                 }
                 p.sources
@@ -1237,7 +1377,7 @@ fn seek_rel(app: &mut App, delta: f64) {
     if app.cast.active.is_some() {
         if app.cast.compat && app.cast.relay.is_some() {
             let target = match app.player.as_ref() {
-                Some(p) if p.kind == PlayerKind::Vod && p.dur > 0.0 => (p.time + delta).clamp(0.0, (p.dur - 0.3).max(0.0)),
+                Some(p) if p.kind.is_vod() && p.dur > 0.0 => (p.time + delta).clamp(0.0, (p.dur - 0.3).max(0.0)),
                 _ => return,
             };
             cast_seek_to(app, target);
@@ -1247,7 +1387,7 @@ fn seek_rel(app: &mut App, delta: f64) {
         return;
     }
     if let Some(p) = app.player.as_ref() {
-        if p.kind != PlayerKind::Vod {
+        if !p.kind.is_vod() {
             return;
         }
         if p.dur <= 0.0 && delta > 0.0 {
@@ -1303,7 +1443,7 @@ fn local_seek(app: &mut App, sec: f64) {
 fn seek_abs(app: &mut App, sec: f64) {
     let target = {
         let Some(p) = app.player.as_mut() else { return };
-        if p.kind != PlayerKind::Vod || p.dur <= 0.0 || !matches!(p.status, PlayStatus::Playing) {
+        if !p.kind.is_vod() || p.dur <= 0.0 || !matches!(p.status, PlayStatus::Playing) {
             return;
         }
         let t = sec.clamp(0.0, (p.dur - 0.3).max(0.0));
@@ -1934,7 +2074,7 @@ pub fn poll_player(app: &mut App) {
         }
     }
     if let Some(p) = app.player.as_mut() {
-        if p.kind == PlayerKind::Vod && matches!(p.status, PlayStatus::Playing) {
+        if p.kind.is_vod() && matches!(p.status, PlayStatus::Playing) {
             // 信息面板：刚起播 / 每秒半刷新一次（编码等属性在 FileLoaded 后才陆续就绪；仅 MPV 引擎需要）
             if mpv.is_some()
                 && !casting
@@ -2457,6 +2597,13 @@ fn btn_list(
             (PlayerBtn::PrevCh, "上一频道".to_string(), false),
             (PlayerBtn::PlayPause, String::new(), true),
             (PlayerBtn::NextCh, "下一频道".to_string(), false),
+            (PlayerBtn::Mini, "小窗".to_string(), false),
+            (PlayerBtn::Fullscreen, "全屏".to_string(), false),
+            (PlayerBtn::Cast, "投屏".to_string(), false),
+        ],
+        // 本地视频（v0.3.53）：播放/暂停、小窗、全屏、投屏（没有选集与「更多」）
+        PlayerKind::Local => vec![
+            (PlayerBtn::PlayPause, String::new(), true),
             (PlayerBtn::Mini, "小窗".to_string(), false),
             (PlayerBtn::Fullscreen, "全屏".to_string(), false),
             (PlayerBtn::Cast, "投屏".to_string(), false),
@@ -3119,6 +3266,8 @@ pub(crate) struct SourceCtx<'a> {
     pub cast_name: Option<&'a str>,
     pub live_ch: usize,
     pub live_total: usize,
+    /// 本地视频（v0.3.53）：文件大小（字节；0 = 未知 / 非本地）
+    pub local_size: u64,
 }
 
 pub(crate) fn info_source_rows(kind: PlayerKind, s: &SourceCtx) -> Vec<(&'static str, String)> {
@@ -3148,6 +3297,15 @@ pub(crate) fn info_source_rows(kind: PlayerKind, s: &SourceCtx) -> Vec<(&'static
             if s.live_total > 0 {
                 rows.push(("来源", "频道列表来自当前直播源".to_string()));
             }
+        }
+        PlayerKind::Local => {
+            let sz = crate::local::fmt_size(s.local_size);
+            let src = if sz.is_empty() {
+                "本地文件".to_string()
+            } else {
+                format!("本地文件 · {}", sz)
+            };
+            rows.push(("来源", src));
         }
     }
     if let Some(cn) = s.cast_name {
@@ -4739,6 +4897,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         resolved: String,
         raw_url: String,
         info: MediaInfo,
+        /// 本地视频（v0.3.53）：文件大小（字节；非本地为 0）
+        local_size: u64,
     }
     let snap = {
         let Some(p) = app.player.as_ref() else { return (None, None) };
@@ -4827,6 +4987,11 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
             resolved: p.resolved.clone(),
             raw_url: p.raw_url.clone(),
             info: p.info.clone(),
+            local_size: if p.kind == PlayerKind::Local {
+                std::fs::metadata(&p.raw_url).map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            },
         }
     };
 
@@ -4855,6 +5020,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                 cast_name: snap.cast_name.as_deref(),
                 live_ch: snap.live_ch,
                 live_total: snap.live_total,
+                local_size: snap.local_size,
             },
         );
         let mut v = src;
@@ -5331,7 +5497,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
 
                 // 进度条（可点击 / 拖动跳转） + 时间（v0.3.23：移到控制条上方——按钮行之上）
                 let dur = snap.dur.max(0.0);
-                let can_seek = snap.kind == PlayerKind::Vod
+                let can_seek = snap.kind.is_vod()
                     && dur > 0.0
                     && matches!(snap.status, PlayStatus::Playing)
                     && (!snap.casting || snap.cast_seekable);
@@ -5437,7 +5603,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                     }
                 }
                 let preview_frac = drag_frac.or(hover_frac);
-                let tlabel = if snap.kind == PlayerKind::Vod && dur > 0.0 {
+                let tlabel = if snap.kind.is_vod() && dur > 0.0 {
                     let t = preview_frac.map(|f| f as f64 * dur).unwrap_or(snap.time);
                     format!("{} / {}", fmt_time(t), fmt_time(dur))
                 } else if snap.kind == PlayerKind::Live {
@@ -5623,8 +5789,10 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
                         }
                         let hint = if snap.kind == PlayerKind::Vod {
                             "按 ↑ 选中按钮：换解析 / 换线路 重试，Esc 退出"
-                        } else {
+                        } else if snap.kind == PlayerKind::Live {
                             "按 ↑ 选中 [上一频道] / [下一频道] 或 Esc 退出"
+                        } else {
+                            "按 Esc 退出"
                         };
                         p.text(
                             Pos2::new(cx, card.bottom() - 26.0),
@@ -7030,6 +7198,7 @@ mod tests {
             cast_name: Some("客厅电视"),
             live_ch: 0,
             live_total: 0,
+            local_size: 0,
         };
         let rows = info_source_rows(PlayerKind::Vod, &full);
         let labels: Vec<&str> = rows.iter().map(|r| r.0).collect();
@@ -7051,6 +7220,7 @@ mod tests {
             cast_name: None,
             live_ch: 0,
             live_total: 0,
+            local_size: 0,
         };
         let rows = info_source_rows(PlayerKind::Vod, &bare);
         assert_eq!(rows.len(), 1);
@@ -8372,5 +8542,58 @@ mod tests {
         assert!(CAST_HINT_NORMAL.contains("断开后本机接着播"));
         assert!(CAST_HINT_NORMAL.contains("「投屏中」") && CAST_HINT_NORMAL.contains("切换设备"));
         assert!(!CAST_HINT_NORMAL.contains("或断开"));
+    }
+
+    #[test]
+    fn local_kind_reuses_vod_progress_with_four_buttons_and_source_size() {
+        // v0.3.53：本地视频走点播那套进度 / 续播 / 拖动逻辑，但按钮没有「更多」与选集
+        assert!(PlayerKind::Vod.is_vod());
+        assert!(PlayerKind::Local.is_vod());
+        assert!(!PlayerKind::Live.is_vod());
+        let btns: Vec<PlayerBtn> = btn_list(PlayerKind::Local, 0, 0, 0)
+            .into_iter()
+            .map(|b| b.0)
+            .collect();
+        assert_eq!(
+            btns,
+            vec![
+                PlayerBtn::PlayPause,
+                PlayerBtn::Mini,
+                PlayerBtn::Fullscreen,
+                PlayerBtn::Cast
+            ]
+        );
+        // 信息卡「来源」行：本地文件 · 大小；大小未知（0）只写「本地文件」
+        let base = SourceCtx {
+            ep_idx: 0,
+            ep_total: 0,
+            ep_name: "",
+            site_name: "",
+            via: "",
+            parse_no: None,
+            cast_name: None,
+            live_ch: 0,
+            live_total: 0,
+            local_size: 5 * 1024 * 1024,
+        };
+        let rows = info_source_rows(PlayerKind::Local, &base);
+        assert_eq!(rows, vec![("来源", "本地文件 · 5.0 MB".to_string())]);
+        let rows = info_source_rows(PlayerKind::Local, &SourceCtx { local_size: 0, ..base });
+        assert_eq!(rows, vec![("来源", "本地文件".to_string())]);
+    }
+
+    #[test]
+    fn local_containers_pick_mpv_only_for_non_webview_formats() {
+        // WebView2（Chromium）能播的容器：留在 WebView2
+        assert!(!local_prefers_mpv("D:\\v\\a.mp4"));
+        assert!(!local_prefers_mpv("D:\\v\\A.M4V"));
+        assert!(!local_prefers_mpv("D:\\v\\b.mov"));
+        assert!(!local_prefers_mpv("D:\\v\\c.webm"));
+        // WebView2 播不了的常见本地容器：交给 mpv
+        assert!(local_prefers_mpv("D:\\v\\d.mkv"));
+        assert!(local_prefers_mpv("D:\\v\\e.avi"));
+        assert!(local_prefers_mpv("D:\\v\\f.ts"));
+        assert!(local_prefers_mpv("D:\\v\\g.rmvb"));
+        assert!(local_prefers_mpv("D:\\v\\noext"));
     }
 }

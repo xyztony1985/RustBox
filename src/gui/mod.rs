@@ -38,6 +38,8 @@ pub const ID_TOP_SEARCH: &str = "rb_top_search";
 pub const ID_SITE_FILTER: &str = "rb_site_filter";
 /// 设置页配置输入框的 egui 控件 id
 pub const ID_SETTINGS_INPUT: &str = "rb_settings_input";
+/// 本地页搜索框的 egui 控件 id（v0.3.53）
+pub const ID_LOCAL_SEARCH: &str = "rb_local_search";
 /// 最多保存 / 列表展示的配置源数量
 pub const SOURCES_CAP: usize = 12;
 
@@ -110,6 +112,47 @@ pub(crate) fn remember_source(saved: &mut Vec<ConfigSource>, src: ConfigSource) 
     *saved != before
 }
 
+/// 本地页（v0.3.53）：「全部视频」条目汇总——各文件夹扫描结果依次拼上，再补上未分组里未出现过的文件
+/// （按路径忽略大小写去重）；已出现在文件夹里的文件在「全部视频」中按只读条目展示（`ungrouped = false`）。
+pub(crate) fn local_all_entries(
+    scans: &[Vec<crate::local::LocalFile>],
+    ungrouped: &[crate::local::LocalFile],
+) -> Vec<crate::local::Entry> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<crate::local::Entry> = Vec::new();
+    let add = |f: &crate::local::LocalFile, ung: bool, seen: &mut Vec<String>, out: &mut Vec<crate::local::Entry>| {
+        let key = f
+            .path
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase();
+        if seen.iter().any(|s| s == &key) {
+            return;
+        }
+        seen.push(key);
+        out.push(crate::local::Entry::from_file(f, ung));
+    };
+    for scan in scans {
+        for f in scan {
+            add(f, false, &mut seen, &mut out);
+        }
+    }
+    for f in ungrouped {
+        add(f, true, &mut seen, &mut out);
+    }
+    out
+}
+
+/// 单个文件夹扫描结果 → 本地页条目（只读，不可单独移出）
+pub(crate) fn local_folder_entries(scan: &[crate::local::LocalFile]) -> Vec<crate::local::Entry> {
+    scan.iter().map(|f| crate::local::Entry::from_file(f, false)).collect()
+}
+
+/// 「未分组」文件 → 本地页条目（可单独 × 移出）
+pub(crate) fn local_ungrouped_entries(list: &[crate::local::LocalFile]) -> Vec<crate::local::Entry> {
+    list.iter().map(|f| crate::local::Entry::from_file(f, true)).collect()
+}
+
 /// 测速并发度与单站超时（350 站实测：并发 10 / 6s 全量约 90s，并发 28 / 5s 约 20~30s）
 const PROBE_CONCURRENCY: usize = 28;
 const PROBE_TIMEOUT_SECS: u64 = 5;
@@ -126,8 +169,47 @@ pub enum Route {
     Detail,
     Search,
     Live,
+    /// 本地视频（v0.3.53）
+    Local,
     Fav,
     Settings,
+}
+
+/// 本地页左侧分组（v0.3.53）
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum LocalGroup {
+    /// 全部视频（未分组 + 所有已添加文件夹，按路径去重）
+    #[default]
+    All,
+    /// 某个已添加的文件夹（`native.local_folders` 下标）
+    Folder(usize),
+    /// 未分组（单独打开 / 拖入的文件）
+    Ungrouped,
+}
+
+/// 本地页状态（v0.3.53）
+pub struct LocalState {
+    pub group: LocalGroup,
+    /// 搜索框（输入即过滤）
+    pub query: String,
+    /// 当前分组下（未搜索）的全部条目
+    pub base: Vec<crate::local::Entry>,
+    /// 搜索过滤后的条目（界面展示 + 点击播放的下标）
+    pub shown: Vec<crate::local::Entry>,
+    /// 已添加文件夹的扫描结果缓存（与 `native.local_folders` 一一对应）
+    pub scans: Vec<Vec<crate::local::LocalFile>>,
+}
+
+impl Default for LocalState {
+    fn default() -> Self {
+        Self {
+            group: LocalGroup::All,
+            query: String::new(),
+            base: Vec::new(),
+            shown: Vec::new(),
+            scans: Vec::new(),
+        }
+    }
 }
 
 /// 页面加载状态
@@ -550,6 +632,13 @@ pub(crate) fn player_window_title(
                 format!("{} - RustBox", name)
             }
         }
+        player::PlayerKind::Local => {
+            if name.is_empty() {
+                "本地播放 - RustBox".to_string()
+            } else {
+                format!("{} - RustBox", name)
+            }
+        }
     }
 }
 
@@ -563,6 +652,7 @@ pub(crate) fn route_window_title(route: &Route, detail_name: Option<&str>) -> St
         },
         Route::Search => "搜索 - RustBox".to_string(),
         Route::Live => "直播 - RustBox".to_string(),
+        Route::Local => "本地 - RustBox".to_string(),
         Route::Fav => "收藏 - RustBox".to_string(),
         Route::Settings => "设置 - RustBox".to_string(),
     }
@@ -704,6 +794,12 @@ pub struct NativeData {
     /// 默认开（旧 native.json 没有该字段时按开处理），在播放界面「更多」菜单里切换
     #[serde(default = "default_true")]
     pub ad_filter: bool,
+    /// 本地视频未分组文件（v0.3.53）：单独打开 / 拖入的文件，最新在前（`local::push_ungrouped`）
+    #[serde(default)]
+    pub local_files: Vec<crate::local::LocalFile>,
+    /// 本地视频已添加的文件夹（v0.3.53）
+    #[serde(default)]
+    pub local_folders: Vec<crate::local::LocalFolder>,
 }
 
 /// 某一集的播放进度（v0.3.14）：退出播放时记下，下次播放同一集回到该位置。
@@ -740,6 +836,8 @@ impl Default for NativeData {
             cast_precache_secs: crate::castrelay::PRECACHE_DEFAULT_SECS,
             component_mirror: String::new(),
             ad_filter: true,
+            local_files: Vec::new(),
+            local_folders: Vec::new(),
         }
     }
 }
@@ -822,6 +920,8 @@ pub struct App {
     pub detail: Option<DetailState>,
     pub search: SearchState,
     pub live: LiveState,
+    /// 本地视频页状态（v0.3.53）
+    pub local: LocalState,
 
     pub native: NativeData,
     pub native_path: PathBuf,
@@ -1012,6 +1112,7 @@ impl App {
                 group_idx: 0,
                 load: Load::Idle,
             },
+            local: LocalState::default(),
             native,
             native_path,
             settings_input: String::new(),
@@ -1082,6 +1183,11 @@ impl App {
             ),
             Route::Fav => format!("fav:{}", self.native.favs.len()),
             Route::Settings => "settings".to_string(),
+            Route::Local => match &self.local.group {
+                LocalGroup::All => "local:all".to_string(),
+                LocalGroup::Folder(i) => format!("local:f{}", i),
+                LocalGroup::Ungrouped => "local:un".to_string(),
+            },
         }
     }
 
@@ -1117,8 +1223,56 @@ impl App {
                     self.load_live();
                 }
             }
+            Route::Local => {
+                // 进入本地页：按磁盘现状重新扫描已添加的文件夹，刷新计数与列表
+                self.local_fix_group();
+                self.local_rescan();
+            }
             _ => {}
         }
+    }
+
+    // ───────────── 本地视频（v0.3.53） ─────────────
+
+    /// 分组下标越界（文件夹被移除）时退回「全部视频」。
+    pub(crate) fn local_fix_group(&mut self) {
+        if let LocalGroup::Folder(i) = self.local.group {
+            if i >= self.native.local_folders.len() {
+                self.local.group = LocalGroup::All;
+            }
+        }
+    }
+
+    /// 重新扫描所有已添加的本地文件夹并重建当前分组列表。
+    pub(crate) fn local_rescan(&mut self) {
+        self.local.scans = self
+            .native
+            .local_folders
+            .iter()
+            .map(|f| crate::local::scan_folder(std::path::Path::new(&f.path)))
+            .collect();
+        self.local_rebuild();
+    }
+
+    /// 按当前分组与搜索词重建本地列表（不重新扫描磁盘）。
+    pub(crate) fn local_rebuild(&mut self) {
+        let base: Vec<crate::local::Entry> = match &self.local.group {
+            LocalGroup::All => local_all_entries(&self.local.scans, &self.native.local_files),
+            LocalGroup::Folder(i) => self
+                .local
+                .scans
+                .get(*i)
+                .map(|s| local_folder_entries(s))
+                .unwrap_or_default(),
+            LocalGroup::Ungrouped => local_ungrouped_entries(&self.native.local_files),
+        };
+        self.local.shown = crate::local::filter_entries(&base, &self.local.query);
+        self.local.base = base;
+    }
+
+    /// 打开文件 / 文件夹对话框的默认起始目录：第一个已添加的文件夹，否则 None（系统默认）。
+    fn local_pick_dir(&self) -> Option<String> {
+        self.native.local_folders.first().map(|f| f.path.clone())
     }
 
     fn go_back(&mut self) {
@@ -2653,6 +2807,19 @@ impl App {
         ms.max(0)
     }
 
+    /// 本地视频（v0.3.53）投屏下发给设备的地址：兼容模式 = 本地文件路径（本机 ffmpeg 中继直接读文件）；
+    /// 普通模式 = 局域网文件服务地址 `http://<本机IP>:<端口>/local/<令牌>`（电视直接拉流）。
+    fn local_cast_url(&self, path: &str, dev: &CastDevice) -> Result<String, String> {
+        if self.cast.compat {
+            return Ok(path.to_string());
+        }
+        let token = crate::server::local_register(&self.state, std::path::Path::new(path));
+        let port = crate::webview::ensure_lan_server(&self.rt, self.state.clone())?;
+        let ip = crate::castrelay::pick_local_ip(&dev.addr)
+            .ok_or_else(|| "找不到本机局域网地址，请检查网络连接".to_string())?;
+        Ok(format!("http://{}:{}/local/{}", ip, port, token))
+    }
+
     /// 连接到所选设备并播放当前片源。
     /// v0.3.6：调用即返回（不阻塞界面）——先进入 `busy`（被点的那一行立刻显示「连接中…」），
     /// 老设备兼容模式把耗时的 `ffmpeg -i` 探测 / 中继启动交给后台线程，就绪后再预热并下发播放。
@@ -2664,6 +2831,7 @@ impl App {
         // 先记下本机进度：普通投屏中途断开 / 投屏失败时本机还能接着原位置播
         player::save_progress_quiet(self);
         let Some(p) = self.player.as_ref() else { return };
+        let is_local = p.kind == player::PlayerKind::Local;
         let url = p.resolved.clone();
         if url.is_empty() {
             self.toast("片源地址尚未解析完成，请稍候再投屏");
@@ -2674,7 +2842,7 @@ impl App {
         let (start_ms, intro_skipped) = if p.kind == player::PlayerKind::Vod && self.cast.compat {
             // 老设备兼容投屏：从当前进度接着转；若还在片头内且本片设了片头偏移，直接从片头之后起转（v0.3.17）
             player::cast_start_plan(self)
-        } else if p.kind == player::PlayerKind::Vod {
+        } else if p.kind.is_vod() {
             (Self::cast_start_ms(p.time, p.dur), None)
         } else {
             (0, None)
@@ -2698,9 +2866,22 @@ impl App {
             self.spawn_cast_relay(dev, title, url, ua, referer, start_ms);
             return;
         }
-        // 普通投屏：无需探测，直接下发（不阻塞）
+        // 普通投屏：无需探测，直接下发（不阻塞）；本地视频改用局域网文件地址
+        let target = if is_local {
+            match self.local_cast_url(&url, &dev) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.cast.busy = false;
+                    self.cast.err = e.clone();
+                    self.toast(format!("投屏失败：{}", e));
+                    return;
+                }
+            }
+        } else {
+            url
+        };
         self.reset_cast_session();
-        self.spawn_cast_play(dev, url, title, "cast-play");
+        self.spawn_cast_play(dev, target, title, "cast-play");
     }
 
     /// 老设备兼容投屏中电视大致播到的位置（秒，v0.3.14）：
@@ -2774,7 +2955,17 @@ impl App {
         self.cast.resume_since = None;
         self.cast.resume_at = None;
         self.cast.resume_failed = false;
-        let (start_ms, intro_skipped) = if self.cast.compat {
+        let is_local = self
+            .player
+            .as_ref()
+            .map(|p| p.kind == player::PlayerKind::Local)
+            .unwrap_or(false);
+        let (start_ms, intro_skipped) = if is_local && self.cast.compat {
+            self.player
+                .as_ref()
+                .map(|p| (Self::cast_start_ms(p.time, p.dur), None))
+                .unwrap_or((0, None))
+        } else if self.cast.compat {
             player::cast_start_plan(self)
         } else {
             (0, None)
@@ -2794,6 +2985,24 @@ impl App {
         if url.trim().is_empty() {
             return false;
         }
+        // 本地视频（v0.3.53）：兼容模式中继读本地文件；普通模式换成局域网文件地址
+        let is_local = self
+            .player
+            .as_ref()
+            .map(|p| p.kind == player::PlayerKind::Local)
+            .unwrap_or(false);
+        let target = if is_local {
+            match self.local_cast_url(url, &dev) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.toast(format!("投屏失败：{}", e));
+                    return false;
+                }
+            }
+        } else {
+            url.to_string()
+        };
+        let url = target.as_str();
         let (ua, referer) = self
             .player
             .as_ref()
@@ -3700,6 +3909,117 @@ impl App {
                     self.toast("已清空观看历史");
                 }
             }
+            Act::LocalGroup(g) => {
+                self.local.group = g;
+                self.local_fix_group();
+                self.local_rebuild();
+                ctx.request_repaint();
+            }
+            Act::LocalPlay(i) => {
+                let path = self.local.shown.get(i).map(|e| e.path.clone());
+                if let Some(path) = path {
+                    if std::path::Path::new(&path).is_file() {
+                        if self.player.is_some() {
+                            player::close_player(self, ctx);
+                        }
+                        player::play_local(self, &path);
+                    } else {
+                        // 文件已被移动 / 删除：提示并重新扫描，避免列表里留着失效条目
+                        self.toast("视频文件不存在或已被移动，已刷新列表");
+                        self.native.local_files.retain(|f| !crate::local::same_path(&f.path, &path));
+                        self.save_native();
+                        self.local_rescan();
+                    }
+                }
+            }
+            Act::LocalOpenFiles => {
+                let init = self.local_pick_dir();
+                let picked = crate::win::pick_video_files(self.main_hwnd, init.as_deref());
+                if !picked.is_empty() {
+                    let mut added = 0usize;
+                    let mut skipped = 0usize;
+                    for p in picked {
+                        match crate::local::file_entry(&p) {
+                            Some(f) => {
+                                if crate::local::push_ungrouped(&mut self.native.local_files, f) {
+                                    added += 1;
+                                } else {
+                                    skipped += 1;
+                                }
+                            }
+                            None => skipped += 1,
+                        }
+                    }
+                    if added > 0 {
+                        self.save_native();
+                        self.local.group = LocalGroup::Ungrouped;
+                        self.local.query.clear();
+                        self.local_rebuild();
+                        self.toast(format!("已添加 {} 个本地视频", added));
+                    } else if skipped > 0 {
+                        self.toast("所选文件已在列表中，或无法读取");
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Act::LocalOpenFolder => {
+                if let Some(dir) = crate::win::pick_folder(self.main_hwnd, "选择本地视频文件夹") {
+                    let existing = self
+                        .native
+                        .local_folders
+                        .iter()
+                        .position(|x| crate::local::same_path(&x.path, &dir));
+                    if let Some(i) = existing {
+                        self.local.group = LocalGroup::Folder(i);
+                        self.local.query.clear();
+                        self.local_rescan();
+                        self.toast("该文件夹已在列表中");
+                    } else if crate::local::push_folder(&mut self.native.local_folders, &dir) {
+                        self.save_native();
+                        let idx = self.native.local_folders.len() - 1;
+                        let name = self.native.local_folders[idx].name.clone();
+                        self.local.group = LocalGroup::Folder(idx);
+                        self.local.query.clear();
+                        self.local_rescan();
+                        let n = self.local.scans.get(idx).map(|s| s.len()).unwrap_or(0);
+                        if n == 0 {
+                            self.toast(format!("已添加文件夹「{}」，其中没有找到视频文件", name));
+                        } else {
+                            self.toast(format!("已添加文件夹「{}」，找到 {} 个视频", name, n));
+                        }
+                    } else {
+                        self.toast(format!("最多添加 {} 个文件夹", crate::local::LOCAL_FOLDERS_CAP));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Act::LocalRemove(i) => {
+                let info = self
+                    .local
+                    .shown
+                    .get(i)
+                    .map(|e| (e.path.clone(), e.ungrouped));
+                if let Some((path, true)) = info {
+                    let before = self.native.local_files.len();
+                    self.native
+                        .local_files
+                        .retain(|f| !crate::local::same_path(&f.path, &path));
+                    if self.native.local_files.len() != before {
+                        self.save_native();
+                        self.local_rebuild();
+                        self.toast("已移出列表（不会删除硬盘上的文件）");
+                    }
+                }
+            }
+            Act::LocalClearSearch => {
+                self.local.query.clear();
+                self.local_rebuild();
+                ctx.request_repaint();
+            }
+            Act::FocusLocalSearch => {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(ID_LOCAL_SEARCH)));
+                ctx.request_repaint();
+            }
             Act::LiveSource(i) => {
                 let n = self.state.config().lives.len();
                 if i < n && i != self.live.source_idx {
@@ -3806,6 +4126,10 @@ impl App {
             Route::Detail => self.load_detail(),
             Route::Search => self.run_search(),
             Route::Live => self.load_live(),
+            Route::Local => {
+                self.local_fix_group();
+                self.local_rescan();
+            }
             _ => {}
         }
     }
@@ -3819,7 +4143,10 @@ impl App {
         }
         let focused = ctx.memory(|m| m.focused());
         let is_input = |id: &str| focused == Some(egui::Id::new(id));
-        let typing = is_input(ID_TOP_SEARCH) || is_input(ID_SITE_FILTER) || is_input(ID_SETTINGS_INPUT);
+        let typing = is_input(ID_TOP_SEARCH)
+            || is_input(ID_SITE_FILTER)
+            || is_input(ID_SETTINGS_INPUT)
+            || is_input(ID_LOCAL_SEARCH);
 
         let (left, right, up, down, enter, esc, back_key, del, space, tab) = ctx.input(|i| {
             (
@@ -3857,6 +4184,24 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
+            // 本地页搜索框：回车结束输入并把焦点落到第一条结果；Esc 清空搜索词（留在输入框继续输入）
+            if is_input(ID_LOCAL_SEARCH) {
+                if enter {
+                    ctx.memory_mut(|m| {
+                        m.surrender_focus(egui::Id::new(ID_LOCAL_SEARCH));
+                        m.stop_text_input();
+                    });
+                    self.focus.focus_act(|a| matches!(a, Act::LocalPlay(_)));
+                    ctx.request_repaint();
+                    return;
+                }
+                if esc {
+                    self.local.query.clear();
+                    self.local_rebuild();
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             // 输入态：Esc 退出输入（保留已输入文字，交给控件自己处理其余按键）
             if esc {
                 if let Some(id) = focused {
@@ -3882,6 +4227,8 @@ impl App {
         if typed {
             let id = if self.route == Route::Settings {
                 ID_SETTINGS_INPUT
+            } else if self.route == Route::Local {
+                ID_LOCAL_SEARCH
             } else {
                 ID_TOP_SEARCH
             };
@@ -3912,6 +4259,12 @@ impl App {
         // Tab：在点播/收藏页一键跳到频道筛选框（1 键直达，不用一路按方向键回到左栏顶部）
         if tab && matches!(self.route, Route::Home | Route::Fav) {
             self.pending = Some(Act::FocusSiteFilter);
+            ctx.request_repaint();
+            return;
+        }
+        // Tab：本地页一键跳到本地搜索框
+        if tab && self.route == Route::Local {
+            self.pending = Some(Act::FocusLocalSearch);
             ctx.request_repaint();
             return;
         }
@@ -4038,14 +4391,15 @@ impl App {
         let by = Self::brand_y(mark.center().y, &brand);
         p.galley(Pos2::new(mark.right() + 10.0, by), brand, pal.text);
 
-        // 三个顶层入口（胶囊样式，支持悬停反馈）
+        // 四个顶层入口（胶囊样式，支持悬停反馈）：点播 / 直播 / 本地 / 设置（v0.3.53 增加「本地」）
         let on_vod = matches!(
             self.route,
             Route::Home | Route::List | Route::Detail | Route::Fav | Route::Search
         );
-        let tabs: [(&str, Route, bool); 3] = [
+        let tabs: [(&str, Route, bool); 4] = [
             ("点播", Route::Home, on_vod),
             ("直播", Route::Live, self.route == Route::Live),
+            ("本地", Route::Local, self.route == Route::Local),
             ("设置", Route::Settings, self.route == Route::Settings),
         ];
         let mut x = bar.left() + 176.0;
@@ -4512,6 +4866,11 @@ impl App {
             Route::Home => self
                 .focus
                 .focus_act(|a| matches!(a, Act::PickSite(i) if *i == self.site_idx)),
+            Route::Local => {
+                self.focus.focus_act(|a| matches!(a, Act::LocalPlay(_)))
+                    || self.focus.focus_act(|a| matches!(a, Act::LocalGroup(_)))
+                    || self.focus.focus_act(|a| matches!(a, Act::LocalOpenFolder))
+            }
             Route::Settings => self.focus.focus_act(|a| matches!(a, Act::LoadSettingsConfig)),
         };
         if !ok {
@@ -4620,6 +4979,7 @@ impl eframe::App for App {
                     Route::Detail => self.view_detail(ui, content),
                     Route::Search => self.view_search(ui, content),
                     Route::Live => self.view_live(ui, content),
+                    Route::Local => self.view_local(ui, content),
                     Route::Fav => self.view_fav(ui, content),
                     Route::Settings => self.view_settings(ui, content),
                 }
@@ -5030,6 +5390,7 @@ mod tests {
         assert_eq!(route_window_title(&Route::Settings, None), "设置 - RustBox");
         assert_eq!(route_window_title(&Route::Search, None), "搜索 - RustBox");
         assert_eq!(route_window_title(&Route::Fav, None), "收藏 - RustBox");
+        assert_eq!(route_window_title(&Route::Local, None), "本地 - RustBox");
         assert_eq!(route_window_title(&Route::Detail, Some("长夜")), "长夜 - RustBox");
         assert_eq!(route_window_title(&Route::Detail, None), "详情 - RustBox");
         assert_eq!(route_window_title(&Route::Detail, Some("  ")), "详情 - RustBox");
@@ -5053,6 +5414,15 @@ mod tests {
         assert_eq!(
             player_window_title(player::PlayerKind::Live, "", 0, 0),
             "直播 - RustBox"
+        );
+        // 本地视频（v0.3.53）：文件名标题，不拼集数；空标题用「本地播放」
+        assert_eq!(
+            player_window_title(player::PlayerKind::Local, "我的视频.mp4", 0, 1),
+            "我的视频.mp4 - RustBox"
+        );
+        assert_eq!(
+            player_window_title(player::PlayerKind::Local, "", 0, 0),
+            "本地播放 - RustBox"
         );
     }
     #[test]
@@ -5164,5 +5534,54 @@ mod tests {
             checked = true;
         });
         assert!(checked);
+    }
+
+    #[test]
+    fn local_entries_dedupe_by_path_and_mark_ungrouped() {
+        // v0.3.53：本地页分组条目——「全部视频」= 各文件夹扫描结果 + 未分组（按路径忽略大小写去重）
+        let f = |p: &str, name: &str| crate::local::LocalFile {
+            path: p.to_string(),
+            name: name.to_string(),
+            size: 100,
+        };
+        let scan_a = vec![
+            f("D:\\Videos\\a.mp4", "a.mp4"),
+            f("D:\\Videos\\sub\\b.mkv", "b.mkv"),
+        ];
+        let scan_b = vec![f("D:\\Videos\\a.mp4", "a.mp4")];
+        let ungrouped = vec![
+            // 已在文件夹中（路径大小写不同）：不全进「全部视频」，也不再算未分组
+            f("d:\\videos\\a.mp4", "a.mp4"),
+            f("E:\\下载\\c.ts", "c.ts"),
+        ];
+        let all = local_all_entries(&[scan_a.clone(), scan_b.clone()], &ungrouped);
+        let paths: Vec<&str> = all.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["D:\\Videos\\a.mp4", "D:\\Videos\\sub\\b.mkv", "E:\\下载\\c.ts"]
+        );
+        // 「全部视频」里：来自文件夹的行只读（不显示 ×），未分组且不在任何文件夹里的行仍可 × 移出
+        assert_eq!(all.iter().filter(|e| e.ungrouped).count(), 1);
+        assert!(!all[0].ungrouped && !all[1].ungrouped);
+        assert!(all[2].ungrouped);
+        // 单个文件夹：只读条目（不可单独移出）
+        let folder = local_folder_entries(&scan_a);
+        assert_eq!(folder.len(), 2);
+        assert!(folder.iter().all(|e| !e.ungrouped));
+        // 未分组：都带 × 标记
+        let ung = local_ungrouped_entries(&ungrouped);
+        assert_eq!(ung.len(), 2);
+        assert!(ung.iter().all(|e| e.ungrouped));
+        // 没有文件夹时，未分组原样进入「全部视频」并保留 × 标记
+        let all2 = local_all_entries(&[], &ungrouped);
+        assert_eq!(all2.len(), 2);
+        assert!(all2.iter().all(|e| e.ungrouped));
+        // 搜索过滤：文件名 / 路径不区分大小写，空格分词 AND
+        assert_eq!(crate::local::query_terms("SUB  B"), vec!["sub".to_string(), "b".to_string()]);
+        let hit = crate::local::filter_entries(&all, "SUB  B");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].name, "b.mkv");
+        // 续播键带 local| 前缀，与点播 / 直播的键空间隔离
+        assert_eq!(crate::local::resume_key("D:\\a.mp4"), "local|D:\\a.mp4");
     }
 }

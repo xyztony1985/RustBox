@@ -1,5 +1,6 @@
 //! HTTP 服务层：REST API + 内嵌 Web 播放器。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub cache: Arc<TtlCache>,
     pub data_dir: PathBuf,
     pub port: u16,
+    /// 本地视频文件的访问令牌表（v0.3.53）：token → 文件路径；`/local/{token}` 只读这里登记的文件
+    pub locals: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 impl AppState {
@@ -56,6 +59,7 @@ impl AppState {
             cache: Arc::new(TtlCache::new(2048)),
             data_dir,
             port,
+            locals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -199,6 +203,8 @@ pub fn app_router(state: AppState) -> Router {
         // 原生客户端的 WebView2 播放页（v0.3.22）：仅本机 127.0.0.1 访问
         .route("/wv", get(wv_html))
         .route("/static/{file}", get(static_file))
+        // 本地视频文件流（v0.3.53）：本机 WebView2 播放 / 投屏直连（令牌只对应登记过的单个文件）
+        .route("/local/{token}", get(local_file))
         .route("/api/status", get(api_status))
         .route("/api/config", get(api_config))
         .route("/api/config/load", post(api_config_load))
@@ -258,6 +264,193 @@ async fn static_file(Path(file): Path<String>) -> Response {
         body,
     )
         .into_response()
+}
+
+// ───────────────────────────── 本地视频文件服务（v0.3.53） ─────────────────────────────
+
+/// 给本地视频文件登记一个随机令牌（WebView2 播放 / 投屏直连用），返回令牌。
+/// 同一文件重复登记复用已有令牌；令牌 = sha256 前 16 字节的 32 位十六进制串。
+pub fn local_register(st: &AppState, path: &std::path::Path) -> String {
+    use sha2::Digest;
+    let p = path.to_path_buf();
+    let mut map = st.locals.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, _)) = map.iter().find(|(_, v)| *v == &p) {
+        return k.clone();
+    }
+    let mut h = sha2::Sha256::new();
+    h.update(p.to_string_lossy().as_bytes());
+    h.update(b"|");
+    h.update(std::process::id().to_le_bytes());
+    h.update((map.len() as u64).to_le_bytes());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(ts.to_le_bytes());
+    let digest = h.finalize();
+    let token: String = digest.iter().take(16).map(|b| format!("{:02x}", b)).collect();
+    map.insert(token.clone(), p);
+    token
+}
+
+/// 本地文件的 Content-Type（按扩展名；未知 → application/octet-stream）
+pub fn local_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4") => "video/mp4",
+        Some("m4v") => "video/x-m4v",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("avi") => "video/x-msvideo",
+        Some("mov") => "video/quicktime",
+        Some("ts") | Some("m2ts") | Some("mts") => "video/mp2t",
+        Some("flv") => "video/x-flv",
+        Some("wmv") | Some("asf") => "video/x-ms-wmv",
+        Some("mpg") | Some("mpeg") | Some("vob") => "video/mpeg",
+        Some("3gp") => "video/3gpp",
+        Some("ogv") => "video/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 单个 Range 头的解析结果
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangeSpec {
+    /// 没有 Range 头 / 不是 bytes 形式 / 语法不认识：按整文件 200 返回
+    None,
+    /// 闭区间字节范围 [start, end]
+    Partial(u64, u64),
+    /// 越界 / 不可满足：416
+    Unsatisfiable,
+}
+
+/// 解析 `Range: bytes=...`（多段只取第一段）
+pub fn parse_range(h: &str, len: u64) -> RangeSpec {
+    let Some(rest) = h.trim().strip_prefix("bytes=") else {
+        return RangeSpec::None;
+    };
+    let first = rest.split(',').next().unwrap_or("").trim();
+    let Some((a, b)) = first.split_once('-') else {
+        return RangeSpec::None;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if len == 0 {
+        return RangeSpec::Unsatisfiable;
+    }
+    if a.is_empty() {
+        let Ok(n) = b.parse::<u64>() else { return RangeSpec::None };
+        if n == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        RangeSpec::Partial(len.saturating_sub(n), len - 1)
+    } else {
+        let Ok(s) = a.parse::<u64>() else { return RangeSpec::None };
+        if s >= len {
+            return RangeSpec::Unsatisfiable;
+        }
+        let e = if b.is_empty() {
+            len - 1
+        } else {
+            match b.parse::<u64>() {
+                Ok(v) => v.min(len - 1),
+                Err(_) => return RangeSpec::None,
+            }
+        };
+        if e < s {
+            return RangeSpec::Unsatisfiable;
+        }
+        RangeSpec::Partial(s, e)
+    }
+}
+
+/// `/local/{token}`：流式读取登记过的本地视频，支持 Range（206 / 416）；HEAD 由 axum 的 get 路由自动处理。
+async fn local_file(
+    State(st): State<AppState>,
+    Path(token): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let target = st
+        .locals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token)
+        .cloned();
+    let Some(path) = target else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    let len = meta.len();
+    let ct = local_content_type(&path);
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| parse_range(s, len));
+    let (start, end, partial) = match range {
+        Some(RangeSpec::Unsatisfiable) => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    (header::CONTENT_RANGE, format!("bytes */{}", len)),
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                ],
+            )
+                .into_response();
+        }
+        Some(RangeSpec::Partial(s, e)) => (s, e, true),
+        _ => (0, len.saturating_sub(1), false),
+    };
+    let body_len = if len == 0 { 0 } else { end - start + 1 };
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    if body_len > 0 {
+        use tokio::io::AsyncSeekExt;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+        }
+    }
+    let stream = futures::stream::unfold((file, body_len), |(mut f, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        use tokio::io::AsyncReadExt;
+        let want = rem.min(64 * 1024) as usize;
+        let mut buf = vec![0u8; want];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), (f, rem - n as u64)))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
+    let status = if partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, body_len.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if partial {
+        b = b.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, len));
+    }
+    match b.body(axum::body::Body::from_stream(stream)) {
+        Ok(r) => r,
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "response build failed").into_response(),
+    }
 }
 
 // ───────────────────────────── WebView2 播放页事件 ─────────────────────────────
@@ -612,4 +805,40 @@ async fn api_live_channels(
     });
     st.cache.put(ck, v.clone());
     Ok(Json(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_range_handles_common_forms() {
+        // 无 Range / 非 bytes → None（整文件 200）
+        assert_eq!(parse_range("", 100), RangeSpec::None);
+        assert_eq!(parse_range("items=0-5", 100), RangeSpec::None);
+        assert_eq!(parse_range("bytes=abc", 100), RangeSpec::None);
+        // 闭区间
+        assert_eq!(parse_range("bytes=0-0", 100), RangeSpec::Partial(0, 0));
+        assert_eq!(parse_range("bytes=0-1", 100), RangeSpec::Partial(0, 1));
+        // 开放式末尾 / 超出末尾被夹到 len-1
+        assert_eq!(parse_range("bytes=90-", 100), RangeSpec::Partial(90, 99));
+        assert_eq!(parse_range("bytes=90-500", 100), RangeSpec::Partial(90, 99));
+        // 后缀长度
+        assert_eq!(parse_range("bytes=-10", 100), RangeSpec::Partial(90, 99));
+        assert_eq!(parse_range("bytes=-500", 100), RangeSpec::Partial(0, 99));
+        // 多段只取第一段
+        assert_eq!(parse_range("bytes=0-9,20-29", 100), RangeSpec::Partial(0, 9));
+        // 越界 / 反向 / 空文件 → 416
+        assert_eq!(parse_range("bytes=100-", 100), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=50-10", 100), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 100), RangeSpec::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-0", 0), RangeSpec::Unsatisfiable);
+    }
+
+    #[test]
+    fn local_content_type_by_extension() {
+        assert_eq!(local_content_type(std::path::Path::new(r"D:/a/b.MP4")), "video/mp4");
+        assert_eq!(local_content_type(std::path::Path::new("x.mkv")), "video/x-matroska");
+        assert_eq!(local_content_type(std::path::Path::new("x.unknown")), "application/octet-stream");
+    }
 }

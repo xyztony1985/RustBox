@@ -240,6 +240,21 @@ pub enum Act {
     LiveSource(usize),
     LiveGroup(usize),
     PlayLive { g: usize, c: usize },
+    // ── 本地页（v0.3.53）
+    /// 切换本地页左侧分组（全部视频 / 某个文件夹 / 未分组）
+    LocalGroup(crate::gui::LocalGroup),
+    /// 点击本地列表某一行（`shown` 下标）：直接播放
+    LocalPlay(usize),
+    /// 打开「选择视频文件」对话框（可多选，加入未分组）
+    LocalOpenFiles,
+    /// 打开「选择文件夹」对话框（添加为本地文件夹并扫描）
+    LocalOpenFolder,
+    /// 从「未分组」移出一个文件（`shown` 条目下标；仅未分组文件可移出，不删硬盘文件）
+    LocalRemove(usize),
+    /// 清空本地页搜索框
+    LocalClearSearch,
+    /// 把输入焦点交给本地页搜索框
+    FocusLocalSearch,
     DetailSource(usize),
     DetailEp(usize),
     Favorite,

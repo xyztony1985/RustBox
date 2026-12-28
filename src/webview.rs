@@ -217,13 +217,47 @@ fn read_reg_sz(
 /// 确保本机 HTTP 服务已启动（原生模式下只给 WebView2 播放页与 /api/proxy 用，绑定 127.0.0.1 随机端口），
 /// 返回端口。进程内只启动一次。
 pub fn ensure_local_server(rt: &tokio::runtime::Runtime, state: AppState) -> Result<u16, String> {
-    static PORT: OnceLock<Mutex<Option<u16>>> = OnceLock::new();
-    static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let cell = PORT.get_or_init(|| Mutex::new(None));
+    ensure_server(
+        rt,
+        state,
+        &LOCAL_PORT,
+        &LOCAL_START_LOCK,
+        "127.0.0.1:0",
+        "本机播放服务启动失败",
+    )
+}
+
+/// 确保局域网 HTTP 服务已启动（v0.3.53：本地视频投屏直连，绑定 0.0.0.0 随机端口），返回端口。
+/// 与 `ensure_local_server` 共用同一套路由（含 `/local/{token}` 文件流），进程内只启动一次。
+pub fn ensure_lan_server(rt: &tokio::runtime::Runtime, state: AppState) -> Result<u16, String> {
+    ensure_server(
+        rt,
+        state,
+        &LAN_PORT,
+        &LAN_START_LOCK,
+        "0.0.0.0:0",
+        "局域网文件服务启动失败",
+    )
+}
+
+static LOCAL_PORT: OnceLock<Mutex<Option<u16>>> = OnceLock::new();
+static LOCAL_START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAN_PORT: OnceLock<Mutex<Option<u16>>> = OnceLock::new();
+static LAN_START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn ensure_server(
+    rt: &tokio::runtime::Runtime,
+    state: AppState,
+    cell: &'static OnceLock<Mutex<Option<u16>>>,
+    start_lock: &'static OnceLock<Mutex<()>>,
+    bind: &'static str,
+    err_prefix: &'static str,
+) -> Result<u16, String> {
+    let cell = cell.get_or_init(|| Mutex::new(None));
     if let Some(p) = *cell.lock().unwrap_or_else(|e| e.into_inner()) {
         return Ok(p);
     }
-    let _guard = START_LOCK
+    let _guard = start_lock
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -231,12 +265,12 @@ pub fn ensure_local_server(rt: &tokio::runtime::Runtime, state: AppState) -> Res
         return Ok(p);
     }
     let port = rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(bind)
             .await
-            .map_err(|e| format!("本机播放服务启动失败：{}", e))?;
+            .map_err(|e| format!("{}：{}", err_prefix, e))?;
         let port = listener
             .local_addr()
-            .map_err(|e| format!("本机播放服务启动失败：{}", e))?
+            .map_err(|e| format!("{}：{}", err_prefix, e))?
             .port();
         let app = crate::server::app_router(state);
         tokio::spawn(async move {
@@ -246,6 +280,20 @@ pub fn ensure_local_server(rt: &tokio::runtime::Runtime, state: AppState) -> Res
     })?;
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
     Ok(port)
+}
+
+/// WebView2 加载地址换算：http(s) 流走本机 /api/proxy（补 UA / Referer、重写 m3u8）；
+/// 本机文件服务地址（`http://127.0.0.1:<本机端口>/...`，如 `/local/<token>`）与本地路径原样加载（v0.3.53）。
+fn map_load_url(url: &str, port: u16, ua: &str, referer: &str) -> String {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return url.to_string();
+    }
+    let local_prefix = format!("http://127.0.0.1:{}", port);
+    if url.starts_with(&local_prefix) {
+        return url.to_string();
+    }
+    let p = crate::proxy::build_proxy_url(url, Some(referer), Some(ua));
+    format!("http://127.0.0.1:{}{}", port, p)
 }
 
 // ───────────────────────────── WebView2 实例 ─────────────────────────────
@@ -367,15 +415,11 @@ impl WebEngine {
         }
     }
 
-    /// 加载片源：地址走本机 `/api/proxy`（补 UA / Referer、重写 m3u8），按扩展名区分 HLS / 直链。
+    /// 加载片源：地址走本机 `/api/proxy`（补 UA / Referer、重写 m3u8），按扩展名区分 HLS / 直链；
+    /// 本机文件服务地址（`/local/<token>`）与本地路径原样加载（v0.3.53）。
     pub fn load(&mut self, url: &str, ua: &str, referer: &str, volume: f64) {
         let url = url.trim();
-        let target = if url.starts_with("http://") || url.starts_with("https://") {
-            let p = crate::proxy::build_proxy_url(url, Some(referer), Some(ua));
-            format!("http://127.0.0.1:{}{}", self.port, p)
-        } else {
-            url.to_string()
-        };
+        let target = map_load_url(url, self.port, ua, referer);
         self.send(json!({
             "c": "load",
             "url": target,
@@ -473,6 +517,18 @@ mod tests {
         assert!(is_hls_url("http://x.com/live/play.m3u8#frag"));
         assert!(!is_hls_url("https://cdn.example.com/v/video.mp4"));
         assert!(!is_hls_url("https://cdn.example.com/v/video.mp4?name=m3u8.txt"));
+    }
+
+    #[test]
+    fn map_load_url_keeps_local_media_and_proxies_remote() {
+        // 本机文件服务地址原样放行（v0.3.53 本地视频）
+        let local = "http://127.0.0.1:45678/local/abcd1234";
+        assert_eq!(map_load_url(local, 45678, "", ""), local);
+        // 本地路径原样
+        assert_eq!(map_load_url(r"D:\Movies\a.mp4", 45678, "", ""), r"D:\Movies\a.mp4");
+        // 远端 http(s) 仍包 /api/proxy
+        let out = map_load_url("https://cdn.example.com/v/a.m3u8", 45678, "UA", "https://ref");
+        assert!(out.starts_with("http://127.0.0.1:45678/api/proxy"), "{}", out);
     }
 
     #[test]

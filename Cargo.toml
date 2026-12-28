@@ -1,6 +1,6 @@
 [package]
 name = "rustbox"
-version = "0.3.52"
+version = "0.3.53"
 edition = "2021"
 description = "RustBox：TVBox 兼容的轻量影视聚合 / 直播 / 原生播放器（Rust 实现）"
 license = "MIT"
@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "gzip", "brotli", "deflate", "stream", "charset", "http2", "blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -48,6 +48,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
 ] }
 # WebView2 播放引擎（v0.3.22）：使用系统自带的 WebView2 Runtime，避免分发 120MB 的 libmpv-2.dll
 wry = { version = "0.58.2", default-features = false }

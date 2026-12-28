@@ -5,8 +5,8 @@ use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, U
 use super::sites::{self, ProbeState, SiteLabel, SortMode};
 use super::theme::{self, Act, Palette, ThemePref};
 use super::{
-    sources_displayed, App, DetailState, ListState, Load, Route, SearchHit, ID_SETTINGS_INPUT,
-    ID_SITE_FILTER, SEARCH_HIST_MAX, SOURCES_CAP,
+    sources_displayed, App, DetailState, ListState, LocalGroup, Load, Route, SearchHit,
+    ID_LOCAL_SEARCH, ID_SETTINGS_INPUT, ID_SITE_FILTER, SEARCH_HIST_MAX, SOURCES_CAP,
 };
 use crate::cms::VideoItem;
 
@@ -1785,6 +1785,480 @@ impl App {
                                 }
                             }
                         });
+                    });
+            });
+        });
+    }
+
+    // ───────────── 本地（v0.3.53） ─────────────
+
+    /// 本地页空状态卡片：播放图标 + 标题 + 说明 + 至多两个按钮（主 / 次）。
+    fn local_empty_card(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        title: &str,
+        desc: &str,
+        primary: Option<(&str, Act)>,
+        secondary: Option<(&str, Act)>,
+    ) {
+        let pal = theme::palette();
+        let p = ui.painter().clone();
+        let w = 460.0f32.min((area.width() - 16.0).max(260.0));
+        let h = 250.0f32.min((area.height() - 8.0).max(190.0));
+        let card = Rect::from_center_size(area.center(), Vec2::new(w, h));
+        theme::soft_shadow(&p, card, theme::R_PANEL);
+        theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
+        p.rect_stroke(card, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+        let cx = card.center().x;
+        let ic = Pos2::new(cx, card.top() + h * 0.27);
+        p.circle_filled(ic, 30.0, pal.accent_deep);
+        theme::icon_play(&p, ic + Vec2::new(2.0, 0.0), 24.0, pal.accent);
+        p.text(
+            Pos2::new(cx, ic.y + 56.0),
+            Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(18.0),
+            pal.text,
+        );
+        p.text(
+            Pos2::new(cx, ic.y + 84.0),
+            Align2::CENTER_CENTER,
+            theme::truncate(desc, w - 40.0, 13.0),
+            egui::FontId::proportional(13.0),
+            pal.dim,
+        );
+        let btn_h = 38.0;
+        let bw = 132.0;
+        let gap = 12.0;
+        let n = primary.is_some() as usize + secondary.is_some() as usize;
+        let total = n as f32 * bw + (n.saturating_sub(1)) as f32 * gap;
+        let mut x = cx - total / 2.0;
+        let by = card.bottom() - 30.0 - btn_h;
+        let mut idx = 0usize;
+        for (opt, is_primary) in [(primary, true), (secondary, false)] {
+            if let Some((label, act)) = opt {
+                let r = Rect::from_min_size(Pos2::new(x, by), Vec2::new(bw, btn_h));
+                let resp = theme::hit(ui, r, ("local_empty_btn", idx));
+                let focused = self.focus.push(r, act.clone());
+                theme::draw_button(&p, r, focused, resp.hovered(), label, is_primary);
+                theme::ensure_visible(ui, r, focused, self.focus.moved);
+                if resp.clicked() {
+                    self.pending = Some(act);
+                }
+                x += bw + gap;
+                idx += 1;
+            }
+        }
+    }
+
+    pub fn view_local(&mut self, ui: &mut Ui, rect: Rect) {
+        let pal = theme::palette();
+        let area = rect.shrink2(Vec2::new(16.0, 10.0));
+        let has_any = !self.native.local_files.is_empty() || !self.native.local_folders.is_empty();
+        scope(ui, area, |ui| {
+            if !has_any {
+                // 没有任何本地内容：整页空状态（左栏隐藏）
+                self.local_empty_card(
+                    ui,
+                    area,
+                    "还没有本地视频",
+                    "支持 MP4 / MKV / AVI / MOV / TS 等常见视频格式",
+                    Some(("打开视频…", Act::LocalOpenFiles)),
+                    Some(("打开文件夹…", Act::LocalOpenFolder)),
+                );
+                return;
+            }
+            let avail = ui.available_rect_before_wrap();
+            let left = Rect::from_min_size(avail.min, Vec2::new(212.0, avail.height()));
+            let right = Rect::from_min_max(Pos2::new(avail.left() + 226.0, avail.top()), avail.max);
+
+            // ── 左栏：本地文件夹（全部视频 / 各文件夹 / 未分组）+ 底部「+ 打开文件夹…」
+            let p0 = ui.painter().clone();
+            theme::soft_shadow(&p0, left, theme::R_PANEL);
+            theme::panel_box(&p0, left, pal.panel, false, theme::R_PANEL);
+            p0.rect_stroke(left, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+            let left_inner = left.shrink2(Vec2::new(8.0, 8.0));
+            let add_btn_h = 36.0;
+            let add_rect = Rect::from_min_size(
+                Pos2::new(left_inner.left(), left_inner.bottom() - add_btn_h),
+                Vec2::new(left_inner.width(), add_btn_h),
+            );
+            let rows_rect = Rect::from_min_max(
+                left_inner.min,
+                Pos2::new(left_inner.right(), add_rect.top() - 8.0),
+            );
+
+            let all_n = super::local_all_entries(&self.local.scans, &self.native.local_files).len();
+            let mut groups: Vec<(LocalGroup, String, usize)> = Vec::new();
+            groups.push((LocalGroup::All, "全部视频".to_string(), all_n));
+            for (i, f) in self.native.local_folders.iter().enumerate() {
+                let name = if f.name.trim().is_empty() {
+                    crate::local::folder_name_of(std::path::Path::new(&f.path))
+                } else {
+                    f.name.clone()
+                };
+                let n = self.local.scans.get(i).map(|s| s.len()).unwrap_or(0);
+                groups.push((LocalGroup::Folder(i), name, n));
+            }
+            groups.push((
+                LocalGroup::Ungrouped,
+                "未分组".to_string(),
+                self.native.local_files.len(),
+            ));
+            let cur_group = self.local.group.clone();
+            let moved = self.focus.moved;
+            ui.allocate_ui_at_rect(rows_rect, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("local_groups")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                        for (g, label, count) in groups {
+                            let active = g == cur_group;
+                            let act = Act::LocalGroup(g);
+                            let (rect, resp, focused) =
+                                theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 40.0), act.clone());
+                            let hovered = resp.hovered();
+                            let p = ui.painter().clone();
+                            let radius = theme::R_CHIP;
+                            let fill = if active {
+                                pal.accent_deep
+                            } else if focused || hovered {
+                                pal.card_hi
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if fill != Color32::TRANSPARENT {
+                                p.rect_filled(rect, Rounding::same(radius), fill);
+                            }
+                            if active {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(rect.left() + 1.0, rect.center().y - 9.0),
+                                        Vec2::new(3.0, 18.0),
+                                    ),
+                                    Rounding::same(1.5),
+                                    pal.accent,
+                                );
+                            }
+                            if focused {
+                                p.rect_stroke(
+                                    rect.expand(1.0),
+                                    Rounding::same(radius + 1.0),
+                                    Stroke::new(2.5, pal.accent),
+                                );
+                            }
+                            let tc = if active {
+                                pal.accent_soft
+                            } else if focused || hovered {
+                                pal.text
+                            } else {
+                                pal.chip_text
+                            };
+                            let t = theme::truncate(&label, w - 48.0, 14.5);
+                            p.text(
+                                Pos2::new(rect.left() + 14.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                t,
+                                egui::FontId::proportional(14.5),
+                                tc,
+                            );
+                            p.text(
+                                Pos2::new(rect.right() - 10.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                format!("{}", count),
+                                egui::FontId::proportional(11.0),
+                                if active { pal.accent_soft } else { pal.faint },
+                            );
+                            theme::ensure_visible(ui, rect, focused, moved);
+                            if resp.clicked() {
+                                self.pending = Some(act);
+                            }
+                        }
+                    });
+            });
+            let add_resp = theme::hit(ui, add_rect, "local_add_folder");
+            let add_focused = self.focus.push(add_rect, Act::LocalOpenFolder);
+            theme::draw_button(&p0, add_rect, add_focused, add_resp.hovered(), "+ 打开文件夹…", false);
+            if add_resp.clicked() {
+                self.pending = Some(Act::LocalOpenFolder);
+            }
+
+            // ── 右侧：页头（标题 + 统计 + 搜索框 + 打开视频…）
+            let rp = ui.painter().clone();
+            let head = Rect::from_min_size(right.min, Vec2::new(right.width(), 44.0));
+            theme::section_head(&rp, Pos2::new(head.left(), head.top() + 8.0), "本地", 16.0);
+            let query_on = !self.local.query.trim().is_empty();
+            let total_n = self.local.base.len();
+            let total_sz: u64 = self.local.base.iter().map(|e| e.size).sum();
+            let meta = if query_on {
+                format!("找到 {} 个视频", self.local.shown.len())
+            } else if total_sz > 0 {
+                format!("共 {} 个视频 · {}", total_n, crate::local::fmt_size(total_sz))
+            } else {
+                format!("共 {} 个视频", total_n)
+            };
+            rp.text(
+                Pos2::new(head.left() + 72.0, head.center().y),
+                Align2::LEFT_CENTER,
+                &meta,
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+
+            let btn_w = 96.0;
+            let btn_h = 34.0;
+            let open_rect = Rect::from_min_size(
+                Pos2::new(head.right() - btn_w, head.top() + (44.0 - btn_h) / 2.0),
+                Vec2::new(btn_w, btn_h),
+            );
+            let sb_w = (head.width() * 0.34).clamp(190.0, 300.0);
+            let search_rect = Rect::from_min_size(
+                Pos2::new(open_rect.left() - 10.0 - sb_w, open_rect.top()),
+                Vec2::new(sb_w, btn_h),
+            );
+            theme::draw_field_group(&rp, search_rect, false);
+            theme::icon_search(
+                &rp,
+                Pos2::new(search_rect.left() + 16.0, search_rect.center().y),
+                13.0,
+                pal.dim,
+            );
+            let sid = egui::Id::new(ID_LOCAL_SEARCH);
+            let sresp = ui.put(
+                search_rect,
+                egui::TextEdit::singleline(&mut self.local.query)
+                    .id(sid)
+                    .frame(false)
+                    .hint_text("搜索本地视频（文件名 / 文件夹）")
+                    .font(egui::FontId::proportional(13.0))
+                    .margin(egui::Margin {
+                        left: 32.0,
+                        right: 26.0,
+                        top: 7.0,
+                        bottom: 7.0,
+                    }),
+            );
+            let sfoc = self.focus.push(search_rect, Act::FocusLocalSearch);
+            if sresp.has_focus() {
+                rp.rect_stroke(
+                    search_rect.expand(0.5),
+                    Rounding::same(theme::R_BTN + 0.5),
+                    Stroke::new(2.0, pal.accent),
+                );
+            } else if sfoc {
+                rp.rect_stroke(
+                    search_rect.expand(1.5),
+                    Rounding::same(theme::R_BTN + 1.5),
+                    Stroke::new(2.5, pal.accent),
+                );
+            }
+            if sresp.changed() {
+                self.local.shown = crate::local::filter_entries(&self.local.base, &self.local.query);
+            }
+            if !self.local.query.is_empty() {
+                let xr = Rect::from_center_size(
+                    Pos2::new(search_rect.right() - 18.0, search_rect.center().y),
+                    Vec2::new(24.0, 24.0),
+                );
+                let xresp = theme::hit(ui, xr, "local_q_clear");
+                theme::icon_close(
+                    &rp,
+                    xr.center(),
+                    8.0,
+                    if xresp.hovered() { pal.text } else { pal.dim },
+                );
+                if xresp.clicked() {
+                    self.pending = Some(Act::LocalClearSearch);
+                }
+            }
+            let oresp = theme::hit(ui, open_rect, "local_open_files");
+            let ofoc = self.focus.push(open_rect, Act::LocalOpenFiles);
+            theme::draw_button(&rp, open_rect, ofoc, oresp.hovered(), "打开视频…", true);
+            if oresp.clicked() {
+                self.pending = Some(Act::LocalOpenFiles);
+            }
+
+            // ── 列表区：卡片行（点击即播放）或空状态
+            let list_rect = Rect::from_min_max(
+                Pos2::new(right.left(), head.bottom() + 6.0),
+                right.max,
+            );
+            let entries = self.local.shown.clone();
+            if entries.is_empty() {
+                let (title, desc, primary, secondary): (
+                    &str,
+                    &str,
+                    Option<(&str, Act)>,
+                    Option<(&str, Act)>,
+                ) = if query_on {
+                    (
+                        "没有找到匹配的视频",
+                        "换个关键词试试（文件名与所在文件夹都能搜）",
+                        Some(("清空搜索", Act::LocalClearSearch)),
+                        None,
+                    )
+                } else {
+                    match &self.local.group {
+                        LocalGroup::All => (
+                            "还没有本地视频",
+                            "点击右上角「打开视频…」或左侧「+ 打开文件夹…」添加",
+                            Some(("打开视频…", Act::LocalOpenFiles)),
+                            Some(("打开文件夹…", Act::LocalOpenFolder)),
+                        ),
+                        LocalGroup::Folder(_) => (
+                            "这个文件夹里没有视频",
+                            "支持 MP4 / MKV / AVI / MOV / TS 等常见视频格式",
+                            None,
+                            Some(("打开文件夹…", Act::LocalOpenFolder)),
+                        ),
+                        LocalGroup::Ungrouped => (
+                            "还没有单独打开的视频",
+                            "点击「打开视频…」选择一个或多个视频文件",
+                            Some(("打开视频…", Act::LocalOpenFiles)),
+                            None,
+                        ),
+                    }
+                };
+                self.local_empty_card(ui, list_rect, title, desc, primary, secondary);
+                return;
+            }
+
+            let terms = crate::local::query_terms(&self.local.query);
+            let gkey = match &self.local.group {
+                LocalGroup::All => "all".to_string(),
+                LocalGroup::Folder(i) => format!("f{}", i),
+                LocalGroup::Ungrouped => "un".to_string(),
+            };
+            ui.allocate_ui_at_rect(list_rect, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("local_list", gkey))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                        let w = ui.available_width();
+                        for (i, e) in entries.iter().enumerate() {
+                            let act = Act::LocalPlay(i);
+                            let (rect, resp, focused) =
+                                theme::focus_cell(ui, &mut self.focus, Vec2::new(w, 76.0), act.clone());
+                            let hovered = resp.hovered();
+                            let p = ui.painter().clone();
+                            let fill = if focused || hovered { pal.card_hi } else { pal.card };
+                            p.rect_filled(rect, Rounding::same(14.0), fill);
+                            p.rect_stroke(
+                                rect,
+                                Rounding::same(14.0),
+                                Stroke::new(
+                                    1.0,
+                                    if hovered || focused {
+                                        theme::mix(pal.line, pal.accent, 0.45)
+                                    } else {
+                                        pal.line
+                                    },
+                                ),
+                            );
+                            if focused {
+                                p.rect_stroke(
+                                    rect.expand(1.5),
+                                    Rounding::same(15.5),
+                                    Stroke::new(2.5, pal.accent),
+                                );
+                            }
+                            // 左侧播放图标块
+                            let ib = Rect::from_min_size(
+                                Pos2::new(rect.left() + 16.0, rect.center().y - 22.0),
+                                Vec2::new(44.0, 44.0),
+                            );
+                            p.rect_filled(ib, Rounding::same(12.0), pal.accent_deep);
+                            theme::icon_play(&p, ib.center() + Vec2::new(1.5, 0.0), 18.0, pal.accent);
+                            // 文本区
+                            let tx = ib.right() + 14.0;
+                            let show_x = e.ungrouped;
+                            let max_x = rect.right() - if show_x { 48.0 } else { 18.0 };
+                            let text_w_max = (max_x - tx).max(40.0);
+                            // 第一行：文件名（搜索命中片段高亮 accent）
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = text_w_max;
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            job.wrap.overflow_character = Some('…');
+                            for (seg, hit) in crate::local::hl_spans(&e.name, &terms) {
+                                job.append(
+                                    &seg,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(15.0),
+                                        color: if hit { pal.accent } else { pal.text },
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            let g1 = p.layout_job(job);
+                            p.galley(Pos2::new(tx, rect.top() + 15.0), g1, pal.text);
+                            // 第二行：路径 · 大小 · 上次看到 mm:ss（路径命中高亮 accent_soft）
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = text_w_max;
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            job.wrap.overflow_character = Some('…');
+                            let f13 = |c: Color32| egui::TextFormat {
+                                font_id: egui::FontId::proportional(12.5),
+                                color: c,
+                                ..Default::default()
+                            };
+                            for (seg, hit) in crate::local::hl_spans(&e.path, &terms) {
+                                job.append(
+                                    &seg,
+                                    0.0,
+                                    f13(if hit { pal.accent_soft } else { pal.dim }),
+                                );
+                            }
+                            let mut tail = String::new();
+                            let sz = crate::local::fmt_size(e.size);
+                            if !sz.is_empty() {
+                                tail.push_str(" · ");
+                                tail.push_str(&sz);
+                            }
+                            if let Some(r) = self.native.resume.get(&crate::local::resume_key(&e.path)) {
+                                if r.pos >= 1.0 {
+                                    tail.push_str(" · 上次看到 ");
+                                    tail.push_str(&super::player::fmt_mark_time(r.pos));
+                                }
+                            }
+                            if !tail.is_empty() {
+                                job.append(&tail, 0.0, f13(pal.faint));
+                            }
+                            let g2 = p.layout_job(job);
+                            p.galley(Pos2::new(tx, rect.top() + 43.0), g2, pal.dim);
+                            // 右侧「×」：仅未分组条目可移出（不删硬盘文件）
+                            let mut x_clicked = false;
+                            if show_x {
+                                let xr = Rect::from_center_size(
+                                    Pos2::new(rect.right() - 26.0, rect.center().y),
+                                    Vec2::new(28.0, 28.0),
+                                );
+                                let xresp = theme::hit(ui, xr, ("local_x", i));
+                                if xresp.hovered() {
+                                    p.rect_filled(xr, Rounding::same(8.0), pal.card);
+                                }
+                                theme::icon_close(
+                                    &p,
+                                    xr.center(),
+                                    8.0,
+                                    if xresp.hovered() { pal.text } else { pal.dim },
+                                );
+                                if xresp.clicked() {
+                                    x_clicked = true;
+                                    self.pending = Some(Act::LocalRemove(i));
+                                }
+                            }
+                            theme::ensure_visible(ui, rect, focused, self.focus.moved);
+                            if resp.clicked() && !x_clicked {
+                                self.pending = Some(act);
+                            }
+                        }
                     });
             });
         });

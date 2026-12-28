@@ -1759,9 +1759,150 @@ pub fn take_menu_events() -> Vec<EpEvent> {
     slot_take_events(&MENU_SLOT)
 }
 
+// ───────────────────────────── 文件 / 文件夹选择对话框（v0.3.53 本地页） ─────────────────────────────
+
+/// 解析 `GetOpenFileNameW` 多选结果缓冲：以 NUL 分隔的若干段，末尾双 NUL。
+/// 只有一段时是单个文件的完整路径；多段时首段是目录、其余是文件名，拼回完整路径。
+/// （纯函数，便于单测）
+pub fn parse_multiselect(buf: &[u16]) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let end = buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|i| start + i)
+            .unwrap_or(buf.len());
+        if end == start {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() == 1 {
+        return vec![parts[0].clone()];
+    }
+    let dir = parts[0].trim_end_matches(['\\', '/']).to_string();
+    parts[1..]
+        .iter()
+        .map(|name| format!("{}\\{}", dir, name))
+        .collect()
+}
+
+/// 弹出系统「打开文件」对话框，选择本机视频文件（可多选）。取消返回空表。
+/// `initial_dir` 非空时作为对话框起始目录。
+pub fn pick_video_files(owner: Option<isize>, initial_dir: Option<&str>) -> Vec<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let filter: Vec<u16> = "视频文件\0*.mp4;*.m4v;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.rmvb;*.rm;*.3gp;*.vob;*.ogv;*.asf;*.f4v;*.divx\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择本地视频\0".encode_utf16().collect();
+    let init: Vec<u16> = match initial_dir {
+        Some(s) if !s.trim().is_empty() => s.encode_utf16().chain(std::iter::once(0)).collect(),
+        _ => Vec::new(),
+    };
+    let mut buf = vec![0u16; 32768];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner.unwrap_or(0) as HWND;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    if !init.is_empty() {
+        ofn.lpstrInitialDir = init.as_ptr();
+    }
+    ofn.Flags = OFN_ALLOWMULTISELECT
+        | OFN_EXPLORER
+        | OFN_FILEMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_HIDEREADONLY
+        | OFN_PATHMUSTEXIST;
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    parse_multiselect(&buf)
+}
+
+/// 弹出系统「浏览文件夹」对话框，选择一个文件夹。取消返回 None。
+pub fn pick_folder(owner: Option<isize>, title: &str) -> Option<String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    };
+    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut display = [0u16; 260];
+    let bi = BROWSEINFOW {
+        hwndOwner: owner.unwrap_or(0) as HWND,
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: display.as_mut_ptr(),
+        lpszTitle: t.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 260];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl as *const core::ffi::c_void) };
+    if ok == 0 {
+        return None;
+    }
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    let s = String::from_utf16_lossy(&path[..end]);
+    let s = s.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_multiselect_single_and_multiple() {
+        let u = |s: &str| {
+            let mut v: Vec<u16> = s.encode_utf16().collect();
+            v.push(0);
+            v
+        };
+        // 单个文件：整段就是完整路径
+        let mut b = u(r"D:\Movies\流浪地球2.mp4");
+        b.push(0);
+        assert_eq!(parse_multiselect(&b), vec![r"D:\Movies\流浪地球2.mp4"]);
+        // 多选：首段目录 + 若干文件名，末尾双 NUL
+        let mut b = u(r"D:\Movies");
+        b.extend(u("a.mp4"));
+        b.extend(u("b.mkv"));
+        b.push(0);
+        assert_eq!(
+            parse_multiselect(&b),
+            vec![r"D:\Movies\a.mp4", r"D:\Movies\b.mkv"]
+        );
+        // 目录末尾带分隔符不会出现双反斜杠
+        let mut b = u(r"D:\Movies\");
+        b.extend(u("a.mp4"));
+        b.push(0);
+        assert_eq!(parse_multiselect(&b), vec![r"D:\Movies\a.mp4"]);
+        // 空缓冲
+        assert!(parse_multiselect(&[0, 0]).is_empty());
+        assert!(parse_multiselect(&[]).is_empty());
+    }
 
     #[test]
     fn info_copy_hit_matches_scaled_button_rect() {

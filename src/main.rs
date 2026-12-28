@@ -18,6 +18,7 @@ mod error;
 mod gui;
 mod httpc;
 mod live;
+mod local;
 mod mpv;
 mod parse;
 mod proxy;
