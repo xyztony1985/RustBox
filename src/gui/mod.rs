@@ -937,6 +937,8 @@ pub struct App {
     dl_done_seen: std::collections::HashSet<u64>,
     /// 待确认「取消下载并删临时文件」的任务 id
     dl_confirm: Option<u64>,
+    /// 正在查看「下载信息」弹窗的任务 id（v0.3.55）
+    dl_info: Option<u64>,
     /// 空闲起点：最近一次处于播放 / 投屏的时刻（重启前未完成的任务等空闲 N 秒后自动继续）
     dl_idle_since: Instant,
 
@@ -1142,6 +1144,7 @@ impl App {
             dl_snap,
             dl_done_seen,
             dl_confirm: None,
+            dl_info: None,
             dl_idle_since: Instant::now(),
             native,
             native_path,
@@ -1239,6 +1242,9 @@ impl App {
     }
 
     fn on_enter_route(&mut self) {
+        // 离开原页面时收起下载页的弹窗（确认框 / 信息弹窗）
+        self.dl_confirm = None;
+        self.dl_info = None;
         match self.route {
             Route::Home => {
                 if self.home.is_none() && !self.home_load.is_loading() && !self.sites.is_empty() {
@@ -4182,6 +4188,46 @@ impl App {
                 self.dl_confirm = None;
                 ctx.request_repaint();
             }
+            Act::DlInfo(id) => {
+                self.dl_info = Some(id);
+                ctx.request_repaint();
+            }
+            Act::DlInfoClose => {
+                self.dl_info = None;
+                ctx.request_repaint();
+            }
+            Act::DlCopyUrl(id) => {
+                let url = self
+                    .dl_snap
+                    .iter()
+                    .find(|v| v.task.id == id)
+                    .map(|v| v.task.url.trim().to_string())
+                    .unwrap_or_default();
+                if url.is_empty() {
+                    self.toast("这条任务没有保存下载地址");
+                } else if crate::win::copy_to_clipboard(&url) {
+                    self.toast("已复制下载地址到剪贴板");
+                } else {
+                    self.toast("复制失败，无法写入剪贴板");
+                }
+                ctx.request_repaint();
+            }
+            Act::DlCopyRaw(id) => {
+                let raw = self
+                    .dl_snap
+                    .iter()
+                    .find(|v| v.task.id == id)
+                    .map(|v| v.task.raw_url.trim().to_string())
+                    .unwrap_or_default();
+                if raw.is_empty() {
+                    self.toast("这条任务没有保存原始地址");
+                } else if crate::win::copy_to_clipboard(&raw) {
+                    self.toast("已复制原始地址到剪贴板");
+                } else {
+                    self.toast("复制失败，无法写入剪贴板");
+                }
+                ctx.request_repaint();
+            }
             Act::DlPlay(id) => {
                 let rel = self
                     .dl_snap
@@ -4282,6 +4328,12 @@ impl App {
             }
         }
         self.dl_snap = snap;
+        // 弹窗指向的任务已被移除（取消 / 清除已完成）时自动收起
+        if let Some(id) = self.dl_info {
+            if !self.dl_snap.iter().any(|v| v.task.id == id) {
+                self.dl_info = None;
+            }
+        }
         for name in newly_done {
             self.on_download_finished(&name);
         }
@@ -4414,6 +4466,14 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if self.player.as_ref().map(|p| !p.mini).unwrap_or(false) {
             player::handle_keys(self, ctx);
+            return;
+        }
+        // 下载信息弹窗（v0.3.55）：Esc 关闭
+        if self.dl_info.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.dl_info = None;
+                ctx.request_repaint();
+            }
             return;
         }
         // 下载页确认框（取消下载并删除临时文件）：Esc = 取消

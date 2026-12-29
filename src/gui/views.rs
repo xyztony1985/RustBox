@@ -2291,6 +2291,10 @@ impl App {
                 .unwrap_or_else(|| "该任务".to_string());
             (id, name)
         });
+        // 下载信息弹窗（v0.3.55）：查看下载地址 / 原始地址，支持复制
+        let info: Option<crate::download::Task> = self
+            .dl_info
+            .and_then(|id| tasks.iter().find(|v| v.task.id == id).map(|v| v.task.clone()));
         scope(ui, area, |ui| {
             let avail = ui.available_rect_before_wrap();
             let head = Rect::from_min_size(avail.min, Vec2::new(avail.width(), 44.0));
@@ -2527,9 +2531,41 @@ impl App {
                                 bxx += bw + bgap;
                             }
 
-                            // 文本区
+                            // 查看信息小图标（v0.3.55）：在行内按钮组左侧，点击查看下载地址并复制
+                            let info_r = Rect::from_min_size(
+                                Pos2::new(
+                                    rect.right() - 16.0 - btns_w - 10.0 - 26.0,
+                                    rect.center().y - 13.0,
+                                ),
+                                Vec2::new(26.0, 26.0),
+                            );
+                            let info_resp = theme::hit(ui, info_r, ("dl_row_info", i));
+                            let info_focused = self.focus.push(info_r, Act::DlInfo(t.id));
+                            let info_hot = info_resp.hovered() || info_focused;
+                            let ic_fill = if info_hot { pal.accent_deep } else { pal.card_hi };
+                            let ic_line = if info_hot { pal.accent } else { pal.line };
+                            let ic_glyph = if info_hot { pal.accent_soft } else { pal.dim };
+                            let i_center = info_r.center();
+                            p.circle_filled(i_center, 13.0, ic_fill);
+                            p.circle_stroke(i_center, 13.0, Stroke::new(1.2, ic_line));
+                            // 小写 i：圆点 + 竖条
+                            p.circle_filled(Pos2::new(i_center.x, i_center.y - 4.6), 1.5, ic_glyph);
+                            p.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(i_center.x - 1.35, i_center.y - 1.6),
+                                    Vec2::new(2.7, 7.2),
+                                ),
+                                Rounding::same(1.3),
+                                ic_glyph,
+                            );
+                            theme::ensure_visible(ui, rect, info_focused, self.focus.moved);
+                            if info_resp.clicked() {
+                                self.pending = Some(Act::DlInfo(t.id));
+                            }
+
+                            // 文本区（右侧给信息图标 + 按钮组留位）
                             let tx = ib.right() + 14.0;
-                            let tx_right = rect.right() - 16.0 - btns_w - 14.0;
+                            let tx_right = info_r.left() - 10.0;
                             let text_w_max = (tx_right - tx).max(80.0);
 
                             // 第一行：片名 + 集标签胶囊
@@ -2695,6 +2731,182 @@ impl App {
                     });
             });
         });
+
+        // ── 下载信息弹窗（v0.3.55）：查看下载地址 / 原始地址并复制；点遮罩 / 关闭 / Esc 收起
+        if let Some(t) = info.as_ref() {
+            let full = rect;
+            let p = ui.painter().clone();
+            let bg = theme::hit(ui, full, ("dl_modal_bg_info", t.id));
+            p.rect_filled(full, Rounding::ZERO, pal.overlay);
+            let w = 600.0f32.min((full.width() - 24.0).max(300.0));
+            let pad = 22.0;
+            let inner_w = w - pad * 2.0;
+            let raw_url = t.raw_url.trim();
+            let has_raw = !raw_url.is_empty() && raw_url != t.url.trim();
+            let url_h = measure_wrapped(ui, &t.url, 12.5, inner_w, 4).max(18.0);
+            let raw_h = if has_raw {
+                measure_wrapped(ui, raw_url, 12.5, inner_w, 4).max(18.0)
+            } else {
+                0.0
+            };
+            let y_label = 80.0;
+            let y_url = y_label + 34.0;
+            let y_after_url = y_url + url_h + 14.0;
+            let y_raw_label = y_after_url;
+            let y_raw = y_raw_label + 34.0;
+            let y_after_raw = if has_raw { y_raw + raw_h + 14.0 } else { y_after_url };
+            let y_save = y_after_raw;
+            let y_btns = y_save + 18.0 + 14.0;
+            let h = y_btns + 34.0 + 20.0;
+            let card = Rect::from_center_size(full.center(), Vec2::new(w, h));
+            theme::float_shadow(&p, card, theme::R_PANEL);
+            theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
+            p.rect_stroke(
+                card,
+                Rounding::same(theme::R_PANEL),
+                Stroke::new(1.0, pal.line),
+            );
+            let ox = card.left() + pad;
+            let oy = card.top();
+            p.text(
+                Pos2::new(ox, oy + 20.0),
+                Align2::LEFT_TOP,
+                "下载信息",
+                egui::FontId::proportional(16.5),
+                pal.text,
+            );
+            let kind = match t.kind {
+                crate::download::DlKind::Hls => "HLS（m3u8）",
+                crate::download::DlKind::Direct => "直链文件",
+            };
+            let sub = theme::truncate(&format!("{} · {}", t.display_name(), kind), inner_w, 13.0);
+            p.text(
+                Pos2::new(ox, oy + 46.0),
+                Align2::LEFT_TOP,
+                &sub,
+                egui::FontId::proportional(13.0),
+                pal.dim,
+            );
+            p.line_segment(
+                [Pos2::new(ox, oy + 70.0), Pos2::new(card.right() - pad, oy + 70.0)],
+                Stroke::new(1.0, pal.line),
+            );
+
+            // 下载地址
+            p.text(
+                Pos2::new(ox, oy + y_label + 15.0),
+                Align2::LEFT_CENTER,
+                "下载地址",
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+            let r_copy = Rect::from_min_size(
+                Pos2::new(card.right() - pad - 100.0, oy + y_label),
+                Vec2::new(100.0, 30.0),
+            );
+            let resp_copy = theme::hit(ui, r_copy, ("dl_info_copy_url", t.id));
+            let foc_copy = self.focus.push(r_copy, Act::DlCopyUrl(t.id));
+            theme::draw_button(&p, r_copy, foc_copy, resp_copy.hovered(), "复制地址", true);
+            if resp_copy.clicked() {
+                self.pending = Some(Act::DlCopyUrl(t.id));
+            }
+            if t.url.trim().is_empty() {
+                p.text(
+                    Pos2::new(ox, oy + y_url),
+                    Align2::LEFT_TOP,
+                    "（未记录下载地址）",
+                    egui::FontId::proportional(12.5),
+                    pal.faint,
+                );
+            } else {
+                theme::wrapped(
+                    &p,
+                    Rect::from_min_size(Pos2::new(ox, oy + y_url), Vec2::new(inner_w, url_h)),
+                    &t.url,
+                    12.5,
+                    pal.text,
+                    4,
+                );
+            }
+
+            // 原始地址（与下载地址不同时才有）
+            if has_raw {
+                p.text(
+                    Pos2::new(ox, oy + y_raw_label + 15.0),
+                    Align2::LEFT_CENTER,
+                    "原始地址",
+                    egui::FontId::proportional(12.5),
+                    pal.dim,
+                );
+                let r_raw = Rect::from_min_size(
+                    Pos2::new(card.right() - pad - 124.0, oy + y_raw_label),
+                    Vec2::new(124.0, 30.0),
+                );
+                let resp_raw = theme::hit(ui, r_raw, ("dl_info_copy_raw", t.id));
+                let foc_raw = self.focus.push(r_raw, Act::DlCopyRaw(t.id));
+                theme::draw_button(
+                    &p,
+                    r_raw,
+                    foc_raw,
+                    resp_raw.hovered(),
+                    "复制原始地址",
+                    false,
+                );
+                if resp_raw.clicked() {
+                    self.pending = Some(Act::DlCopyRaw(t.id));
+                }
+                theme::wrapped(
+                    &p,
+                    Rect::from_min_size(Pos2::new(ox, oy + y_raw), Vec2::new(inner_w, raw_h)),
+                    raw_url,
+                    12.5,
+                    pal.dim,
+                    4,
+                );
+            }
+
+            // 保存位置
+            let save_path = self
+                .dl
+                .dir()
+                .join(&t.file_rel)
+                .to_string_lossy()
+                .to_string();
+            let save_line = theme::truncate(&format!("保存位置：{}", save_path), inner_w, 12.5);
+            p.text(
+                Pos2::new(ox, oy + y_save),
+                Align2::LEFT_TOP,
+                &save_line,
+                egui::FontId::proportional(12.5),
+                pal.dim,
+            );
+
+            // 底部：左提示 + 右「关闭」
+            p.text(
+                Pos2::new(ox, oy + y_btns + 17.0),
+                Align2::LEFT_CENTER,
+                "Esc 关闭",
+                egui::FontId::proportional(11.5),
+                pal.faint,
+            );
+            let r_close = Rect::from_min_size(
+                Pos2::new(card.right() - pad - 96.0, oy + y_btns),
+                Vec2::new(96.0, 34.0),
+            );
+            let resp_close = theme::hit(ui, r_close, ("dl_info_close", t.id));
+            let foc_close = self.focus.push(r_close, Act::DlInfoClose);
+            theme::draw_button(&p, r_close, foc_close, resp_close.hovered(), "关闭", false);
+            if resp_close.clicked() {
+                self.pending = Some(Act::DlInfoClose);
+            }
+            if bg.clicked() {
+                let outside = ui
+                    .input(|i| i.pointer.interact_pos().map(|q| !card.contains(q)).unwrap_or(true));
+                if outside {
+                    self.pending = Some(Act::DlInfoClose);
+                }
+            }
+        }
 
         // ── 取消确认弹窗（遮罩 + 卡片）：点击遮罩不关闭，Esc = 继续下载
         if let Some((id, name)) = confirm {

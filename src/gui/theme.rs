@@ -278,6 +278,13 @@ pub enum Act {
     /// 确认 / 取消「取消下载并删除临时文件」
     DlConfirmYes,
     DlConfirmNo,
+    /// 查看下载信息（v0.3.55：弹出下载地址 / 原始地址，支持复制）
+    DlInfo(u64),
+    /// 关闭下载信息弹窗
+    DlInfoClose,
+    /// 复制任务的下载地址 / 原始地址到剪贴板
+    DlCopyUrl(u64),
+    DlCopyRaw(u64),
     DetailSource(usize),
     DetailEp(usize),
     Favorite,

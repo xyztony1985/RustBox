@@ -230,6 +230,19 @@ pub fn downloads_dir(data_dir: &Path) -> PathBuf {
     }
 }
 
+/// 把（可能相对的）路径按当前工作目录补成绝对路径（v0.3.55）。
+/// 相对路径的下载目录会传给带 `current_dir` 的外部进程（ffmpeg），
+/// 子进程会按自己的新工作目录解析相对输出路径导致找不到文件，所以下载目录与任务表一律用绝对路径。
+pub fn abs_path(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(p),
+        Err(_) => p.to_path_buf(),
+    }
+}
+
 /// 清理文件名里的 Windows 非法字符（`<>:"/\|?*` 与控制字符），折叠空白、去尾部点 / 空格，限长 60 字符。
 pub fn sanitize_name(s: &str) -> String {
     let mut out = String::new();
@@ -554,8 +567,8 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(rt: tokio::runtime::Handle, data_dir: &Path) -> Self {
-        let dir = downloads_dir(data_dir);
-        let state_path = data_dir.join("downloads.json");
+        let dir = abs_path(&downloads_dir(data_dir));
+        let state_path = abs_path(&data_dir.join("downloads.json"));
         let http = reqwest::Client::builder()
             .user_agent(crate::util::DEFAULT_UA)
             .connect_timeout(Duration::from_secs(15))
@@ -1549,7 +1562,8 @@ async fn finalize_hls(
         let out = work.join("out.part");
         let _ = std::fs::remove_file(&out);
         let w2 = work.to_path_buf();
-        let o2 = out.clone();
+        // 子进程工作目录已切到任务临时目录：输入 / 输出都传相对文件名，
+        // 避免绝对路径（尤其含中文或较长时）被 ffmpeg 按错误基准解析（v0.3.55）。
         let res = tokio::task::spawn_blocking(move || {
             std::process::Command::new(&ff)
                 .args([
@@ -1567,8 +1581,8 @@ async fn finalize_hls(
                     "+faststart",
                     "-f",
                     "mp4",
+                    "out.part",
                 ])
-                .arg(&o2)
                 .current_dir(&w2)
                 .output()
         })
@@ -1659,6 +1673,31 @@ mod tests {
         assert_eq!(downloads_dir(Path::new("data")), PathBuf::from("downloads"));
         assert_eq!(downloads_dir(Path::new("D:\\RustBox\\data")), PathBuf::from("D:\\RustBox\\downloads"));
         assert_eq!(downloads_dir(Path::new("/opt/rb/data")), PathBuf::from("/opt/rb/downloads"));
+    }
+
+    #[test]
+    fn abs_path_keeps_absolute_and_resolves_relative() {
+        let abs = std::env::temp_dir().join("rb_dl_abs_test");
+        assert_eq!(abs_path(&abs), abs);
+        let rel = abs_path(Path::new("data"));
+        assert!(rel.is_absolute());
+        assert!(rel.ends_with("data"));
+        assert_eq!(rel, std::env::current_dir().unwrap().join("data"));
+    }
+
+    #[test]
+    fn manager_downloads_dir_is_absolute_for_relative_data_dir() {
+        // 默认 `--data-dir data` 是相对路径：下载目录必须补成绝对路径，否则 ffmpeg 在
+        // current_dir(任务临时目录) 下会按新目录解析相对输出路径而合并失败（v0.3.55 回归）
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mgr = {
+            let _g = rt.enter();
+            DownloadManager::new(tokio::runtime::Handle::current(), Path::new("data"))
+        };
+        assert!(mgr.dir().is_absolute(), "dir={:?}", mgr.dir());
+        assert_eq!(mgr.dir(), cwd.join(DOWNLOADS_DIR_NAME));
+        assert_eq!(mgr.state_path(), cwd.join("data").join("downloads.json"));
     }
 
     #[test]
