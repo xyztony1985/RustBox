@@ -507,6 +507,7 @@ impl App {
                 .id(fid)
                 .hint_text("筛选频道（名称 / 标签）")
                 .font(egui::FontId::proportional(13.0))
+                .vertical_align(egui::Align::Center)
                 .margin(egui::Margin {
                     left: 31.0,
                     right: 8.0,
@@ -2073,6 +2074,7 @@ impl App {
                     .frame(false)
                     .hint_text("搜索本地视频（文件名 / 文件夹）")
                     .font(egui::FontId::proportional(13.0))
+                    .vertical_align(egui::Align::Center)
                     .margin(egui::Margin {
                         left: 32.0,
                         right: 26.0,
@@ -3202,6 +3204,7 @@ impl App {
                             .frame(false)
                             .hint_text("粘贴订阅地址，回车或点右侧「加载」")
                             .font(egui::FontId::proportional(15.0))
+                            .vertical_align(egui::Align::Center)
                             .margin(egui::Margin::symmetric(12.0, 10.0)),
                     );
                     if resp.has_focus() {

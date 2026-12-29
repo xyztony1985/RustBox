@@ -4865,6 +4865,7 @@ impl App {
                 .frame(false)
                 .hint_text("搜索片名，回车搜索")
                 .font(egui::FontId::proportional(14.5))
+                .vertical_align(egui::Align::Center)
                 .margin(egui::Margin {
                     left: 34.0,
                     right: 8.0,
