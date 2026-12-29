@@ -6577,6 +6577,19 @@ pub(crate) fn cast_panel_metrics(rows: usize) -> (f32, f32, f32, f32) {
     (166.0 + list_h, list_top, btn_y, hint_y)
 }
 
+/// 投屏面板设备行右侧状态（v0.3.58）：返回 `(是否画勾, 右侧说明文字)`。
+/// 勾只在真正连上（`connected` = 已投屏到该设备）后才画；已选中但还在连接（`busy && selected`）只显示
+/// 「连接中…」，不提前打勾；连上后显示「已投屏」+ 勾（面板此时通常已关闭，重开面板可见）。
+pub(crate) fn cast_row_mark(selected: bool, connected: bool, busy: bool) -> (bool, Option<&'static str>) {
+    if connected {
+        (true, Some("已投屏"))
+    } else if busy && selected {
+        (false, Some("连接中…"))
+    } else {
+        (false, None)
+    }
+}
+
 /// 投屏面板底部一行短状态（v0.3.39 方案 A）：缺组件（琥珀警示）/ 已开兼容（中继说明）/ 默认（局域网提示）。
 pub(crate) fn cast_hint(compat: bool, ffmpeg_missing: bool) -> (&'static str, CastHintTone) {
     if compat && ffmpeg_missing {
@@ -6806,15 +6819,13 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                         if picked { pal.accent_soft } else { pal.dim },
                     );
                     if picked {
+                        // v0.3.58：右侧勾只在连上（已投屏）后才画；连接中只显示「连接中…」（文字与勾位右对齐留位，
+                        // 连上后文字位置不跳、勾直接出现在预留位）
                         let cc = Pos2::new(r.right() - 24.0, r.center().y);
-                        theme::icon_check(&p, cc, 20.0, pal.accent);
-                        let label = if connected {
-                            Some("已投屏")
-                        } else if s.busy && selected {
-                            Some("连接中…")
-                        } else {
-                            None
-                        };
+                        let (check, label) = cast_row_mark(selected, connected, s.busy);
+                        if check {
+                            theme::icon_check(&p, cc, 20.0, pal.accent);
+                        }
                         if let Some(label) = label {
                             p.text(
                                 Pos2::new(cc.x - 18.0, r.center().y),
@@ -8381,6 +8392,21 @@ mod tests {
         assert_eq!(h9, 166.0 + 6.0 * 44.0);
         // 旧版 201 + list_h（独立的兼容开关行 + 两行错误提示）并入动作栏后，面板矮 35px
         assert_eq!(h3, 201.0 + 132.0 - 35.0);
+    }
+
+    #[test]
+    fn cast_row_check_appears_only_after_connected() {
+        // 选中并连接中：只显示「连接中…」，不画勾
+        assert_eq!(cast_row_mark(true, false, true), (false, Some("连接中…")));
+        // 连上（已投屏）：才画勾，并显示「已投屏」
+        assert_eq!(cast_row_mark(true, true, false), (true, Some("已投屏")));
+        // 已投屏时若又在忙（换集 / 重连下发中）：仍算已连接，保持勾
+        assert_eq!(cast_row_mark(true, true, true), (true, Some("已投屏")));
+        // 选中但未在连接（例如上次连接失败留在选中态）：高亮仍在，但不打勾也不显示文字
+        assert_eq!(cast_row_mark(true, false, false), (false, None));
+        // 只是别的行在连接：未选中的行不显示任何右侧内容
+        assert_eq!(cast_row_mark(false, false, true), (false, None));
+        assert_eq!(cast_row_mark(false, false, false), (false, None));
     }
 
     #[test]

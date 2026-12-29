@@ -6,6 +6,12 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.58] - 2026-12-29
+
+### 优化
+
+- **投屏面板选中项连上之后才打勾**：点选设备后该行保持高亮并显示「连接中…」，但右侧不再提前画勾；真正连接成功（已投屏）后才显示「已投屏」+ 右侧勾。连接中文字与连上后的勾共用右侧位置（文字位置不跳），新增纯函数 `cast_row_mark(selected, connected, busy)` 与单测 `cast_row_check_appears_only_after_connected`。
+
 ## [v0.3.57] - 2026-12-29
 
 ### 修复
