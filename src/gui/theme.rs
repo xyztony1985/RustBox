@@ -118,7 +118,7 @@ pub const LIGHT_PAL: Palette = Palette {
     accent_deep: Color32::from_rgb(255, 236, 196),
     accent_soft: Color32::from_rgb(124, 72, 0),
     accent_text: Color32::from_rgb(36, 24, 4),
-    ring_strong: Color32::from_rgb(150, 90, 0),
+    ring_strong: Color32::from_rgb(255, 226, 168),
     ok: Color32::from_rgb(20, 148, 90),
     warn: Color32::from_rgb(188, 112, 0),
     bad: Color32::from_rgb(206, 50, 50),
@@ -278,11 +278,7 @@ pub enum Act {
     /// 确认 / 取消「取消下载并删除临时文件」
     DlConfirmYes,
     DlConfirmNo,
-    /// 查看下载信息（v0.3.55：弹出下载地址 / 原始地址，支持复制）
-    DlInfo(u64),
-    /// 关闭下载信息弹窗
-    DlInfoClose,
-    /// 复制任务的下载地址 / 原始地址到剪贴板
+    /// 复制任务的下载地址 / 原始地址到剪贴板（v0.3.55；v0.3.56 起在悬停信息浮窗内）
     DlCopyUrl(u64),
     DlCopyRaw(u64),
     DetailSource(usize),
@@ -659,16 +655,32 @@ pub fn float_shadow(p: &egui::Painter, rect: Rect, radius: f32) {
     }
 }
 
+/// 焦点环（v0.3.56 统一收细）：2px 描边、贴边外扩 1px。取代原先 2.5px 外扩 1.5px 的粗环
+/// （浅色主题下粗环尤其突兀），按钮、芯片、标签、卡片与输入框的键盘焦点统一走这里。
+pub fn focus_ring(p: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    p.rect_stroke(
+        rect.expand(1.0),
+        Rounding::same(radius + 1.0),
+        Stroke::new(2.0, color),
+    );
+}
+
+/// 强调色 / 危险色实心按钮的焦点态（v0.3.56）：内嵌 1.5px 亮色细环，不外扩、不再加粗外框。
+pub fn focus_ring_inset(p: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    let k = 1.75;
+    p.rect_stroke(
+        rect.shrink(k),
+        Rounding::same((radius - k).max(2.0)),
+        Stroke::new(1.5, color),
+    );
+}
+
 /// 卡片 / 面板底色 + 焦点描边。
 pub fn panel_box(p: &egui::Painter, rect: Rect, fill: Color32, focused: bool, radius: f32) {
     let pal = palette();
     p.rect_filled(rect, Rounding::same(radius), fill);
     if focused {
-        p.rect_stroke(
-            rect.expand(1.5),
-            Rounding::same(radius + 1.5),
-            Stroke::new(2.5, pal.accent),
-        );
+        focus_ring(p, rect, radius, pal.accent);
     }
 }
 
@@ -765,11 +777,7 @@ pub fn draw_chip_with(
         p.rect_stroke(rect, Rounding::same(R_CHIP), Stroke::new(1.0, border));
     }
     if focused {
-        p.rect_stroke(
-            rect.expand(1.5),
-            Rounding::same(R_CHIP + 1.5),
-            Stroke::new(2.5, pal.accent),
-        );
+        focus_ring(p, rect, R_CHIP, pal.accent);
     }
     let s = truncate(label, rect.width() - 16.0, size);
     p.text(
@@ -832,18 +840,10 @@ pub fn draw_button_with_sub(
         p.rect_stroke(rect, Rounding::same(R_BTN), Stroke::new(1.0, border));
     }
     if focused && !primary {
-        p.rect_stroke(
-            rect.expand(1.5),
-            Rounding::same(R_BTN + 1.5),
-            Stroke::new(2.5, pal.accent),
-        );
+        focus_ring(p, rect, R_BTN, pal.accent);
     }
     if focused && primary {
-        p.rect_stroke(
-            rect.expand(2.0),
-            Rounding::same(R_BTN + 2.0),
-            Stroke::new(3.0, pal.ring_strong),
-        );
+        focus_ring_inset(p, rect, R_BTN, pal.ring_strong);
     }
     match sub {
         None => {
@@ -879,6 +879,35 @@ pub fn draw_button_with_sub(
             );
         }
     }
+}
+
+/// 紧凑小按钮（v0.3.56：悬停浮窗里的「复制地址 / 复制原始地址 / 打开位置」等，高约 24、字号 12）。
+/// 仅鼠标悬停态（不参与键盘焦点列表）。
+pub fn draw_button_small(p: &egui::Painter, rect: Rect, hovered: bool, label: &str, primary: bool) {
+    let pal = palette();
+    let r = 7.0;
+    let (fill, tc) = if primary {
+        (
+            if hovered { mix(pal.accent, Color32::WHITE, 0.10) } else { pal.accent },
+            pal.accent_text,
+        )
+    } else if hovered {
+        (pal.card_hi, pal.text)
+    } else {
+        (pal.card, pal.btn_text)
+    };
+    p.rect_filled(rect, Rounding::same(r), fill);
+    if !primary {
+        let border = if hovered { mix(pal.line, pal.accent, 0.5) } else { pal.line };
+        p.rect_stroke(rect, Rounding::same(r), Stroke::new(1.0, border));
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        tc,
+    );
 }
 
 // ───────────────────────────── 矢量小图标 ─────────────────────────────

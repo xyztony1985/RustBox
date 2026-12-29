@@ -937,7 +937,8 @@ pub struct App {
     dl_done_seen: std::collections::HashSet<u64>,
     /// 待确认「取消下载并删临时文件」的任务 id
     dl_confirm: Option<u64>,
-    /// 正在查看「下载信息」弹窗的任务 id（v0.3.55）
+    /// 正在显示「下载信息」悬停浮窗的任务 id（v0.3.55 点击弹窗；v0.3.56 改为悬停图标出现，
+    /// 由 `view_download` 每帧按指针位置维护）
     dl_info: Option<u64>,
     /// 空闲起点：最近一次处于播放 / 投屏的时刻（重启前未完成的任务等空闲 N 秒后自动继续）
     dl_idle_since: Instant,
@@ -4188,14 +4189,6 @@ impl App {
                 self.dl_confirm = None;
                 ctx.request_repaint();
             }
-            Act::DlInfo(id) => {
-                self.dl_info = Some(id);
-                ctx.request_repaint();
-            }
-            Act::DlInfoClose => {
-                self.dl_info = None;
-                ctx.request_repaint();
-            }
             Act::DlCopyUrl(id) => {
                 let url = self
                     .dl_snap
@@ -4315,7 +4308,7 @@ impl App {
     // ───────────── 下载（v0.3.54） ─────────────
 
     /// 每帧轮询下载任务：刷新快照、处理完成事件（toast + 自动登记本地页「下载」分组）、空闲自动继续。
-    fn poll_downloads(&mut self, ctx: &egui::Context) {
+    fn poll_downloads(&mut self, _ctx: &egui::Context) {
         use crate::download::DlState;
         let snap = self.dl.snapshot();
         self.dl_done_seen
@@ -4466,14 +4459,6 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if self.player.as_ref().map(|p| !p.mini).unwrap_or(false) {
             player::handle_keys(self, ctx);
-            return;
-        }
-        // 下载信息弹窗（v0.3.55）：Esc 关闭
-        if self.dl_info.is_some() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.dl_info = None;
-                ctx.request_repaint();
-            }
             return;
         }
         // 下载页确认框（取消下载并删除临时文件）：Esc = 取消
@@ -4767,11 +4752,7 @@ impl App {
                 p.rect_filled(rect, Rounding::same(theme::R_BTN), fill);
             }
             if focused {
-                p.rect_stroke(
-                    rect.expand(1.5),
-                    Rounding::same(theme::R_BTN + 1.5),
-                    Stroke::new(2.5, pal.accent),
-                );
+                theme::focus_ring(&p, rect, theme::R_BTN, pal.accent);
             }
             let tc = if active {
                 pal.accent_soft
@@ -4827,11 +4808,7 @@ impl App {
             pal.panel
         };
         if tfoc {
-            p.rect_stroke(
-                tbtn.expand(1.5),
-                Rounding::same(theme::R_BTN + 1.5),
-                Stroke::new(2.5, pal.accent),
-            );
+            theme::focus_ring(&p, tbtn, theme::R_BTN, pal.accent);
         }
         if theme::is_dark() {
             theme::icon_moon(&p, tbtn.center(), 9.5, pal.accent, tbg);

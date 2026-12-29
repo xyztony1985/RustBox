@@ -4072,11 +4072,7 @@ pub(crate) fn draw_cast_active_button(
     p.rect_filled(rect, Rounding::same(theme::R_BTN), fill);
     p.rect_stroke(rect, Rounding::same(theme::R_BTN), Stroke::new(1.5_f32, pal.ok));
     if focused {
-        p.rect_stroke(
-            rect.expand(1.5),
-            Rounding::same(theme::R_BTN + 1.5),
-            Stroke::new(2.5_f32, pal.ok),
-        );
+        theme::focus_ring(p, rect, theme::R_BTN, pal.ok);
     }
     p.text(
         rect.center(),

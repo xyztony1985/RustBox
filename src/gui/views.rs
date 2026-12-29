@@ -104,6 +104,61 @@ fn measure_wrapped(ui: &Ui, text: &str, size: f32, width: f32, max_lines: usize)
     ui.painter().layout_job(job).size().y
 }
 
+const DL_INFO_POP_W: f32 = 500.0;
+const DL_INFO_POP_PAD: f32 = 16.0;
+
+/// 下载信息悬停浮窗（v0.3.56）的内容度量：宽固定 500，高按内容（地址折行最多 3 行、保存位置最多 2 行）。
+struct DlInfoPopupLayout {
+    w: f32,
+    h: f32,
+    url_h: f32,
+    raw_h: f32,
+    path_h: f32,
+    has_raw: bool,
+}
+
+fn dl_info_popup_layout(ui: &Ui, t: &crate::download::Task, save_path: &str) -> DlInfoPopupLayout {
+    let inner = DL_INFO_POP_W - DL_INFO_POP_PAD * 2.0;
+    let url = t.url.trim();
+    let raw = t.raw_url.trim();
+    let has_raw = !raw.is_empty() && raw != url;
+    let url_h = if url.is_empty() {
+        18.0
+    } else {
+        measure_wrapped(ui, url, 12.5, inner, 3).max(18.0)
+    };
+    let raw_h = if has_raw {
+        measure_wrapped(ui, raw, 12.5, inner, 3).max(18.0)
+    } else {
+        0.0
+    };
+    let path_h = measure_wrapped(ui, save_path, 12.0, inner, 2).max(16.0);
+    let mut h = DL_INFO_POP_PAD;
+    h += 24.0 + 6.0 + url_h; // 下载地址标签行 + 地址文本
+    if has_raw {
+        h += 10.0 + 24.0 + 6.0 + raw_h;
+    }
+    h += 10.0 + 1.0 + 10.0 + 24.0 + 6.0 + path_h; // 分隔线 + 保存位置块
+    h += DL_INFO_POP_PAD;
+    DlInfoPopupLayout {
+        w: DL_INFO_POP_W,
+        h,
+        url_h,
+        raw_h,
+        path_h,
+        has_raw,
+    }
+}
+
+/// 浮窗卡片矩形：紧贴信息图标左侧（右缘 = 图标左缘 − 2px）、纵向以图标居中，并夹在 `bounds` 内。
+fn dl_info_popup_rect(anchor: Rect, lay: &DlInfoPopupLayout, bounds: Rect) -> Rect {
+    let x1 = (anchor.left() - 2.0).max(bounds.left() + 8.0 + lay.w);
+    let x0 = x1 - lay.w;
+    let max_y = (bounds.bottom() - 8.0 - lay.h).max(bounds.top() + 8.0);
+    let y0 = (anchor.center().y - lay.h * 0.5).clamp(bounds.top() + 8.0, max_y);
+    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(lay.w, lay.h))
+}
+
 /// 频道响应时间徽标：文字 + 颜色（≤300ms 绿 / ≤900ms 琥珀 / 更慢或失败 红 / 未测 灰）。
 fn probe_badge(pal: &Palette, st: ProbeState) -> (String, Color32) {
     match st {
@@ -460,19 +515,11 @@ impl App {
                 }),
         );
         if resp.has_focus() {
-            p.rect_stroke(
-                filter_rect.expand(1.5),
-                Rounding::same(theme::R_CHIP + 1.5),
-                Stroke::new(2.0, pal.accent),
-            );
+            theme::focus_ring(&p, filter_rect, theme::R_CHIP, pal.accent);
         }
         let ffoc = self.focus.push(filter_rect, Act::FocusSiteFilter);
         if ffoc && !resp.has_focus() {
-            p.rect_stroke(
-                filter_rect.expand(1.5),
-                Rounding::same(theme::R_CHIP + 1.5),
-                Stroke::new(2.5, pal.accent),
-            );
+            theme::focus_ring(&p, filter_rect, theme::R_CHIP, pal.accent);
         }
         y += 34.0 + 8.0;
 
@@ -645,7 +692,7 @@ impl App {
             p.rect_filled(r, Rounding::same(radius), pal.card_hi);
         }
         if focused {
-            p.rect_stroke(r.expand(1.0), Rounding::same(radius + 1.0), Stroke::new(2.5, pal.accent));
+            theme::focus_ring(&p, r, radius, pal.accent);
         }
         p.text(
             Pos2::new(r.left() + 28.0, r.center().y),
@@ -702,7 +749,7 @@ impl App {
             p.rect_filled(r, Rounding::same(radius), pal.card_hi);
         }
         if focused {
-            p.rect_stroke(r.expand(1.0), Rounding::same(radius + 1.0), Stroke::new(2.5, pal.accent));
+            theme::focus_ring(&p, r, radius, pal.accent);
         }
         // 左：状态圆点 + 响应时间
         let (badge, bcol) = probe_badge(&pal, probe);
@@ -1424,11 +1471,7 @@ impl App {
                                 pal.accent_soft,
                             );
                             if f {
-                                p.rect_stroke(
-                                    r.expand(1.5),
-                                    Rounding::same(theme::R_BTN + 1.5),
-                                    Stroke::new(2.5, pal.accent),
-                                );
+                                theme::focus_ring(&p, *r, theme::R_BTN, pal.accent);
                             }
                         } else {
                             theme::draw_button(&p, *r, f, hov, label, *primary);
@@ -1723,7 +1766,7 @@ impl App {
                                 );
                             }
                             if focused {
-                                p.rect_stroke(rect.expand(1.0), Rounding::same(radius + 1.0), Stroke::new(2.5, pal.accent));
+                                theme::focus_ring(&p, rect, radius, pal.accent);
                             }
                             let tc = if active {
                                 pal.accent_soft
@@ -1944,11 +1987,7 @@ impl App {
                                 );
                             }
                             if focused {
-                                p.rect_stroke(
-                                    rect.expand(1.0),
-                                    Rounding::same(radius + 1.0),
-                                    Stroke::new(2.5, pal.accent),
-                                );
+                                theme::focus_ring(&p, rect, radius, pal.accent);
                             }
                             let tc = if active {
                                 pal.accent_soft
@@ -2042,18 +2081,8 @@ impl App {
                     }),
             );
             let sfoc = self.focus.push(search_rect, Act::FocusLocalSearch);
-            if sresp.has_focus() {
-                rp.rect_stroke(
-                    search_rect.expand(0.5),
-                    Rounding::same(theme::R_BTN + 0.5),
-                    Stroke::new(2.0, pal.accent),
-                );
-            } else if sfoc {
-                rp.rect_stroke(
-                    search_rect.expand(1.5),
-                    Rounding::same(theme::R_BTN + 1.5),
-                    Stroke::new(2.5, pal.accent),
-                );
+            if sresp.has_focus() || sfoc {
+                theme::focus_ring(&rp, search_rect, theme::R_BTN, pal.accent);
             }
             if sresp.changed() {
                 self.local.shown = crate::local::filter_entries(&self.local.base, &self.local.query);
@@ -2160,11 +2189,7 @@ impl App {
                                 ),
                             );
                             if focused {
-                                p.rect_stroke(
-                                    rect.expand(1.5),
-                                    Rounding::same(15.5),
-                                    Stroke::new(2.5, pal.accent),
-                                );
+                                theme::focus_ring(&p, rect, 14.0, pal.accent);
                             }
                             // 左侧播放图标块
                             let ib = Rect::from_min_size(
@@ -2291,10 +2316,9 @@ impl App {
                 .unwrap_or_else(|| "该任务".to_string());
             (id, name)
         });
-        // 下载信息弹窗（v0.3.55）：查看下载地址 / 原始地址，支持复制
-        let info: Option<crate::download::Task> = self
-            .dl_info
-            .and_then(|id| tasks.iter().find(|v| v.task.id == id).map(|v| v.task.clone()));
+        // 行内信息图标几何（v0.3.56：悬停 / 聚焦时弹出「下载信息」浮窗，见下）
+        let mut icon_rects: Vec<(u64, Rect)> = Vec::new();
+        let mut popup_anchor: Option<(u64, Rect)> = None;
         scope(ui, area, |ui| {
             let avail = ui.available_rect_before_wrap();
             let head = Rect::from_min_size(avail.min, Vec2::new(avail.width(), 44.0));
@@ -2498,7 +2522,7 @@ impl App {
                                     btns.push(("重试", Act::DlResume(t.id), true));
                                 }
                                 DlState::Done => {
-                                    btns.push(("位置", Act::DlOpenFile(t.id), false));
+                                    // v0.3.56：已完成行只留「播放」；查看保存位置改到信息图标的悬停浮窗里
                                     btns.push(("播放", Act::DlPlay(t.id), true));
                                 }
                             }
@@ -2531,7 +2555,8 @@ impl App {
                                 bxx += bw + bgap;
                             }
 
-                            // 查看信息小图标（v0.3.55）：在行内按钮组左侧，点击查看下载地址并复制
+                            // 查看信息小图标（v0.3.55）：行内按钮组左侧；v0.3.56 改为悬停 / 聚焦弹出信息浮窗
+                            // （键盘聚焦时 Enter 等同「复制地址」）
                             let info_r = Rect::from_min_size(
                                 Pos2::new(
                                     rect.right() - 16.0 - btns_w - 10.0 - 26.0,
@@ -2539,9 +2564,13 @@ impl App {
                                 ),
                                 Vec2::new(26.0, 26.0),
                             );
+                            icon_rects.push((t.id, info_r));
                             let info_resp = theme::hit(ui, info_r, ("dl_row_info", i));
-                            let info_focused = self.focus.push(info_r, Act::DlInfo(t.id));
+                            let info_focused = self.focus.push(info_r, Act::DlCopyUrl(t.id));
                             let info_hot = info_resp.hovered() || info_focused;
+                            if info_resp.hovered() || info_focused {
+                                popup_anchor = Some((t.id, info_r));
+                            }
                             let ic_fill = if info_hot { pal.accent_deep } else { pal.card_hi };
                             let ic_line = if info_hot { pal.accent } else { pal.line };
                             let ic_glyph = if info_hot { pal.accent_soft } else { pal.dim };
@@ -2559,9 +2588,6 @@ impl App {
                                 ic_glyph,
                             );
                             theme::ensure_visible(ui, rect, info_focused, self.focus.moved);
-                            if info_resp.clicked() {
-                                self.pending = Some(Act::DlInfo(t.id));
-                            }
 
                             // 文本区（右侧给信息图标 + 按钮组留位）
                             let tx = ib.right() + 14.0;
@@ -2706,205 +2732,215 @@ impl App {
                             let g = p.layout_job(job);
                             p.galley(Pos2::new(tx, rect.top() + 28.0 + 12.0), g, pal.dim);
 
-                            // 第三行：进度条
                             let bar = Rect::from_min_size(
                                 Pos2::new(tx, rect.top() + 68.0),
                                 Vec2::new((rect.right() - 16.0 - tx).max(20.0), 6.0),
                             );
-                            p.rect_filled(bar, Rounding::same(3.0), pal.line);
-                            let frac = t.fraction();
-                            if frac > 0.0 || t.state == DlState::Done {
-                                let fill_col = match t.state {
-                                    DlState::Done => pal.ok,
-                                    DlState::Failed => pal.bad,
-                                    DlState::Paused => theme::mix(pal.accent, pal.line, 0.45),
-                                    _ => pal.accent,
-                                };
-                                let fw = (bar.width() * frac).clamp(6.0, bar.width());
-                                let fr = Rect::from_min_size(
-                                    bar.min,
-                                    Vec2::new(fw, bar.height()),
-                                );
-                                p.rect_filled(fr, Rounding::same(3.0), fill_col);
+                            // 已完成任务不画进度条（v0.3.56：去掉已完成行的整条进度条）
+                            if t.state != DlState::Done {
+                                p.rect_filled(bar, Rounding::same(3.0), pal.line);
+                                let frac = t.fraction();
+                                if frac > 0.0 {
+                                    let fill_col = match t.state {
+                                        DlState::Failed => pal.bad,
+                                        DlState::Paused => theme::mix(pal.accent, pal.line, 0.45),
+                                        _ => pal.accent,
+                                    };
+                                    let fw = (bar.width() * frac).clamp(6.0, bar.width());
+                                    let fr = Rect::from_min_size(
+                                        bar.min,
+                                        Vec2::new(fw, bar.height()),
+                                    );
+                                    p.rect_filled(fr, Rounding::same(3.0), fill_col);
+                                }
                             }
                         }
                     });
             });
         });
 
-        // ── 下载信息弹窗（v0.3.55）：查看下载地址 / 原始地址并复制；点遮罩 / 关闭 / Esc 收起
-        if let Some(t) = info.as_ref() {
-            let full = rect;
-            let p = ui.painter().clone();
-            let bg = theme::hit(ui, full, ("dl_modal_bg_info", t.id));
-            p.rect_filled(full, Rounding::ZERO, pal.overlay);
-            let w = 600.0f32.min((full.width() - 24.0).max(300.0));
-            let pad = 22.0;
-            let inner_w = w - pad * 2.0;
-            let raw_url = t.raw_url.trim();
-            let has_raw = !raw_url.is_empty() && raw_url != t.url.trim();
-            let url_h = measure_wrapped(ui, &t.url, 12.5, inner_w, 4).max(18.0);
-            let raw_h = if has_raw {
-                measure_wrapped(ui, raw_url, 12.5, inner_w, 4).max(18.0)
-            } else {
-                0.0
-            };
-            let y_label = 80.0;
-            let y_url = y_label + 34.0;
-            let y_after_url = y_url + url_h + 14.0;
-            let y_raw_label = y_after_url;
-            let y_raw = y_raw_label + 34.0;
-            let y_after_raw = if has_raw { y_raw + raw_h + 14.0 } else { y_after_url };
-            let y_save = y_after_raw;
-            let y_btns = y_save + 18.0 + 14.0;
-            let h = y_btns + 34.0 + 20.0;
-            let card = Rect::from_center_size(full.center(), Vec2::new(w, h));
-            theme::float_shadow(&p, card, theme::R_PANEL);
-            theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
-            p.rect_stroke(
-                card,
-                Rounding::same(theme::R_PANEL),
-                Stroke::new(1.0, pal.line),
-            );
-            let ox = card.left() + pad;
-            let oy = card.top();
-            p.text(
-                Pos2::new(ox, oy + 20.0),
-                Align2::LEFT_TOP,
-                "下载信息",
-                egui::FontId::proportional(16.5),
-                pal.text,
-            );
-            let kind = match t.kind {
-                crate::download::DlKind::Hls => "HLS（m3u8）",
-                crate::download::DlKind::Direct => "直链文件",
-            };
-            let sub = theme::truncate(&format!("{} · {}", t.display_name(), kind), inner_w, 13.0);
-            p.text(
-                Pos2::new(ox, oy + 46.0),
-                Align2::LEFT_TOP,
-                &sub,
-                egui::FontId::proportional(13.0),
-                pal.dim,
-            );
-            p.line_segment(
-                [Pos2::new(ox, oy + 70.0), Pos2::new(card.right() - pad, oy + 70.0)],
-                Stroke::new(1.0, pal.line),
-            );
-
-            // 下载地址
-            p.text(
-                Pos2::new(ox, oy + y_label + 15.0),
-                Align2::LEFT_CENTER,
-                "下载地址",
-                egui::FontId::proportional(12.5),
-                pal.dim,
-            );
-            let r_copy = Rect::from_min_size(
-                Pos2::new(card.right() - pad - 100.0, oy + y_label),
-                Vec2::new(100.0, 30.0),
-            );
-            let resp_copy = theme::hit(ui, r_copy, ("dl_info_copy_url", t.id));
-            let foc_copy = self.focus.push(r_copy, Act::DlCopyUrl(t.id));
-            theme::draw_button(&p, r_copy, foc_copy, resp_copy.hovered(), "复制地址", true);
-            if resp_copy.clicked() {
-                self.pending = Some(Act::DlCopyUrl(t.id));
-            }
-            if t.url.trim().is_empty() {
-                p.text(
-                    Pos2::new(ox, oy + y_url),
-                    Align2::LEFT_TOP,
-                    "（未记录下载地址）",
-                    egui::FontId::proportional(12.5),
-                    pal.faint,
-                );
-            } else {
-                theme::wrapped(
-                    &p,
-                    Rect::from_min_size(Pos2::new(ox, oy + y_url), Vec2::new(inner_w, url_h)),
-                    &t.url,
-                    12.5,
-                    pal.text,
-                    4,
-                );
-            }
-
-            // 原始地址（与下载地址不同时才有）
-            if has_raw {
-                p.text(
-                    Pos2::new(ox, oy + y_raw_label + 15.0),
-                    Align2::LEFT_CENTER,
-                    "原始地址",
-                    egui::FontId::proportional(12.5),
-                    pal.dim,
-                );
-                let r_raw = Rect::from_min_size(
-                    Pos2::new(card.right() - pad - 124.0, oy + y_raw_label),
-                    Vec2::new(124.0, 30.0),
-                );
-                let resp_raw = theme::hit(ui, r_raw, ("dl_info_copy_raw", t.id));
-                let foc_raw = self.focus.push(r_raw, Act::DlCopyRaw(t.id));
-                theme::draw_button(
-                    &p,
-                    r_raw,
-                    foc_raw,
-                    resp_raw.hovered(),
-                    "复制原始地址",
-                    false,
-                );
-                if resp_raw.clicked() {
-                    self.pending = Some(Act::DlCopyRaw(t.id));
+        // ── 下载信息悬停浮窗（v0.3.56）：悬停 / 聚焦行内「i」图标出现，含下载地址 / 原始地址 / 保存位置并支持复制
+        let ctx = ui.ctx().clone();
+        let ptr = ctx.pointer_hover_pos();
+        let mut show: Option<(u64, Rect)> = popup_anchor;
+        if show.is_none() {
+            if let Some(pid) = self.dl_info {
+                if let Some((t, irect)) = icon_rects
+                    .iter()
+                    .find(|(id, _)| *id == pid)
+                    .and_then(|(_, r)| {
+                        tasks
+                            .iter()
+                            .find(|v| v.task.id == pid)
+                            .map(|v| (&v.task, *r))
+                    })
+                {
+                    let save_path = self.dl.dir().join(&t.file_rel).to_string_lossy().to_string();
+                    let lay = dl_info_popup_layout(ui, t, &save_path);
+                    let card = dl_info_popup_rect(irect, &lay, rect);
+                    // 卡片 + 图标（含两者间的 2px 缝）都算「仍在浮窗上」，指针可从图标滑进浮窗点复制
+                    let keep = Rect::from_min_max(
+                        card.min,
+                        Pos2::new(irect.right() + 4.0, card.max.y),
+                    );
+                    if ptr.map(|q| keep.contains(q)).unwrap_or(false) {
+                        show = Some((pid, irect));
+                    }
                 }
-                theme::wrapped(
-                    &p,
-                    Rect::from_min_size(Pos2::new(ox, oy + y_raw), Vec2::new(inner_w, raw_h)),
-                    raw_url,
-                    12.5,
-                    pal.dim,
-                    4,
-                );
             }
+        }
+        self.dl_info = show.map(|(id, _)| id);
+        if let Some((id, irect)) = show {
+            if let Some(t) = tasks.iter().find(|v| v.task.id == id).map(|v| v.task.clone()) {
+                let save_path = self.dl.dir().join(&t.file_rel).to_string_lossy().to_string();
+                let lay = dl_info_popup_layout(ui, &t, &save_path);
+                let card = dl_info_popup_rect(irect, &lay, rect);
+                let ox = card.left() + DL_INFO_POP_PAD;
+                let iw = lay.w - DL_INFO_POP_PAD * 2.0;
+                let url = t.url.trim();
+                let raw = t.raw_url.trim();
+                egui::Area::new(egui::Id::new("rb_dl_info_popup"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(card.min)
+                    .movable(false)
+                    .show(&ctx, |ui| {
+                        ui.set_clip_rect(ctx.screen_rect());
+                        let p = ui.painter().clone();
+                        // 占位整块浮窗：拦截下方页面的悬停 / 点击
+                        let _ = ui.allocate_exact_size(card.size(), egui::Sense::hover());
+                        theme::float_shadow(&p, card, theme::R_CARD);
+                        theme::panel_box(&p, card, pal.panel, false, theme::R_CARD);
+                        p.rect_stroke(
+                            card,
+                            Rounding::same(theme::R_CARD),
+                            Stroke::new(1.0, pal.line),
+                        );
+                        let mut y = card.top() + DL_INFO_POP_PAD;
 
-            // 保存位置
-            let save_path = self
-                .dl
-                .dir()
-                .join(&t.file_rel)
-                .to_string_lossy()
-                .to_string();
-            let save_line = theme::truncate(&format!("保存位置：{}", save_path), inner_w, 12.5);
-            p.text(
-                Pos2::new(ox, oy + y_save),
-                Align2::LEFT_TOP,
-                &save_line,
-                egui::FontId::proportional(12.5),
-                pal.dim,
-            );
+                        // 下载地址
+                        let r_copy = Rect::from_min_size(
+                            Pos2::new(card.right() - DL_INFO_POP_PAD - 72.0, y),
+                            Vec2::new(72.0, 24.0),
+                        );
+                        let resp_copy = theme::hit(ui, r_copy, ("dl_info_copy_url", t.id));
+                        let small_font = egui::FontId::proportional(12.0);
+                        theme::draw_button_small(
+                            &p,
+                            r_copy,
+                            resp_copy.hovered(),
+                            "复制地址",
+                            false,
+                        );
+                        if resp_copy.clicked() {
+                            self.pending = Some(Act::DlCopyUrl(t.id));
+                        }
+                        p.text(
+                            Pos2::new(ox, y + 12.0),
+                            Align2::LEFT_CENTER,
+                            "下载地址",
+                            small_font.clone(),
+                            pal.dim,
+                        );
+                        y += 24.0 + 6.0;
+                        if url.is_empty() {
+                            p.text(
+                                Pos2::new(ox, y),
+                                Align2::LEFT_TOP,
+                                "（未记录下载地址）",
+                                egui::FontId::proportional(12.5),
+                                pal.faint,
+                            );
+                        } else {
+                            theme::wrapped(
+                                &p,
+                                Rect::from_min_size(Pos2::new(ox, y), Vec2::new(iw, lay.url_h)),
+                                url,
+                                12.5,
+                                pal.text,
+                                3,
+                            );
+                        }
+                        y += lay.url_h + 10.0;
 
-            // 底部：左提示 + 右「关闭」
-            p.text(
-                Pos2::new(ox, oy + y_btns + 17.0),
-                Align2::LEFT_CENTER,
-                "Esc 关闭",
-                egui::FontId::proportional(11.5),
-                pal.faint,
-            );
-            let r_close = Rect::from_min_size(
-                Pos2::new(card.right() - pad - 96.0, oy + y_btns),
-                Vec2::new(96.0, 34.0),
-            );
-            let resp_close = theme::hit(ui, r_close, ("dl_info_close", t.id));
-            let foc_close = self.focus.push(r_close, Act::DlInfoClose);
-            theme::draw_button(&p, r_close, foc_close, resp_close.hovered(), "关闭", false);
-            if resp_close.clicked() {
-                self.pending = Some(Act::DlInfoClose);
-            }
-            if bg.clicked() {
-                let outside = ui
-                    .input(|i| i.pointer.interact_pos().map(|q| !card.contains(q)).unwrap_or(true));
-                if outside {
-                    self.pending = Some(Act::DlInfoClose);
-                }
+                        // 原始地址（与下载地址不同才显示）
+                        if lay.has_raw {
+                            let r_raw = Rect::from_min_size(
+                                Pos2::new(card.right() - DL_INFO_POP_PAD - 88.0, y),
+                                Vec2::new(88.0, 24.0),
+                            );
+                            let resp_raw = theme::hit(ui, r_raw, ("dl_info_copy_raw", t.id));
+                            theme::draw_button_small(
+                                &p,
+                                r_raw,
+                                resp_raw.hovered(),
+                                "复制原始地址",
+                                false,
+                            );
+                            if resp_raw.clicked() {
+                                self.pending = Some(Act::DlCopyRaw(t.id));
+                            }
+                            p.text(
+                                Pos2::new(ox, y + 12.0),
+                                Align2::LEFT_CENTER,
+                                "原始地址",
+                                small_font.clone(),
+                                pal.dim,
+                            );
+                            y += 24.0 + 6.0;
+                            theme::wrapped(
+                                &p,
+                                Rect::from_min_size(Pos2::new(ox, y), Vec2::new(iw, lay.raw_h)),
+                                raw,
+                                12.5,
+                                pal.dim,
+                                3,
+                            );
+                            y += lay.raw_h + 10.0;
+                        }
+
+                        // 分隔线
+                        p.line_segment(
+                            [
+                                Pos2::new(ox, y),
+                                Pos2::new(card.right() - DL_INFO_POP_PAD, y),
+                            ],
+                            Stroke::new(1.0, pal.line),
+                        );
+                        y += 10.0;
+
+                        // 保存位置（完整路径折行最多 2 行）+ 打开位置
+                        let r_open = Rect::from_min_size(
+                            Pos2::new(card.right() - DL_INFO_POP_PAD - 80.0, y),
+                            Vec2::new(80.0, 24.0),
+                        );
+                        let resp_open = theme::hit(ui, r_open, ("dl_info_open_file", t.id));
+                        theme::draw_button_small(
+                            &p,
+                            r_open,
+                            resp_open.hovered(),
+                            "打开位置",
+                            false,
+                        );
+                        if resp_open.clicked() {
+                            self.pending = Some(Act::DlOpenFile(t.id));
+                        }
+                        p.text(
+                            Pos2::new(ox, y + 12.0),
+                            Align2::LEFT_CENTER,
+                            "保存位置",
+                            small_font.clone(),
+                            pal.dim,
+                        );
+                        y += 24.0 + 6.0;
+                        theme::wrapped(
+                            &p,
+                            Rect::from_min_size(Pos2::new(ox, y), Vec2::new(iw, lay.path_h)),
+                            &save_path,
+                            12.0,
+                            pal.dim,
+                            2,
+                        );
+                    });
             }
         }
 
@@ -2970,11 +3006,7 @@ impl App {
             };
             p.rect_filled(r_yes, Rounding::same(theme::R_BTN), fill);
             if foc_yes {
-                p.rect_stroke(
-                    r_yes.expand(2.0),
-                    Rounding::same(theme::R_BTN + 2.0),
-                    Stroke::new(2.5, pal.ring_strong),
-                );
+                theme::focus_ring_inset(&p, r_yes, theme::R_BTN, pal.ring_strong);
             }
             p.text(
                 r_yes.center(),
@@ -3761,5 +3793,39 @@ mod tests {
         assert_eq!(w3, Some(t3 + 18.0 + 20.0));
         assert_eq!(h3, t3 + 18.0 + 32.0 + 22.0);
         assert_eq!(h3 - h1, (l3 - l1) + 22.0);
+    }
+
+    #[test]
+    fn dl_info_popup_rect_sits_left_of_anchor_and_clamps_inside_bounds() {
+        // v0.3.56：下载信息悬停浮窗紧贴信息图标左侧 2px、纵向以图标居中、整体夹在内容区内
+        let lay = DlInfoPopupLayout {
+            w: DL_INFO_POP_W,
+            h: 160.0,
+            url_h: 19.0,
+            raw_h: 0.0,
+            path_h: 32.0,
+            has_raw: false,
+        };
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 58.0), Pos2::new(1280.0, 720.0));
+        // 已完成行只有一个「播放」按钮：图标圆心 x = 1264 − 16 − 72 − 10 − 13 = 1153，行中心 y = 164
+        let anchor = Rect::from_min_size(Pos2::new(1140.0, 151.0), Vec2::new(26.0, 26.0));
+        let card = dl_info_popup_rect(anchor, &lay, bounds);
+        assert_eq!(card.right(), anchor.left() - 2.0);
+        assert_eq!(card.width(), DL_INFO_POP_W);
+        assert_eq!(card.center().y, anchor.center().y);
+        assert!(bounds.contains_rect(card));
+        // 图标靠左 / 靠上下边缘时仍不越出内容区
+        let left_anchor = Rect::from_min_size(Pos2::new(40.0, 151.0), Vec2::new(26.0, 26.0));
+        let c2 = dl_info_popup_rect(left_anchor, &lay, bounds);
+        assert!(c2.left() >= bounds.left() + 8.0 - 0.01);
+        let top_anchor = Rect::from_min_size(Pos2::new(1140.0, bounds.top()), Vec2::new(26.0, 26.0));
+        let c3 = dl_info_popup_rect(top_anchor, &lay, bounds);
+        assert!(c3.top() >= bounds.top() + 8.0 - 0.01);
+        let bot_anchor = Rect::from_min_size(
+            Pos2::new(1140.0, bounds.bottom() - 26.0),
+            Vec2::new(26.0, 26.0),
+        );
+        let c4 = dl_info_popup_rect(bot_anchor, &lay, bounds);
+        assert!(c4.bottom() <= bounds.bottom() - 8.0 + 0.01);
     }
 }
