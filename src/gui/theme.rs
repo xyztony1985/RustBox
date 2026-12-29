@@ -657,6 +657,7 @@ pub fn float_shadow(p: &egui::Painter, rect: Rect, radius: f32) {
 
 /// 焦点环（v0.3.56 统一收细）：2px 描边、贴边外扩 1px。取代原先 2.5px 外扩 1.5px 的粗环
 /// （浅色主题下粗环尤其突兀），按钮、芯片、标签、卡片与输入框的键盘焦点统一走这里。
+/// v0.3.59 起：实心主按钮（深橙 accent / 危险红 bad）不画任何焦点边框，见 `button_focus_draws_ring`。
 pub fn focus_ring(p: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
     p.rect_stroke(
         rect.expand(1.0),
@@ -665,14 +666,11 @@ pub fn focus_ring(p: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
     );
 }
 
-/// 强调色 / 危险色实心按钮的焦点态（v0.3.56）：内嵌 1.5px 亮色细环，不外扩、不再加粗外框。
-pub fn focus_ring_inset(p: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
-    let k = 1.75;
-    p.rect_stroke(
-        rect.shrink(k),
-        Rounding::same((radius - k).max(2.0)),
-        Stroke::new(1.5, color),
-    );
+/// 按钮获得键盘焦点时是否画外圈焦点环（v0.3.59）：只有次按钮画 `focus_ring`；
+/// 实心主按钮（深橙「搜索 / 加载」与红色「确认删除」等）不再画内嵌亮环或任何额外边框，
+/// 与顶栏搜索条一致——焦点停在主按钮上时按钮外观保持纯色实心（仅悬停时底色提亮）。
+pub fn button_focus_draws_ring(primary: bool) -> bool {
+    !primary
 }
 
 /// 卡片 / 面板底色 + 焦点描边。
@@ -806,6 +804,24 @@ pub fn draw_button_with(
     draw_button_with_sub(p, pal, rect, focused, hovered, label, None, primary);
 }
 
+/// 按钮底色与文字色（纯函数，便于单测）：
+/// - 主按钮（v0.3.59）：常态 `accent`、悬停提亮 10%；**焦点不改变底色、不画任何边框**（与「搜索」按钮一致）；
+/// - 次按钮：常态 `card`，悬停 / 焦点 `card_hi` + 外圈 `focus_ring`。
+fn button_fill_colors(pal: &Palette, primary: bool, focused: bool, hovered: bool) -> (Color32, Color32) {
+    if primary {
+        let f = if hovered {
+            mix(pal.accent, Color32::WHITE, 0.10)
+        } else {
+            pal.accent
+        };
+        (f, pal.accent_text)
+    } else if focused || hovered {
+        (pal.card_hi, pal.text)
+    } else {
+        (pal.card, pal.btn_text)
+    }
+}
+
 /// 按钮（可带一行小字副标签，如「片头」下方的偏移量 `mm:ss`）。
 /// 有副标签时主文字略上移、字号略缩，副标签用半透明文字色画在下方一窄条里，不额外占宽。
 pub fn draw_button_with_sub(
@@ -818,18 +834,7 @@ pub fn draw_button_with_sub(
     sub: Option<&str>,
     primary: bool,
 ) {
-    let (fill, tc) = if primary {
-        let f = if hovered {
-            mix(pal.accent, Color32::WHITE, 0.10)
-        } else {
-            pal.accent
-        };
-        (f, pal.accent_text)
-    } else if focused || hovered {
-        (pal.card_hi, pal.text)
-    } else {
-        (pal.card, pal.btn_text)
-    };
+    let (fill, tc) = button_fill_colors(pal, primary, focused, hovered);
     p.rect_filled(rect, Rounding::same(R_BTN), fill);
     if !primary {
         let border = if focused || hovered {
@@ -839,11 +844,8 @@ pub fn draw_button_with_sub(
         };
         p.rect_stroke(rect, Rounding::same(R_BTN), Stroke::new(1.0, border));
     }
-    if focused && !primary {
+    if focused && button_focus_draws_ring(primary) {
         focus_ring(p, rect, R_BTN, pal.accent);
-    }
-    if focused && primary {
-        focus_ring_inset(p, rect, R_BTN, pal.ring_strong);
     }
     match sub {
         None => {
@@ -1356,5 +1358,26 @@ mod tests {
         // 超出 [0,1] 的 t 会被夹住，不会溢出
         assert_eq!(mix(a, b, 2.0), b);
         assert_eq!(mix(a, b, -1.0), a);
+    }
+
+    #[test]
+    fn solid_primary_button_never_draws_focus_border() {
+        // v0.3.59：实心主按钮（深橙 / 危险红）不画焦点环、不加边框；次按钮仍用外圈 focus_ring
+        assert!(!button_focus_draws_ring(true), "实心主按钮不画焦点边框");
+        assert!(button_focus_draws_ring(false), "次按钮保留统一焦点环");
+        for pal in [&DARK_PAL, &LIGHT_PAL] {
+            // 主按钮：焦点态底色与常态完全一致（不会出现“亮环 / 高亮块”），悬停才提亮 10%
+            let normal = button_fill_colors(pal, true, false, false);
+            let focused = button_fill_colors(pal, true, true, false);
+            assert_eq!(focused, normal, "主按钮焦点不改变底色与文字色");
+            assert_eq!(normal.0, pal.accent);
+            let hovered = button_fill_colors(pal, true, false, true);
+            assert_eq!(hovered.0, mix(pal.accent, Color32::WHITE, 0.10));
+            assert_eq!(hovered, button_fill_colors(pal, true, true, true), "悬停 + 焦点与悬停一致");
+            // 次按钮：焦点 / 悬停仍切到 card_hi
+            assert_eq!(button_fill_colors(pal, false, true, false).0, pal.card_hi);
+            assert_eq!(button_fill_colors(pal, false, false, true).0, pal.card_hi);
+            assert_eq!(button_fill_colors(pal, false, false, false).0, pal.card);
+        }
     }
 }

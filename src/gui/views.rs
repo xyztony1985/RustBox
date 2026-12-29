@@ -3000,16 +3000,14 @@ impl App {
                 self.pending = Some(Act::DlConfirmNo);
             }
             let resp_yes = theme::hit(ui, r_yes, ("dl_confirm_yes", id));
-            let foc_yes = self.focus.push(r_yes, Act::DlConfirmYes);
+            // 仍登记进焦点链（键盘可达），但红色实心危险按钮和主按钮一样不画焦点边框（v0.3.59）
+            self.focus.push(r_yes, Act::DlConfirmYes);
             let fill = if resp_yes.hovered() {
                 theme::mix(pal.bad, Color32::WHITE, 0.12)
             } else {
                 pal.bad
             };
             p.rect_filled(r_yes, Rounding::same(theme::R_BTN), fill);
-            if foc_yes {
-                theme::focus_ring_inset(&p, r_yes, theme::R_BTN, pal.ring_strong);
-            }
             p.text(
                 r_yes.center(),
                 Align2::CENTER_CENTER,
@@ -3221,6 +3219,8 @@ impl App {
                         }
                     }
                     let bresp = theme::hit(ui, btn, "cfg_load_btn");
+                    // v0.3.59：实心主按钮不画任何焦点边框（与顶栏「搜索」一致）；focused 仅用于键盘聚焦时滚入视野，
+                    // 输入框聚焦时不抢滚动。
                     let focused = self.focus.push(btn, Act::LoadSettingsConfig) && !input_focused;
                     theme::draw_button(
                         &p,

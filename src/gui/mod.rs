@@ -4875,12 +4875,16 @@ impl App {
         );
         let s_focus = self.focus.push(input_rect, Act::FocusTopSearch);
         let typing = resp.has_focus();
-        if typing || s_focus {
+        if typing {
+            // 输入中：整条输入条 2px accent 描边（外扩 0.5）——与设置页订阅输入条完全一致
             p.rect_stroke(
-                group_rect.expand(if typing { 0.5 } else { 1.0 }),
-                Rounding::same(theme::R_BTN + if typing { 0.5 } else { 1.0 }),
-                Stroke::new(if typing { 2.0 } else { 2.5 }, pal.accent),
+                group_rect.expand(0.5),
+                Rounding::same(theme::R_BTN + 0.5),
+                Stroke::new(2.0, pal.accent),
             );
+        } else if s_focus {
+            // 键盘焦点停在搜索框（未进入输入）：用 v0.3.56 统一焦点环（2px、外扩 1px）
+            theme::focus_ring(&p, group_rect, theme::R_BTN, pal.accent);
         }
         if resp.lost_focus() {
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));

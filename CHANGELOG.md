@@ -6,6 +6,12 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.59] - 2026-12-29
+
+### 优化
+
+- **订阅输入条「加载」按钮与顶栏搜索条风格统一**：设置页订阅地址输入条失焦后，内嵌的「加载」按钮不再出现亮色边框（原先键盘焦点常驻该按钮，失焦后显示内嵌亮环，看起来像多了一圈边框）——实心主按钮（深橙「搜索」「加载」与红色「确认删除」）不再画任何额外的焦点边框（移除 `focus_ring_inset` 内嵌亮环），键盘焦点停在主按钮上时外观保持纯色实心、仅鼠标悬停时底色提亮 10%；次按钮继续使用统一的 2px `focus_ring` 外圈焦点环。顶栏搜索框的键盘焦点描边也由 2.5px 粗环改为统一的 `focus_ring`，与设置页输入条一致。新增纯函数 `button_focus_draws_ring` / `button_fill_colors` 与单测 `solid_primary_button_never_draws_focus_border`。
+
 ## [v0.3.58] - 2026-12-29
 
 ### 优化
