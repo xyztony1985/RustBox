@@ -6,6 +6,20 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.60] - 2026-12-29
+
+### 新增
+
+- **点播频道栏每行新增「i」信息浮窗**：频道行右侧显示 24×24 圆形信息图标，鼠标悬停即在图标右侧弹出频道信息浮层（只读展示，不拦截点击、不触发切台）——显示频道名与 `#标签`、是否支持及原因、实测响应时间、接口地址（长地址最多折 2 行）、分组、是否支持搜索（可快捷搜索）。原设置页「频道列表」卡片的信息（状态 / 名称 / 接口 / 响应时间）整合到这里，设置页不再显示该卡片（「投屏预缓存」后直接接脚注）。新增 `theme::icon_info` 与几何纯函数 `site_info_popup_rect`（贴右侧 / 上下边缘时夹在顶栏下方窗口内）。
+
+### 优化
+
+- **订阅源列表与投屏设备列表的选中 / 加载 / 连接状态**
+  - 点选列表项时立即切换为选中态（`accent_deep` 高亮），再执行加载 / 连接逻辑：订阅源目标行与投屏设备目标行在后台处理期间最右侧显示文字「加载中…」「连接中…」。
+  - 处理完成后以胶囊显示最终状态：订阅源当前启用行显示「当前配置」，投屏设备已连接行显示「投屏中」（高 20、全圆角、11px，底色 `mix(accent_deep, accent, 0.16)` + 1px 描边 `mix(accent_deep, accent, 0.55)` + `accent_soft` 文字，从选中行底色中可分辨）；两处列表右侧原有的打勾图标去掉。
+  - 切换启用 / 连接成功当时不再把选中项立即排到列表顶部：订阅源保持原列表顺序（新订阅源仍插到最前），再次进入设置页时才把当前启用的订阅源移到最前并写回 `sources.json`（新增 `promote_source`）；投屏设备改在连接成功后才记入「最近投屏」，列表顺序不变，再次打开投屏面板时按最近投屏重排；设置页提示行文案同步更新。
+  - 新增纯函数 `theme::status_pill_colors` / `status_pill_w` / `draw_status_pill`、`cast_row_status`（替换 `cast_row_mark`）与单测 `status_pill_stands_out_on_selected_row_in_both_themes`、`cast_row_status_shows_connecting_text_then_casting_pill`、`site_info_popup_rect_sits_right_of_anchor_and_clamps_inside_bounds`；更新 `remember_source_keeps_existing_position_and_promote_moves_active_to_top`。
+
 ## [v0.3.59] - 2026-12-29
 
 ### 优化

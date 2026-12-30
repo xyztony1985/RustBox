@@ -6577,16 +6577,21 @@ pub(crate) fn cast_panel_metrics(rows: usize) -> (f32, f32, f32, f32) {
     (166.0 + list_h, list_top, btn_y, hint_y)
 }
 
-/// 投屏面板设备行右侧状态（v0.3.58）：返回 `(是否画勾, 右侧说明文字)`。
-/// 勾只在真正连上（`connected` = 已投屏到该设备）后才画；已选中但还在连接（`busy && selected`）只显示
-/// 「连接中…」，不提前打勾；连上后显示「已投屏」+ 勾（面板此时通常已关闭，重开面板可见）。
-pub(crate) fn cast_row_mark(selected: bool, connected: bool, busy: bool) -> (bool, Option<&'static str>) {
+/// 投屏面板设备行右侧状态（v0.3.60）：返回 `(状态文字, 是否用胶囊包裹)`。
+/// - 已连上（`connected` = 当前正在投屏到该设备）：胶囊「投屏中」；
+/// - 已选中且正在连接（`busy && selected`）：纯文字「连接中…」（连接中不用胶囊，完成后才用胶囊）；
+/// - 其它：无右侧内容（选中行只保留高亮）；原右侧打勾逻辑已去掉。
+pub(crate) fn cast_row_status(
+    selected: bool,
+    connected: bool,
+    busy: bool,
+) -> Option<(&'static str, bool)> {
     if connected {
-        (true, Some("已投屏"))
+        Some(("投屏中", true))
     } else if busy && selected {
-        (false, Some("连接中…"))
+        Some(("连接中…", false))
     } else {
-        (false, None)
+        None
     }
 }
 
@@ -6751,7 +6756,8 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
             );
 
             // 设备列表：与设置页订阅源统一的「选项列表」样式——一个圆角矩形容器 + 行间细分隔线；
-            // 悬停行变色（card_hi），选中 / 已投屏行另一种颜色（accent_deep）且右侧打勾。
+            // 悬停行变色（card_hi），选中 / 已投屏行另一种颜色（accent_deep）；
+            // 右侧显示状态：连接中为纯文字「连接中…」，投屏中为胶囊「投屏中」（选择性高亮后不画勾）。
             let list_rect = Rect::from_min_size(
                 Pos2::new(card.left() + 20.0, list_top),
                 Vec2::new(w - 40.0, rows.max(1) as f32 * row_h),
@@ -6780,6 +6786,7 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                     let selected = s.sel == Some(i);
                     let connected = s.active.as_deref().map(|a| a == d.name).unwrap_or(false);
                     let picked = selected || connected;
+                    let status = cast_row_status(selected, connected, s.busy);
                     let rnd = theme::list_row_rounding(i, rows, theme::R_LIST);
                     if picked {
                         p.rect_filled(
@@ -6797,7 +6804,16 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                         20.0,
                         if picked { pal.accent_soft } else { pal.accent },
                     );
-                    let right_reserve = 112.0;
+                    // 右侧按状态给文字 / 胶囊留位
+                    let right_reserve = match status {
+                        Some((label, true)) => {
+                            theme::STATUS_PILL_RIGHT + theme::status_pill_w(label) + 10.0
+                        }
+                        Some((label, false)) => {
+                            theme::STATUS_PILL_RIGHT + theme::text_w(label, 11.5) + 10.0
+                        }
+                        None => 16.0,
+                    };
                     let name = theme::truncate(&d.name, r.width() - 46.0 - right_reserve, 14.5);
                     p.text(
                         Pos2::new(r.left() + 46.0, r.top() + 5.0),
@@ -6818,17 +6834,12 @@ fn draw_cast_modal(ctx: &egui::Context, screen: Rect, s: &CastSnap) -> Option<Ca
                         egui::FontId::proportional(11.5),
                         if picked { pal.accent_soft } else { pal.dim },
                     );
-                    if picked {
-                        // v0.3.58：右侧勾只在连上（已投屏）后才画；连接中只显示「连接中…」（文字与勾位右对齐留位，
-                        // 连上后文字位置不跳、勾直接出现在预留位）
-                        let cc = Pos2::new(r.right() - 24.0, r.center().y);
-                        let (check, label) = cast_row_mark(selected, connected, s.busy);
-                        if check {
-                            theme::icon_check(&p, cc, 20.0, pal.accent);
-                        }
-                        if let Some(label) = label {
+                    if let Some((label, pill)) = status {
+                        if pill {
+                            theme::draw_status_pill(&p, &pal, r, label);
+                        } else {
                             p.text(
-                                Pos2::new(cc.x - 18.0, r.center().y),
+                                Pos2::new(r.right() - theme::STATUS_PILL_RIGHT, r.center().y),
                                 egui::Align2::RIGHT_CENTER,
                                 label,
                                 egui::FontId::proportional(11.5),
@@ -8395,18 +8406,20 @@ mod tests {
     }
 
     #[test]
-    fn cast_row_check_appears_only_after_connected() {
-        // 选中并连接中：只显示「连接中…」，不画勾
-        assert_eq!(cast_row_mark(true, false, true), (false, Some("连接中…")));
-        // 连上（已投屏）：才画勾，并显示「已投屏」
-        assert_eq!(cast_row_mark(true, true, false), (true, Some("已投屏")));
-        // 已投屏时若又在忙（换集 / 重连下发中）：仍算已连接，保持勾
-        assert_eq!(cast_row_mark(true, true, true), (true, Some("已投屏")));
-        // 选中但未在连接（例如上次连接失败留在选中态）：高亮仍在，但不打勾也不显示文字
-        assert_eq!(cast_row_mark(true, false, false), (false, None));
+    fn cast_row_status_shows_connecting_text_then_casting_pill() {
+        // 选中并连接中：只显示纯文字「连接中…」，不用胶囊
+        assert_eq!(cast_row_status(true, false, true), Some(("连接中…", false)));
+        // 连上（已投屏）：显示胶囊「投屏中」
+        assert_eq!(cast_row_status(true, true, false), Some(("投屏中", true)));
+        // 已投屏时若又在忙（换集 / 重连下发中）：仍算已连接，保持胶囊
+        assert_eq!(cast_row_status(true, true, true), Some(("投屏中", true)));
+        // 已投屏行即使不在当前选中（例如重新打开面板后按最近排序）：仍显示胶囊
+        assert_eq!(cast_row_status(false, true, false), Some(("投屏中", true)));
+        // 选中但未在连接（例如上次连接失败留在选中态）：高亮仍在，但右侧无内容
+        assert_eq!(cast_row_status(true, false, false), None);
         // 只是别的行在连接：未选中的行不显示任何右侧内容
-        assert_eq!(cast_row_mark(false, false, true), (false, None));
-        assert_eq!(cast_row_mark(false, false, false), (false, None));
+        assert_eq!(cast_row_status(false, false, true), None);
+        assert_eq!(cast_row_status(false, false, false), None);
     }
 
     #[test]

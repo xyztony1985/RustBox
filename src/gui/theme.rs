@@ -787,6 +787,53 @@ pub fn draw_chip_with(
     );
 }
 
+/// 选项列表右侧的状态胶囊（如订阅源「当前配置」、投屏设备「投屏中」）：
+/// 高 20、全圆角、字号 11、左右内边距 8；右缘距列表行右缘 `STATUS_PILL_RIGHT`。
+pub const STATUS_PILL_H: f32 = 20.0;
+pub const STATUS_PILL_FONT: f32 = 11.0;
+pub const STATUS_PILL_PAD: f32 = 8.0;
+pub const STATUS_PILL_RIGHT: f32 = 12.0;
+
+/// 状态胶囊配色（纯函数便于测试）：`(底色, 描边, 文字)`。
+/// 选中行本身是 `accent_deep`，胶囊用略提亮的同色系 + 强调色细描边 + `accent_soft` 文字，
+/// 在浅色 / 深色主题下都能从选中行底色中分辨出来，又不抢整页强调色。
+pub fn status_pill_colors(pal: &Palette) -> (Color32, Color32, Color32) {
+    (
+        mix(pal.accent_deep, pal.accent, 0.16),
+        mix(pal.accent_deep, pal.accent, 0.55),
+        pal.accent_soft,
+    )
+}
+
+/// 状态胶囊宽度（按文字宽 + 左右内边距，与 `draw_status_pill` 一致）。
+pub fn status_pill_w(label: &str) -> f32 {
+    text_w(label, STATUS_PILL_FONT) + STATUS_PILL_PAD * 2.0
+}
+
+/// 在选项行右侧画状态胶囊（右缘 = `row.right() - STATUS_PILL_RIGHT`，纵向居中），返回胶囊矩形。
+pub fn draw_status_pill(p: &egui::Painter, pal: &Palette, row: Rect, label: &str) -> Rect {
+    let w = status_pill_w(label);
+    let r = Rect::from_min_size(
+        Pos2::new(
+            row.right() - STATUS_PILL_RIGHT - w,
+            row.center().y - STATUS_PILL_H * 0.5,
+        ),
+        Vec2::new(w, STATUS_PILL_H),
+    );
+    let (fill, edge, tc) = status_pill_colors(pal);
+    let rad = Rounding::same(STATUS_PILL_H * 0.5);
+    p.rect_filled(r, rad, fill);
+    p.rect_stroke(r, rad, Stroke::new(1.0, edge));
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(STATUS_PILL_FONT),
+        tc,
+    );
+    r
+}
+
 /// 按钮。
 pub fn draw_button(p: &egui::Painter, rect: Rect, focused: bool, hovered: bool, label: &str, primary: bool) {
     draw_button_with(p, &palette(), rect, focused, hovered, label, primary);
@@ -971,6 +1018,22 @@ pub fn icon_check(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
             c + Vec2::new(s * 0.42, -s * 0.28),
         ],
         st,
+    );
+}
+
+/// 圆形「i」信息图标：圆底 `fill` + 1.2px 描边 `line`，内部小写 i（圆点 + 竖条）用 `glyph`。
+pub fn icon_info(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, line: Color32, glyph: Color32) {
+    p.circle_filled(c, r, fill);
+    p.circle_stroke(c, r, Stroke::new(1.2, line));
+    let k = r / 13.0;
+    p.circle_filled(Pos2::new(c.x, c.y - 4.6 * k), 1.5 * k, glyph);
+    p.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(c.x - 1.35 * k, c.y - 1.6 * k),
+            Vec2::new(2.7 * k, 7.2 * k),
+        ),
+        Rounding::same(1.3 * k),
+        glyph,
     );
 }
 
@@ -1358,6 +1421,23 @@ mod tests {
         // 超出 [0,1] 的 t 会被夹住，不会溢出
         assert_eq!(mix(a, b, 2.0), b);
         assert_eq!(mix(a, b, -1.0), a);
+    }
+
+    #[test]
+    fn status_pill_stands_out_on_selected_row_in_both_themes() {
+        assert_eq!(status_pill_w("当前配置"), 4.0 * 11.0 + 16.0);
+        assert_eq!(status_pill_w("投屏中"), 3.0 * 11.0 + 16.0);
+        assert!(status_pill_w("当前配置") > status_pill_w("投屏中"));
+        for pal in [&DARK_PAL, &LIGHT_PAL] {
+            let (fill, edge, tc) = status_pill_colors(pal);
+            // 胶囊底色 / 描边都与选中行底色 accent_deep 有区分，描边强于底色
+            assert_ne!(fill, pal.accent_deep);
+            assert_ne!(edge, pal.accent_deep);
+            assert_ne!(tc, fill);
+            let f = |c: Color32| c.r() as i32 + c.g() as i32 + c.b() as i32;
+            assert_ne!(f(fill), f(pal.accent_deep));
+            assert_ne!(edge, fill);
+        }
     }
 
     #[test]

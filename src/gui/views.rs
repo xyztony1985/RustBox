@@ -107,6 +107,14 @@ fn measure_wrapped(ui: &Ui, text: &str, size: f32, width: f32, max_lines: usize)
 const DL_INFO_POP_W: f32 = 500.0;
 const DL_INFO_POP_PAD: f32 = 16.0;
 
+/// 频道信息悬停浮窗（v0.3.60）：宽 400、内边距 14、标签列宽 40、与信息图标间距 8
+const SITE_INFO_POP_W: f32 = 400.0;
+const SITE_INFO_POP_PAD: f32 = 14.0;
+const SITE_INFO_LABEL_W: f32 = 40.0;
+const SITE_INFO_GAP: f32 = 8.0;
+/// 频道行右侧「i」信息图标边长（圆形半径 11）
+const CH_INFO_ICON: f32 = 24.0;
+
 /// 下载信息悬停浮窗（v0.3.56）的内容度量：宽固定 500，高按内容（地址折行最多 3 行、保存位置最多 2 行）。
 struct DlInfoPopupLayout {
     w: f32,
@@ -157,6 +165,17 @@ fn dl_info_popup_rect(anchor: Rect, lay: &DlInfoPopupLayout, bounds: Rect) -> Re
     let max_y = (bounds.bottom() - 8.0 - lay.h).max(bounds.top() + 8.0);
     let y0 = (anchor.center().y - lay.h * 0.5).clamp(bounds.top() + 8.0, max_y);
     Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(lay.w, lay.h))
+}
+
+/// 频道信息悬停浮窗矩形：紧贴信息图标右侧 `SITE_INFO_GAP`、纵向以图标居中，并夹在 `bounds` 内
+/// （纯函数便于测试）。
+fn site_info_popup_rect(anchor: Rect, w: f32, h: f32, bounds: Rect) -> Rect {
+    let x0 = (anchor.right() + SITE_INFO_GAP)
+        .min(bounds.right() - 8.0 - w)
+        .max(bounds.left() + 8.0);
+    let max_y = (bounds.bottom() - 8.0 - h).max(bounds.top() + 8.0);
+    let y0 = (anchor.center().y - h * 0.5).clamp(bounds.top() + 8.0, max_y);
+    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(w, h))
 }
 
 /// 频道响应时间徽标：文字 + 颜色（≤300ms 绿 / ≤900ms 琥珀 / 更慢或失败 红 / 未测 灰）。
@@ -667,12 +686,17 @@ impl App {
                             act.clone(),
                         );
                         let hovered = resp.hovered();
-                        if resp.clicked() {
-                            self.pending = Some(act);
-                        }
+                        let clicked = resp.clicked();
                         let active = i == self.site_idx && self.route == Route::Home;
                         theme::ensure_visible(ui, r, focused || (active && entered), moved || entered);
-                        self.draw_channel_row(ui, r, focused, hovered, active, &label, probe);
+                        // 悬停在「i」信息图标上时只弹出信息浮窗，不算点选该频道
+                        if let Some(anchor) =
+                            self.draw_channel_row(ui, r, focused, hovered, active, &label, probe, i)
+                        {
+                            self.draw_site_info_popup(ui, anchor, i, probe);
+                        } else if clicked {
+                            self.pending = Some(act);
+                        }
                     }
                 });
         });
@@ -725,19 +749,36 @@ impl App {
         );
     }
 
+    /// 频道行；若鼠标悬停在行右侧的「i」信息图标上，返回图标矩形（调用方据此画频道信息浮窗）。
+    #[allow(clippy::too_many_arguments)]
     fn draw_channel_row(
         &self,
-        ui: &Ui,
+        ui: &mut Ui,
         r: Rect,
         focused: bool,
         hovered: bool,
         active: bool,
         label: &SiteLabel,
         probe: ProbeState,
-    ) {
+        idx: usize,
+    ) -> Option<Rect> {
         let pal = theme::palette();
-        let p = ui.painter();
+        let p = ui.painter().clone();
         let radius = theme::R_CHIP;
+        // 右侧「i」信息图标（悬停显示频道信息浮层）
+        let info_r = Rect::from_min_size(
+            Pos2::new(
+                r.right() - 8.0 - CH_INFO_ICON,
+                r.center().y - CH_INFO_ICON * 0.5,
+            ),
+            Vec2::new(CH_INFO_ICON, CH_INFO_ICON),
+        );
+        let info_resp = ui.interact(info_r, ui.id().with(("site_info", idx)), Sense::hover());
+        // 用 contains_pointer 而不是 hovered：整行是点击控件，点按当帧 egui 的 `hovered` 只保留被点击的那个控件
+        // （图标会短暂变 false → 点「i」会被当成点选频道切台）；contains_pointer 只看指针是否在图标上，点按时也为真
+        let info_hot = info_resp.contains_pointer();
+        // 鼠标停在信息图标上时整行仍保持悬停高亮
+        let hi = focused || hovered || info_hot;
         if active {
             p.rect_filled(r, Rounding::same(radius), pal.accent_deep);
             // 当前频道：左侧强调竖条，一眼可辨
@@ -746,7 +787,7 @@ impl App {
                 Rounding::same(1.5),
                 pal.accent,
             );
-        } else if focused || hovered {
+        } else if hi {
             p.rect_filled(r, Rounding::same(radius), pal.card_hi);
         }
         if focused {
@@ -762,12 +803,12 @@ impl App {
             egui::FontId::proportional(11.5),
             bcol,
         );
-        // 右：名称（+ 标签）
+        // 右：名称（+ 标签），右侧给「i」信息图标留位
         let tx = r.left() + 78.0;
-        let tw = (r.width() - 78.0 - 10.0).max(40.0);
+        let tw = (r.width() - 78.0 - 10.0 - CH_INFO_ICON - 8.0).max(40.0);
         let tc = if active {
             pal.accent_soft
-        } else if focused || hovered {
+        } else if hi {
             pal.text
         } else {
             pal.chip_text
@@ -798,6 +839,168 @@ impl App {
                 if active { pal.accent_soft } else { pal.dim },
             );
         }
+        // 右侧「i」信息图标：常态细描边，悬停时强调色描边 + 强调字色
+        let ic_line = if info_hot {
+            pal.accent
+        } else if active {
+            theme::mix(pal.accent_deep, pal.accent, 0.55)
+        } else if hi {
+            theme::mix(pal.line, pal.accent, 0.35)
+        } else {
+            pal.line
+        };
+        let ic_glyph = if info_hot || active { pal.accent_soft } else { pal.dim };
+        theme::icon_info(
+            &p,
+            info_r.center(),
+            CH_INFO_ICON * 0.5 - 1.0,
+            Color32::TRANSPARENT,
+            ic_line,
+            ic_glyph,
+        );
+        if info_hot {
+            Some(info_r)
+        } else {
+            None
+        }
+    }
+
+    /// 频道信息悬停浮窗：鼠标悬停在频道行右侧「i」图标上时显示，整合原设置页频道列表的信息——
+    /// 名称 / 标签、是否支持及原因、实测响应、接口地址、分组、搜索能力（只读，不拦截点击）。
+    fn draw_site_info_popup(&self, ui: &Ui, anchor: Rect, idx: usize, probe: ProbeState) {
+        let Some(s) = self.sites.get(idx) else { return };
+        let pal = theme::palette();
+        let disp = sites::split_site_name(&s.name);
+        let tag = sites::clean_tag(&disp.tag);
+        let has_tag = !tag.is_empty();
+        let inner = SITE_INFO_POP_W - SITE_INFO_POP_PAD * 2.0;
+        let val_w = (inner - SITE_INFO_LABEL_W).max(80.0);
+        let api_h = measure_wrapped(ui, &s.api, 12.0, val_w, 2).max(18.0);
+        let title_h = 20.0;
+        let tag_h = if has_tag { 18.0 } else { 0.0 };
+        let row_h = 18.0;
+        let row_gap = 4.0;
+        // pad + 标题 + 标签 + 6 + 状态 + 响应 + 接口（折行）+ 分组 + 搜索 + pad
+        let h = SITE_INFO_POP_PAD
+            + title_h
+            + tag_h
+            + 6.0
+            + (row_h + row_gap) * 2.0
+            + api_h
+            + row_gap
+            + (row_h + row_gap)
+            + row_h
+            + SITE_INFO_POP_PAD;
+        let ctx = ui.ctx().clone();
+        let screen = ctx.screen_rect();
+        let bounds = Rect::from_min_max(
+            Pos2::new(screen.left(), screen.top() + theme::TOP_H),
+            Pos2::new(screen.right(), screen.bottom()),
+        );
+        let card = site_info_popup_rect(anchor, SITE_INFO_POP_W, h, bounds);
+        let ox = card.left() + SITE_INFO_POP_PAD;
+        egui::Area::new(egui::Id::new("rb_site_info_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(card.min)
+            .movable(false)
+            .show(&ctx, |ui| {
+                ui.set_clip_rect(ctx.screen_rect());
+                let p = ui.painter().clone();
+                let _ = ui.allocate_exact_size(card.size(), Sense::hover());
+                theme::float_shadow(&p, card, theme::R_CARD);
+                theme::panel_box(&p, card, pal.panel, false, theme::R_CARD);
+                p.rect_stroke(card, Rounding::same(theme::R_CARD), Stroke::new(1.0, pal.line));
+                let mut y = card.top() + SITE_INFO_POP_PAD;
+                // 标题：频道显示名 + 标签
+                p.text(
+                    Pos2::new(ox, y),
+                    Align2::LEFT_TOP,
+                    &theme::truncate(&disp.name, inner, 14.5),
+                    egui::FontId::proportional(14.5),
+                    pal.text,
+                );
+                y += title_h;
+                if has_tag {
+                    p.text(
+                        Pos2::new(ox, y),
+                        Align2::LEFT_TOP,
+                        &format!("#{}", tag),
+                        egui::FontId::proportional(11.5),
+                        pal.accent_soft,
+                    );
+                    y += tag_h;
+                }
+                y += 6.0;
+                let label_font = egui::FontId::proportional(12.0);
+                let val_font = egui::FontId::proportional(12.5);
+                let vx = ox + SITE_INFO_LABEL_W;
+                // 状态
+                let (st_txt, st_col) = if s.supported {
+                    ("可用".to_string(), pal.ok)
+                } else if !s.reason.trim().is_empty() {
+                    (format!("暂不支持：{}", s.reason.trim()), pal.bad)
+                } else {
+                    (format!("暂不支持（类型 {}）", s.api), pal.bad)
+                };
+                p.text(Pos2::new(ox, y + 1.0), Align2::LEFT_TOP, "状态", label_font.clone(), pal.dim);
+                p.text(
+                    Pos2::new(vx, y),
+                    Align2::LEFT_TOP,
+                    &theme::truncate(&st_txt, val_w, 12.5),
+                    val_font.clone(),
+                    st_col,
+                );
+                y += row_h + row_gap;
+                // 实测响应
+                let (lat_txt, lat_col) = if s.supported {
+                    probe_badge(&pal, probe)
+                } else {
+                    ("—".to_string(), pal.faint)
+                };
+                p.text(Pos2::new(ox, y + 1.0), Align2::LEFT_TOP, "响应", label_font.clone(), pal.dim);
+                p.text(Pos2::new(vx, y), Align2::LEFT_TOP, &lat_txt, val_font.clone(), lat_col);
+                y += row_h + row_gap;
+                // 接口地址（长地址折行最多 2 行）
+                p.text(Pos2::new(ox, y + 1.0), Align2::LEFT_TOP, "接口", label_font.clone(), pal.dim);
+                theme::wrapped(
+                    &p,
+                    Rect::from_min_size(Pos2::new(vx, y), Vec2::new(val_w, api_h)),
+                    &s.api,
+                    12.0,
+                    if s.supported { pal.text } else { pal.dim },
+                    2,
+                );
+                y += api_h + row_gap;
+                // 分组
+                let group = if s.group.trim().is_empty() { "—" } else { s.group.trim() };
+                p.text(Pos2::new(ox, y + 1.0), Align2::LEFT_TOP, "分组", label_font.clone(), pal.dim);
+                p.text(
+                    Pos2::new(vx, y),
+                    Align2::LEFT_TOP,
+                    &theme::truncate(group, val_w, 12.5),
+                    val_font.clone(),
+                    pal.text,
+                );
+                y += row_h + row_gap;
+                // 搜索能力
+                let search_txt = if s.searchable {
+                    if s.quick_search {
+                        "支持（可直接输入搜索）"
+                    } else {
+                        "支持"
+                    }
+                } else {
+                    "不支持"
+                };
+                p.text(Pos2::new(ox, y + 1.0), Align2::LEFT_TOP, "搜索", label_font, pal.dim);
+                p.text(
+                    Pos2::new(vx, y),
+                    Align2::LEFT_TOP,
+                    search_txt,
+                    val_font,
+                    if s.searchable { pal.text } else { pal.dim },
+                );
+            });
     }
 
     // ───────────── 点播首页 ─────────────
@@ -2576,19 +2779,7 @@ impl App {
                             let ic_fill = if info_hot { pal.accent_deep } else { pal.card_hi };
                             let ic_line = if info_hot { pal.accent } else { pal.line };
                             let ic_glyph = if info_hot { pal.accent_soft } else { pal.dim };
-                            let i_center = info_r.center();
-                            p.circle_filled(i_center, 13.0, ic_fill);
-                            p.circle_stroke(i_center, 13.0, Stroke::new(1.2, ic_line));
-                            // 小写 i：圆点 + 竖条
-                            p.circle_filled(Pos2::new(i_center.x, i_center.y - 4.6), 1.5, ic_glyph);
-                            p.rect_filled(
-                                Rect::from_min_size(
-                                    Pos2::new(i_center.x - 1.35, i_center.y - 1.6),
-                                    Vec2::new(2.7, 7.2),
-                                ),
-                                Rounding::same(1.3),
-                                ic_glyph,
-                            );
+                            theme::icon_info(&p, info_r.center(), 13.0, ic_fill, ic_line, ic_glyph);
                             theme::ensure_visible(ui, rect, info_focused, self.focus.moved);
 
                             // 文本区（右侧给信息图标 + 按钮组留位）
@@ -3089,7 +3280,8 @@ impl App {
                         pal.dim,
                     );
                     // 已保存订阅源列表：统一「选项列表」样式——一个圆角矩形容器 + 行间细分隔线；
-                    // 悬停 / 键盘聚焦行变色（card_hi），当前启用行另一种颜色（accent_deep）+ 右侧勾；非启用行右侧 × 删除
+                    // 点选某行立即高亮为选中态并在右侧显示「加载中…」；加载完成后当前启用行用胶囊「当前配置」
+                    // 标出（不再画勾）；非当前 / 非加载中的行右侧可点 × 删除
                     let rx = c1.min.x + 18.0;
                     let rw = w - 36.0;
                     let list_top = c1.min.y + CFG_LIST_TOP;
@@ -3105,22 +3297,26 @@ impl App {
                                 Vec2::new(rw, CFG_ROW_H),
                             );
                             let is_active = active_src.as_ref() == Some(s);
+                            let is_loading = self.cfg_loading && self.cfg_pending.as_ref() == Some(s);
+                            // 选中态：当前启用行，以及正在加载的目标行（点选后立即高亮）
+                            let selected = is_active || is_loading;
+                            let locked = selected;
                             let del_r = Rect::from_min_size(
                                 Pos2::new(rr.right() - 38.0, rr.center().y - 14.0),
                                 Vec2::new(28.0, 28.0),
                             );
-                            let resp = if is_active {
+                            let resp = if locked {
                                 None
                             } else {
                                 Some(theme::hit(ui, rr, ("cfg_src", i)))
                             };
-                            // 当前启用行本身不可点（点击无效），不登记为可聚焦项：键盘焦点落在可操作的其它订阅源或加载按钮上
-                            let focused = if is_active {
+                            // 当前启用 / 正在加载的行本身不可点也不可聚焦：键盘焦点落在其它订阅源或加载按钮上
+                            let focused = if locked {
                                 false
                             } else {
                                 self.focus.push(rr, Act::SwitchSource(s.clone())) && !input_focused
                             };
-                            let del_resp = if is_active {
+                            let del_resp = if locked {
                                 None
                             } else {
                                 Some(theme::hit(ui, del_r, ("cfg_src_del", i)).on_hover_text("删除这个订阅源"))
@@ -3129,7 +3325,7 @@ impl App {
                             let hot = resp.as_ref().map(|r| r.hovered()).unwrap_or(false) && !del_hover;
                             let hi = focused || hot;
                             let rnd = theme::list_row_rounding(i, rows, theme::R_LIST);
-                            if is_active {
+                            if selected {
                                 p.rect_filled(rr, rnd, pal.accent_deep);
                             } else if hi {
                                 p.rect_filled(rr, rnd, pal.card_hi);
@@ -3143,30 +3339,46 @@ impl App {
                                 );
                             }
                             theme::ensure_visible(ui, rr, focused, self.focus.moved);
-                            let tc = if is_active {
+                            let tc = if selected {
                                 pal.accent_soft
                             } else if hi {
                                 pal.text
                             } else {
                                 pal.chip_text
                             };
+                            // 右侧按状态给胶囊 / 文字 / 删除按钮留位
+                            let right_reserve = if is_loading {
+                                theme::STATUS_PILL_RIGHT + theme::text_w("加载中…", 11.5) + 10.0
+                            } else if is_active {
+                                theme::STATUS_PILL_RIGHT + theme::status_pill_w("当前配置") + 10.0
+                            } else {
+                                48.0
+                            };
                             p.text(
                                 Pos2::new(rr.left() + 16.0, rr.center().y),
                                 Align2::LEFT_CENTER,
-                                theme::truncate(&s.label(), rw - 16.0 - 48.0, 14.0),
+                                theme::truncate(&s.label(), (rw - 16.0 - right_reserve).max(60.0), 14.0),
                                 egui::FontId::proportional(14.0),
                                 tc,
                             );
-                            let cc = Pos2::new(rr.right() - 24.0, rr.center().y);
-                            if is_active {
-                                theme::icon_check(&p, cc, 20.0, pal.accent);
+                            if is_loading {
+                                p.text(
+                                    Pos2::new(rr.right() - theme::STATUS_PILL_RIGHT, rr.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    "加载中…",
+                                    egui::FontId::proportional(11.5),
+                                    pal.accent_soft,
+                                );
+                            } else if is_active {
+                                theme::draw_status_pill(&p, &pal, rr, "当前配置");
                             } else {
+                                let cc = Pos2::new(rr.right() - 24.0, rr.center().y);
                                 theme::icon_close(&p, cc, 11.0, if del_hover { pal.bad } else { pal.dim });
                             }
                             let del_clicked = del_resp.as_ref().map(|r| r.clicked()).unwrap_or(false);
                             if del_clicked {
                                 self.pending = Some(Act::RemoveSource(s.clone()));
-                            } else if resp.as_ref().map(|r| r.clicked()).unwrap_or(false) && !is_active {
+                            } else if resp.as_ref().map(|r| r.clicked()).unwrap_or(false) && !locked {
                                 self.pending = Some(Act::SwitchSource(s.clone()));
                             }
                         }
@@ -3250,7 +3462,7 @@ impl App {
                         &p,
                         Pos2::new(c1.min.x + 18.0, c1.min.y + hint_y + 18.0),
                         &theme::truncate(
-                            "加载成功后自动保存并沿用，远程地址失败时回退上次成功缓存；点击上方订阅源切换启用（当前启用的置顶），非当前订阅源可删除",
+                            "加载成功后自动保存并沿用，远程地址失败时回退上次成功缓存；点击订阅源切换启用，再次进入本页时当前启用的排到最前，非当前订阅源可删除",
                             w - 36.0,
                             12.5,
                         ),
@@ -3625,87 +3837,6 @@ impl App {
                     }
                     y = c_cache.bottom() + 12.0;
 
-                    // 6. 频道列表（含实测响应时间）
-                    let rows = sites_all.len().min(120);
-                    let more_txt = if sites_all.len() > rows {
-                        format!("，此处仅列出前 {} 个", rows)
-                    } else {
-                        String::new()
-                    };
-                    let c3_h = 54.0 + rows as f32 * 30.0 + 16.0;
-                    let c3 = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(w, c3_h.max(98.0)));
-                    theme::soft_shadow(&p, c3, r);
-                    theme::panel_box(&p, c3, pal.panel, false, r);
-                    p.rect_stroke(c3, Rounding::same(r), Stroke::new(1.0, pal.line));
-                    theme::section_head(
-                        &p,
-                        c3.min + Vec2::new(18.0, 14.0),
-                        &format!(
-                            "频道列表（共 {} 个{}，绿色可用 / 红色暂不支持；右侧为实测响应时间）",
-                            sites_all.len(),
-                            more_txt
-                        ),
-                        14.5,
-                    );
-                    let mut ry = c3.min.y + 48.0;
-                    if sites_all.is_empty() {
-                        theme::text(&p, Pos2::new(c3.min.x + 18.0, ry), "尚无频道：请在上方加载订阅源", 13.5, pal.dim);
-                    }
-                    for s in sites_all.iter().take(rows) {
-                        let (mark, mark_color) = if s.supported { ("✓", pal.ok) } else { ("✗", pal.bad) };
-                        p.text(
-                            Pos2::new(c3.min.x + 18.0, ry),
-                            egui::Align2::LEFT_TOP,
-                            mark,
-                            egui::FontId::proportional(14.0),
-                            mark_color,
-                        );
-                        let disp = sites::split_site_name(&s.name);
-                        let name = theme::truncate(&disp.name, 240.0, 13.5);
-                        p.text(
-                            Pos2::new(c3.min.x + 44.0, ry),
-                            egui::Align2::LEFT_TOP,
-                            name,
-                            egui::FontId::proportional(13.5),
-                            if s.supported { pal.text } else { pal.dim },
-                        );
-                        let detail = if s.supported {
-                            let mut d = s.api.clone();
-                            if !disp.tag.is_empty() {
-                                d = format!("[{}] {}", sites::clean_tag(&disp.tag), d);
-                            } else if !s.group.is_empty() {
-                                d = format!("[{}] {}", s.group, d);
-                            }
-                            d
-                        } else if !s.reason.is_empty() {
-                            s.reason.clone()
-                        } else {
-                            format!("类型 {} 暂不支持", s.api)
-                        };
-                        let d = theme::truncate(&detail, (w - 44.0 - 260.0 - 76.0).max(80.0), 12.5);
-                        p.text(
-                            Pos2::new(c3.min.x + 300.0, ry + 1.0),
-                            egui::Align2::LEFT_TOP,
-                            d,
-                            egui::FontId::proportional(12.5),
-                            pal.faint,
-                        );
-                        let (lat, lcol) = if s.supported {
-                            probe_badge(&pal, self.site_probe_of(&s.key))
-                        } else {
-                            ("—".to_string(), pal.faint)
-                        };
-                        p.text(
-                            Pos2::new(c3.right() - 18.0, ry),
-                            egui::Align2::RIGHT_TOP,
-                            &lat,
-                            egui::FontId::proportional(12.5),
-                            lcol,
-                        );
-                        ry += 30.0;
-                    }
-                    y = c3.bottom() + 14.0;
-
                     // 脚注
                     let foot = format!(
                         "RustBox v{} 原生客户端 · 数据目录 {}",
@@ -3796,6 +3927,34 @@ mod tests {
         assert_eq!(w3, Some(t3 + 18.0 + 20.0));
         assert_eq!(h3, t3 + 18.0 + 32.0 + 22.0);
         assert_eq!(h3 - h1, (l3 - l1) + 22.0);
+    }
+
+    #[test]
+    fn site_info_popup_rect_sits_right_of_anchor_and_clamps_inside_bounds() {
+        // v0.3.60：频道信息浮窗紧贴信息图标右侧 8px、纵向以图标居中、整体夹在内容区（顶栏下方）内
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 58.0), Pos2::new(1280.0, 720.0));
+        let anchor = Rect::from_min_size(Pos2::new(222.0, 300.0), Vec2::new(24.0, 24.0));
+        let (w, h) = (SITE_INFO_POP_W, 170.0);
+        let card = site_info_popup_rect(anchor, w, h, bounds);
+        assert_eq!(card.left(), anchor.right() + SITE_INFO_GAP);
+        assert_eq!(card.width(), SITE_INFO_POP_W);
+        assert_eq!(card.height(), 170.0);
+        assert_eq!(card.center().y, anchor.center().y);
+        assert!(bounds.contains_rect(card));
+        // 贴右缘时左移回内容区内
+        let right_anchor = Rect::from_min_size(Pos2::new(1240.0, 300.0), Vec2::new(24.0, 24.0));
+        let c2 = site_info_popup_rect(right_anchor, w, h, bounds);
+        assert!(c2.right() <= bounds.right() - 8.0 + 0.01);
+        // 贴上下缘时纵向夹在顶栏下方 / 窗口底部内
+        let top_anchor = Rect::from_min_size(Pos2::new(222.0, bounds.top()), Vec2::new(24.0, 24.0));
+        let c3 = site_info_popup_rect(top_anchor, w, h, bounds);
+        assert!(c3.top() >= bounds.top() + 8.0 - 0.01);
+        let bot_anchor = Rect::from_min_size(
+            Pos2::new(222.0, bounds.bottom() - 24.0),
+            Vec2::new(24.0, 24.0),
+        );
+        let c4 = site_info_popup_rect(bot_anchor, w, h, bounds);
+        assert!(c4.bottom() <= bounds.bottom() - 8.0 + 0.01);
     }
 
     #[test]

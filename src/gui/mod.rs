@@ -88,28 +88,47 @@ pub(crate) fn search_popup_rect(anchor: Rect, screen: Rect, rows: usize) -> Rect
     Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h))
 }
 
-/// 设置页「配置」列表的展示顺序：当前启用的配置永远置顶，其余按保存顺序（最新在前）；去重。
+/// 设置页「配置」列表的展示顺序：按已保存列表的原始顺序（切换启用当时不改顺序）；
+/// 当前启用的配置若不在已保存列表里则补在最前；去重。
 pub(crate) fn sources_displayed(active: Option<&ConfigSource>, saved: &[ConfigSource]) -> Vec<ConfigSource> {
     let mut out: Vec<ConfigSource> = Vec::new();
     if let Some(a) = active {
-        out.push(a.clone());
+        if !saved.contains(a) {
+            out.push(a.clone());
+        }
     }
     for s in saved {
-        if Some(s) == active || out.contains(s) {
-            continue;
+        if !out.contains(s) {
+            out.push(s.clone());
         }
-        out.push(s.clone());
     }
     out
 }
 
-/// 把一个配置源记入已保存列表：已存在则移到最前，新的插到最前；最多保留 `SOURCES_CAP` 条。返回列表是否变化。
+/// 把一个配置源记入已保存列表：已存在则保持原位置不变（切换启用不把选中项移到最前），
+/// 新配置插到最前；最多保留 `SOURCES_CAP` 条。返回列表是否变化。
 pub(crate) fn remember_source(saved: &mut Vec<ConfigSource>, src: ConfigSource) -> bool {
-    let before = saved.clone();
-    saved.retain(|s| s != &src);
+    if saved.contains(&src) {
+        return false;
+    }
     saved.insert(0, src);
     saved.truncate(SOURCES_CAP);
-    *saved != before
+    true
+}
+
+/// 把当前启用的配置源移到列表最前（再次进入设置页时调用，列表顺序到这时才调整）。
+/// 返回列表是否变化。
+pub(crate) fn promote_source(saved: &mut Vec<ConfigSource>, active: Option<&ConfigSource>) -> bool {
+    let Some(a) = active else { return false };
+    let Some(pos) = saved.iter().position(|s| s == a) else {
+        return false;
+    };
+    if pos == 0 {
+        return false;
+    }
+    let s = saved.remove(pos);
+    saved.insert(0, s);
+    true
 }
 
 /// 本地页（v0.3.53）：「全部视频」条目汇总——各文件夹扫描结果依次拼上，再补上未分组里未出现过的文件
@@ -886,10 +905,10 @@ pub struct App {
     pub cfg_label: String,
     pub cfg_warning: String,
     pub cfg_loading: bool,
-    /// 已保存的配置源列表（最新在前，≤ `SOURCES_CAP` 条；当前启用的配置在界面里置顶显示）
+    /// 已保存的配置源列表（≤ `SOURCES_CAP` 条；界面按列表顺序展示，再次进入设置页时当前启用项移到最前）
     pub saved_sources: Vec<ConfigSource>,
     /// 正在后台加载的配置源（成功后加入 `saved_sources`）
-    cfg_pending: Option<ConfigSource>,
+    pub(crate) cfg_pending: Option<ConfigSource>,
     /// 本次加载是否来自设置页输入框（成功后清空输入框，切换已保存配置时保留正在输入的内容）
     cfg_pending_input: bool,
 
@@ -1265,6 +1284,13 @@ impl App {
                 // 进入本地页：按磁盘现状重新扫描已添加的文件夹，刷新计数与列表
                 self.local_fix_group();
                 self.local_rescan();
+            }
+            Route::Settings => {
+                // 再次进入设置页：把当前启用的订阅源移到列表最前（切换当时不改列表顺序）
+                let active = self.active_source();
+                if promote_source(&mut self.saved_sources, active.as_ref()) {
+                    self.save_sources();
+                }
             }
             _ => {}
         }
@@ -2885,9 +2911,6 @@ impl App {
         } else {
             (0, None)
         };
-        // 记入「最近投屏」：下次打开投屏面板时这台设备排在最前（持久化到 native.json 的 cast_recent）
-        note_cast_recent(&mut self.native.cast_recent, &cast_dev_key(&dev), CAST_RECENT_CAP);
-        self.save_native();
         self.cast.resume_tries = 0;
         self.cast.resume_since = None;
         self.cast.resume_at = None;
@@ -3335,6 +3358,10 @@ impl App {
                             self.cast.err.clear();
                             self.cast.open = false;
                             self.reset_cast_remote();
+                            // 连上后才记入「最近投屏」并持久化：下次打开投屏面板时这台设备排在最前
+                            // （连接当时列表顺序不变，等再次进入投屏面板时才调整顺序）
+                            note_cast_recent(&mut self.native.cast_recent, &cast_dev_key(&dev), CAST_RECENT_CAP);
+                            self.save_native();
                             // 电视接管播放：本机停掉本地播放，界面切到「投屏中」提示
                             if let Some(m) = &self.mpv {
                                 m.stop();
@@ -4138,6 +4165,8 @@ impl App {
             Act::SwitchSource(src) => {
                 if !self.cfg_loading && self.active_source().as_ref() != Some(&src) {
                     self.start_load_source(src, false);
+                    // 立即重绘：被点的那一行马上切到选中态并显示「加载中…」，再等后台结果
+                    ctx.request_repaint();
                 }
             }
             Act::RemoveSource(src) => {
@@ -5781,29 +5810,38 @@ mod tests {
         );
     }
     #[test]
-    fn remember_source_dedupes_caps_and_display_keeps_active_on_top() {
+    fn remember_source_keeps_existing_position_and_promote_moves_active_to_top() {
         let a = ConfigSource::url("https://a.example/tv.json");
         let b = ConfigSource::url("https://b.example/tv.json");
         let c = ConfigSource::file("/tmp/c.json");
         let mut saved: Vec<ConfigSource> = Vec::new();
         assert!(remember_source(&mut saved, a.clone()));
         assert_eq!(saved, vec![a.clone()]);
-        // 重复记入同一源：移到最前但列表不变
+        // 重复记入同一源：列表不变
         assert!(!remember_source(&mut saved, a.clone()));
         assert_eq!(saved, vec![a.clone()]);
         // 新源插到最前
         assert!(remember_source(&mut saved, b.clone()));
         assert_eq!(saved, vec![b.clone(), a.clone()]);
-        // 再次加载已有源：移到最前
-        assert!(remember_source(&mut saved, a.clone()));
-        assert_eq!(saved, vec![a.clone(), b.clone()]);
-        // 展示顺序：当前启用置顶，其余按保存顺序去重；当前启用不在列表里也照样显示
+        // 再次加载已保存的源：保持原位置，不马上移到最前（切换当时列表顺序不变）
+        assert!(!remember_source(&mut saved, a.clone()));
+        assert_eq!(saved, vec![b.clone(), a.clone()]);
+        // 展示顺序：按已保存列表原顺序；当前启用不在列表里才补在最前；去重
+        assert_eq!(sources_displayed(Some(&a), &saved), vec![b.clone(), a.clone()]);
+        assert_eq!(sources_displayed(Some(&b), &saved), vec![b.clone(), a.clone()]);
         assert_eq!(
             sources_displayed(Some(&c), &saved),
-            vec![c.clone(), a.clone(), b.clone()]
+            vec![c.clone(), b.clone(), a.clone()]
         );
-        assert_eq!(sources_displayed(Some(&b), &saved), vec![b.clone(), a.clone()]);
-        assert_eq!(sources_displayed(None, &saved), vec![a.clone(), b.clone()]);
+        assert_eq!(sources_displayed(None, &saved), vec![b.clone(), a.clone()]);
+        // 再次进入设置页（promote_source）：把当前启用的源移到最前，只在位置变化时返回 true
+        assert!(!promote_source(&mut saved, Some(&b)));
+        assert_eq!(saved, vec![b.clone(), a.clone()]);
+        assert!(promote_source(&mut saved, Some(&a)));
+        assert_eq!(saved, vec![a.clone(), b.clone()]);
+        assert!(!promote_source(&mut saved, Some(&a)));
+        assert!(!promote_source(&mut saved, Some(&c)), "不在列表里的启用项不插队");
+        assert!(!promote_source(&mut saved, None));
         // 超过上限只保留最新的 SOURCES_CAP 条
         for i in 0..SOURCES_CAP + 3 {
             remember_source(&mut saved, ConfigSource::url(&format!("https://s{i}.example/tv.json")));
