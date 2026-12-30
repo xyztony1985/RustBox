@@ -6,7 +6,7 @@
 >
 > 当前版本见 [Releases](https://github.com/xyztony1985/RustBox/releases) 与 `Cargo.toml`。本工具不提供任何影视 / 直播资源，所有配置与内容均由你自己提供，请遵守当地法律法规。
 >
-> 文档共四份：本文件（简介与用法）、[`docs/DESIGN.md`](docs/DESIGN.md)（唯一设计文档，只保留最新完整需求与界面 / 架构规范）、[`CHANGELOG.md`](CHANGELOG.md)（按版本记录改动，也是 Release 说明来源）、[`AGENTS.md`](AGENTS.md)（给 AI 的开发规则）。
+> 文档共五份：本文件（简介与用法）、[`docs/DESIGN.md`](docs/DESIGN.md)（唯一设计文档，只保留最新完整需求、界面规范与架构）、[`docs/TESTING.md`](docs/TESTING.md)（测试口径与验证记录，不属于设计文档）、[`CHANGELOG.md`](CHANGELOG.md)（按版本记录改动，也是 Release 说明来源）、[`AGENTS.md`](AGENTS.md)（给 AI 的开发规则）。
 
 ---
 
@@ -100,8 +100,8 @@ cp target/release/WebView2Loader.dll bin/WebView2Loader.dll
 - 工具链：Rust `x86_64-pc-windows-gnu` + mingw-w64 gcc；主要依赖 `eframe`（egui）、`wry`（WebView2）、`reqwest`、`windows-sys`。Linux / macOS 可编译 `--web`，原生界面目前仅 Windows。
 - 图标：`python scripts/make_icon.py` 生成 `assets/rustbox.ico` 与 `rustbox_preview.png`，`build.rs` 把图标编进 exe 资源。
 - **CI / CD**：推送到 GitHub 后 `.github/workflows/ci.yml` 自动构建 + 测试并打包 zip（仅含运行必备的 `rustbox.exe` 与 `WebView2Loader.dll`，不打包 README / docs / CHANGELOG / configs 等文档）；`push` 带 `paths` 过滤，只有改动涉及代码（`src/**`、`web/**`、`assets/**`、`build.rs`、`Cargo.toml`、`Cargo.lock`、`scripts/**`、`.github/**`）才触发编译与发布，只改文档 / CHANGELOG 的推送不触发（`v*` 标签推送照常触发）；`main` 上版本号变化时自动打 `v<版本>` 标签并用 `CHANGELOG.md` 对应小节生成 Release 说明（只保留按功能归类的「新增 / 优化 / 修复」三类，`新增文件` / 测试 / 文档等非功能小节自动去掉）。
-- **发版流程**：更新 `docs/DESIGN.md` 正文为最新口径 → 在 `CHANGELOG.md` 顶部加 `## [v<版本>] - 日期`（用「新增 / 优化 / 修复」分类，不写测试小节）→ 需要时更新本 README → 改 `Cargo.toml` 版本号 → 提交推送 `main`。
-- **自测**：`cargo test --release`（单元测试，真实 ffmpeg 相关测试在缺少 `bin/ffmpeg.exe` 时自动跳过）；`scripts/mock_server.py` + `scripts/e2e_check.py` 可跑 67 项内核 / Web 接口断言；另有真窗口驱动脚本在仓库外 `.tools/`。
+- **发版流程**：更新 `docs/DESIGN.md` 正文为最新口径（界面规范统一写在 §3，不写版本演进过程）→ 在 `CHANGELOG.md` 顶部加 `## [v<版本>] - 日期`（用「新增 / 优化 / 修复」分类，不写测试小节）→ 需要时更新本 README → 改 `Cargo.toml` 版本号 → 提交推送 `main`。
+- **自测**：`cargo test --release`（单元测试，真实 ffmpeg 相关测试在缺少 `bin/ffmpeg.exe` 时自动跳过）；`scripts/mock_server.py` + `scripts/e2e_check.py` 可跑 67 项内核 / Web 接口断言；另有真窗口驱动脚本在仓库外 `.tools/`，测试口径与历次回归记录见 [`docs/TESTING.md`](docs/TESTING.md)。
 
 目录与模块说明见 [`docs/DESIGN.md`](docs/DESIGN.md) §4：`config.rs`（TVBox 配置）/ `maccms.rs` / `tvbox.rs`（搜索与解析）/ `adfilter.rs`（m3u8 广告过滤）/ `download.rs`（点播下载）/ `proxy.rs`（播放代理）/ `dlna.rs`（DLNA 发现与控制）/ `castrelay.rs`（老设备投屏中继）/ `webview.rs` + `mpv.rs`（播放引擎）/ `gui/`（界面与状态机）/ `api.rs` + `web/`（`--web` 模式）。
 
@@ -122,7 +122,7 @@ cp target/release/WebView2Loader.dll bin/WebView2Loader.dll
 - **投屏中能操作吗？** 能：换集 / 换线路 / 换台自动同步到电视；画面右侧「电视控制」卡随时可用——点 / 拖进度条跳转、`暂停 / 继续`、`-10秒` / `+10秒`，电视支持 RenderingControl 时还能 `-1%` / `静音` / `+1%`（长按连发）；键盘空格 / 回车 = 暂停 / 继续、`←/→` = ±10 秒（老设备兼容模式由本机中继平滑切换，效果相同）。卡片右上角状态徽标实时显示电视的真实状态（播放中 / 已暂停 / 缓冲中 / 已停止 / 无媒体）。若点击按钮毫无反应或 toast 提示失败，说明这台电视不支持对应 DLNA 动作（用电视遥控器控制即可）；点画面左侧的「断开投屏」按钮（或投屏面板里的「断开投屏」）即可断开，本机接着电视播到的位置继续。
 - **广告过滤能去掉哪些广告？** 只删 m3u8 列表里的独立广告分片（片头 / 片中 / 片尾的短广告块，常见于被 `#EXT-X-DISCONTINUITY` 断点夹住，或来自别的主机 / 目录 / 命名样式）；服务端拼接（SSAI）、烧录在画面里的角标 / 水印 / 口播、mp4 直链内的广告、直播流去不掉。开关在播放界面「更多 → 广告过滤」，默认开启，切换后从下一次起播 / 换集 / 换线路生效；规则保守（宁可漏也不误删，累计删除超过 25% 段数或 20% 时长会整条放弃）；开启时 v0.3.54 起的点播 HLS 下载同样跳过广告分片。
 - **缺失的 TVBox 能力**：需要 JVM / JS 的爬虫站点（`csp_xxx`、JAR、drpy）、首页 `filters` 筛选、EPG；投屏仅 DLNA（不支持 Google Cast / AirPlay）；老设备兼容投屏吃 CPU（低配机器投 4K / HEVC 可能吃力），切换新位置需等新中继就绪（一般数秒，期间电视播旧内容），电视端换地址本身有约 0.5～2 秒加载。点播下载（v0.3.54）仅支持点播的 http(s) 直链与 HLS：直播 / 本地视频没有下载入口，DRM（SAMPLE-AES 等）片源拒绝下载，mp4 直链内广告不过滤，HLS 加密 / fMP4 合并需要 `ffmpeg.exe`（未安装时只能把明文 TS 拼成 `.ts`）。
-- 完整限制见 [`docs/DESIGN.md`](docs/DESIGN.md) §6。
+- 完整限制见 [`docs/DESIGN.md`](docs/DESIGN.md) §5。
 
 ## 许可
 
