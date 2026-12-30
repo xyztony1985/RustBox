@@ -285,22 +285,20 @@ pub enum Act {
     DetailEp(usize),
     Favorite,
     PlayDetail,
-    // ── 详情页批量下载（v0.3.63）
-    /// 详情页「批量下载」入口：未解析时打开选集弹窗；正在批量解析时停止剩余解析
+    // ── 详情页批量下载（v0.3.63；v0.3.64 起内联勾选、无弹窗）
+    /// 详情页「批量下载」按钮（多集）：进入内联勾选模式；正在批量解析时停止剩余解析
     BatchDlEntry,
-    /// 单集影片「下载」按钮：直接解析地址并加入下载队列（不弹窗）
+    /// 单集影片「下载」按钮：直接解析地址并加入下载队列
     BatchDlSingle,
-    /// 关闭批量下载弹窗
+    /// 退出批量勾选模式（「取消」按钮 / Esc），不离开详情页
     BatchDlClose,
-    /// 点击剧集格（`shift` = 按住 Shift 区间选择）
+    /// 点击剧集格（勾选模式下切换选中；`shift` = 按住 Shift 区间选择）
     BatchDlClick { idx: usize, shift: bool },
     /// 全选（所有可选：含失败可重试 / 解析失败可重新解析）
     BatchDlSelectAll,
-    /// 仅未下载（只选没有任何任务的剧集）
-    BatchDlSelectUndownloaded,
     /// 清空已选
     BatchDlClear,
-    /// 开始下载（解析选中剧集并加入下载队列）
+    /// 开始下载（解析所选剧集并加入下载队列）
     BatchDlStart,
     LoadSettingsConfig,
     /// 点击已保存的配置源：切换启用它（加载该配置）
@@ -410,30 +408,6 @@ impl Focus {
         self.items.len() - 1 == self.cur
     }
 
-    /// Tab 轮转：在满足 `pred` 的焦点项之间循环前进（dir > 0）或后退（dir < 0）。
-    /// 返回是否改变了焦点（只有一个命中项且已在它上面时返回 false）。
-    pub fn cycle(&mut self, dir: i32, pred: impl Fn(&Act) -> bool) -> bool {
-        let n = self.items.len();
-        if n == 0 {
-            return false;
-        }
-        let cur = self.cur.min(n - 1);
-        let mut idx = cur as i32;
-        let step = if dir < 0 { -1 } else { 1 };
-        for _ in 0..n {
-            idx = (idx + step + n as i32) % n as i32;
-            if pred(&self.items[idx as usize].act) {
-                if idx as usize != self.cur {
-                    self.cur = idx as usize;
-                    self.moved = true;
-                    return true;
-                }
-                return false;
-            }
-        }
-        false
-    }
-
     pub fn clamp(&mut self) {
         if self.cur >= self.items.len() {
             self.cur = self.items.len().saturating_sub(1);
@@ -448,21 +422,12 @@ impl Focus {
     /// 优先级：① 与当前项「同排/同列」有投影重叠的项（不受锥形角度限制，例如从最左侧的标签芯片向上必先到整行的筛选框）；
     /// ② 否则取锥形范围内（正前方）最近的项；③ 仍找不到时放开角度限制回退到全局最近。
     pub fn move_dir(&mut self, dir: Dir) -> bool {
-        self.move_dir_where(dir, &|_| true)
-    }
-
-    /// 与 `move_dir` 相同，但焦点移动只在满足 `allow` 的焦点项之间进行（v0.3.63）：
-    /// 批量下载弹窗打开时用它把方向键限制在弹窗内，避免穿透到底层顶栏。
-    pub fn move_dir_where(&mut self, dir: Dir, allow: &dyn Fn(&Act) -> bool) -> bool {
         let Some(cur) = self.items.get(self.cur).cloned() else {
             return false;
         };
-        if !allow(&cur.act) {
-            return false;
-        }
         let pick = self
-            .find_in_dir(&cur, dir, true, allow)
-            .or_else(|| self.find_in_dir(&cur, dir, false, allow));
+            .find_in_dir(&cur, dir, true)
+            .or_else(|| self.find_in_dir(&cur, dir, false));
         if let Some(i) = pick {
             self.cur = i;
             self.moved = true;
@@ -472,13 +437,7 @@ impl Focus {
         }
     }
 
-    fn find_in_dir(
-        &self,
-        cur: &FocusItem,
-        dir: Dir,
-        cone: bool,
-        allow: &dyn Fn(&Act) -> bool,
-    ) -> Option<usize> {
+    fn find_in_dir(&self, cur: &FocusItem, dir: Dir, cone: bool) -> Option<usize> {
         let c = cur.rect.center();
         // 焦点在顶栏上时，左右键只在顶栏内移动，不跳到下面的内容区
         let in_bar = cur.rect.top() < TOP_H - 2.0;
@@ -487,9 +446,6 @@ impl Focus {
         let mut best_flat: Option<(usize, f32)> = None;
         for (i, it) in self.items.iter().enumerate() {
             if i == self.cur {
-                continue;
-            }
-            if !allow(&it.act) {
                 continue;
             }
             if bar_lr && it.rect.top() >= TOP_H - 2.0 {

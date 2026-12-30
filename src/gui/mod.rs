@@ -546,21 +546,21 @@ pub struct DetailState {
     pub load: Load,
     pub src_idx: usize,
     pub ep_idx: usize,
-    /// 批量下载选集弹窗状态（v0.3.63；None = 未打开）
-    pub batch_popup: Option<BatchDlPopup>,
-    /// 本详情页会话内批量解析失败的剧集（线路下标, 集下标）：重开弹窗显示「上次解析失败」可勾选重试；
+    /// 批量下载内联勾选模式状态（v0.3.64；None = 未进入）：已勾选的剧集下标 + Shift 连选锚点
+    pub batch_mode: Option<BatchSel>,
+    /// 本详情页会话内批量解析失败的剧集（线路下标, 集下标）：勾选模式重启后显示「上次解析失败」可勾选重试；
     /// 重新加载详情页 / 切线路时清空
     pub batch_failed: std::collections::BTreeSet<(usize, usize)>,
 }
 
-/// 批量下载弹窗的会话状态（v0.3.63）：已勾选的剧集下标 + Shift 连选锚点
+/// 批量下载勾选模式的会话状态（v0.3.64）：已勾选的剧集下标 + Shift 连选锚点
 #[derive(Clone, Default)]
-pub struct BatchDlPopup {
+pub struct BatchSel {
     pub sel: std::collections::BTreeSet<usize>,
     pub anchor: Option<usize>,
 }
 
-/// 批量下载弹出网格里每个剧集格的状态（v0.3.63）
+/// 批量下载勾选模式里每个剧集格的状态（v0.3.63）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchEpKind {
     /// 无任务：可勾选，解析后入队
@@ -612,16 +612,6 @@ pub fn batch_select_all(kinds: &[BatchEpKind]) -> std::collections::BTreeSet<usi
         .collect()
 }
 
-/// 仅未下载：只选没有任何任务的剧集（不选失败任务与上次解析失败）
-pub fn batch_select_undownloaded(kinds: &[BatchEpKind]) -> std::collections::BTreeSet<usize> {
-    kinds
-        .iter()
-        .enumerate()
-        .filter(|(_, k)| matches!(k, BatchEpKind::Free))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// Shift 连选：把 a..=b（按集序）之间所有可选剧集设为选中（置灰跳过）
 pub fn batch_range_select(
     sel: &mut std::collections::BTreeSet<usize>,
@@ -637,29 +627,9 @@ pub fn batch_range_select(
     }
 }
 
-/// 弹窗底部摘要第一行
-pub fn batch_summary_line1(selected: usize) -> String {
-    format!(
-        "已选 {} 集 · 最多同时下载 {} 集，其余自动排队",
-        selected,
-        crate::download::MAX_ACTIVE
-    )
-}
-
-/// 弹窗底部摘要第二行（含重试 / 重新解析时显示；否则返回 None）
-pub fn batch_summary_line2(retry_n: usize, reparse_n: usize) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if retry_n > 0 {
-        parts.push(format!("{} 集重试", retry_n));
-    }
-    if reparse_n > 0 {
-        parts.push(format!("{} 集重新解析", reparse_n));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(format!("含 {}", parts.join(" / ")))
-    }
+/// 批量勾选模式的已选计数文案（剧集标题行右侧，纯函数便于测试）
+pub fn batch_count_text(selected: usize, total: usize) -> String {
+    format!("已选 {} / {} 集", selected, total)
 }
 
 /// 批量下载结束（或停止）时的 Toast 文案（纯函数便于测试）。
@@ -694,18 +664,15 @@ pub fn batch_done_text(ok: usize, skipped: usize, failed: &[usize], stopped: boo
     s
 }
 
-/// 批量下载弹窗卡片矩形：宽 min(720, 可用宽−48)，高 min(560, 可用高−32)，居中（纯函数便于测试）
-pub fn batch_card_rect(full: Rect) -> Rect {
-    let w = 720.0f32.min((full.width() - 48.0).max(300.0));
-    let h = 560.0f32.min((full.height() - 32.0).max(300.0));
-    Rect::from_center_size(full.center(), Vec2::new(w, h))
+/// 详情页按钮行「收藏」右侧的主操作槽位（152×48，纯函数便于测试）：
+/// 常态为「批量下载」（多集）/「下载」（单集），批量勾选模式下为「开始下载（N）」
+pub fn detail_batch_btn_rect(fav: Rect) -> Rect {
+    Rect::from_min_size(Pos2::new(fav.right() + 14.0, fav.top()), Vec2::new(152.0, 48.0))
 }
 
-/// 批量下载弹窗剧集网格列数：默认 6 列，窄卡片依次 5 / 4 列（纯函数便于测试）。
-/// 内容宽 = 卡片宽 − 44（左右各 22 内边距）；每列至少约 96 宽（列距 8）。
-pub fn batch_grid_cols(card_w: f32) -> usize {
-    let inner = (card_w - 44.0).max(80.0);
-    (((inner + 8.0) / 104.0).floor() as usize).clamp(2, 8)
+/// 批量勾选模式下的「取消」按钮（主操作槽位右侧 10，84×48，纯函数便于测试）
+pub fn detail_batch_cancel_rect(btn: Rect) -> Rect {
+    Rect::from_min_size(Pos2::new(btn.right() + 10.0, btn.top()), Vec2::new(84.0, 48.0))
 }
 
 /// 一次批量解析任务（v0.3.63）：详情页提交的选集快照；后台按集序并发解析（上限 2），
@@ -1432,11 +1399,11 @@ impl App {
             },
             Route::Detail => match &self.detail {
                 Some(d) => format!(
-                    "detail:{}:{}:{}:bp{}",
+                    "detail:{}:{}:{}:bm{}",
                     d.site_key,
                     d.id,
                     d.data.is_some(),
-                    d.batch_popup.is_some()
+                    d.batch_mode.is_some()
                 ),
                 None => "detail".to_string(),
             },
@@ -1479,10 +1446,10 @@ impl App {
         // 离开原页面时收起下载页的弹窗（确认框 / 信息弹窗）
         self.dl_confirm = None;
         self.dl_info = None;
-        // 离开详情页时收起批量下载弹窗（v0.3.63；后台批量解析继续）
+        // 离开详情页时退出批量勾选模式（v0.3.64；后台批量解析继续）
         if self.route != Route::Detail {
             if let Some(d) = &mut self.detail {
-                d.batch_popup = None;
+                d.batch_mode = None;
             }
         }
         match self.route {
@@ -1743,7 +1710,7 @@ impl App {
             load: Load::Loading,
             src_idx: hist.as_ref().map(|h| h.src_idx).unwrap_or(0),
             ep_idx: hist.as_ref().map(|h| h.ep_idx).unwrap_or(0),
-            batch_popup: None,
+            batch_mode: None,
             batch_failed: std::collections::BTreeSet::new(),
         });
         self.load_detail();
@@ -1761,8 +1728,8 @@ impl App {
         if let Some(d) = &mut self.detail {
             d.data = None;
             d.load = Load::Loading;
-            // 重新加载详情：收起批量下载弹窗并清空本轮解析失败记录（v0.3.63）
-            d.batch_popup = None;
+            // 重新加载详情：退出批量勾选模式并清空本轮解析失败记录（v0.3.64）
+            d.batch_mode = None;
             d.batch_failed.clear();
         }
         let http = self.state.http.clone();
@@ -4338,8 +4305,10 @@ impl App {
                             if d.ep_idx >= n {
                                 d.ep_idx = 0;
                             }
-                            // v0.3.63：切线路清空本轮批量解析失败记录（旧线路解析继续在后台跑，不阻塞新线路）
+                            // v0.3.63：切线路清空本轮批量解析失败记录（旧线路解析继续在后台跑，不阻塞新线路）；
+                            // 勾选模式的选择下标属于旧线路，一并退出
                             d.batch_failed.clear();
+                            d.batch_mode = None;
                         }
                     }
                 }
@@ -4390,19 +4359,18 @@ impl App {
                     self.toast("该影片没有可播放线路");
                 }
             }
-            // ── 详情页批量下载（v0.3.63）
+            // ── 详情页批量下载（v0.3.63；v0.3.64 内联勾选）
             Act::BatchDlEntry => self.batch_dl_entry(),
             Act::BatchDlSingle => self.batch_dl_single(),
             Act::BatchDlClose => {
                 if let Some(d) = &mut self.detail {
-                    d.batch_popup = None;
+                    d.batch_mode = None;
                 }
             }
             Act::BatchDlClick { idx, shift } => self.batch_dl_click(idx, shift),
-            Act::BatchDlSelectAll => self.batch_dl_select(false),
-            Act::BatchDlSelectUndownloaded => self.batch_dl_select(true),
+            Act::BatchDlSelectAll => self.batch_dl_select_all(),
             Act::BatchDlClear => {
-                if let Some(p) = self.detail.as_mut().and_then(|d| d.batch_popup.as_mut()) {
+                if let Some(p) = self.detail.as_mut().and_then(|d| d.batch_mode.as_mut()) {
                     p.sel.clear();
                     p.anchor = None;
                 }
@@ -4761,7 +4729,7 @@ impl App {
             .collect()
     }
 
-    /// 详情页入口按钮：批量解析中 → 停止剩余解析；否则打开选集弹窗（默认不预选）
+    /// 详情页「批量下载」按钮：批量解析中 → 停止剩余解析；否则进入内联勾选模式（默认不预选）
     fn batch_dl_entry(&mut self) {
         if self.batch_active_for_current().is_some() {
             if let Some(j) = self.batch.as_mut() {
@@ -4770,7 +4738,7 @@ impl App {
             self.batch_dl_maybe_finish();
         } else if let Some(d) = self.detail.as_mut() {
             if d.data.is_some() {
-                d.batch_popup = Some(BatchDlPopup::default());
+                d.batch_mode = Some(BatchSel::default());
             }
         }
     }
@@ -4853,13 +4821,13 @@ impl App {
         self.toast("正在解析下载地址…");
     }
 
-    /// 点击弹窗剧集格：普通切换勾选 / Shift 区间连选；更新上次点击锚点
+    /// 勾选模式下点击剧集格：普通切换勾选 / Shift 区间连选；更新上次点击锚点
     fn batch_dl_click(&mut self, idx: usize, shift: bool) {
         let kinds = self.batch_kinds_for_detail();
         if idx >= kinds.len() {
             return;
         }
-        let Some(p) = self.detail.as_mut().and_then(|d| d.batch_popup.as_mut()) else {
+        let Some(p) = self.detail.as_mut().and_then(|d| d.batch_mode.as_mut()) else {
             return;
         };
         if shift {
@@ -4877,24 +4845,20 @@ impl App {
         p.anchor = Some(idx);
     }
 
-    /// 弹窗快捷选择：全选 / 仅未下载
-    fn batch_dl_select(&mut self, undownloaded_only: bool) {
+    /// 勾选模式快捷选择：全选所有可选剧集
+    fn batch_dl_select_all(&mut self) {
         let kinds = self.batch_kinds_for_detail();
-        let sel = if undownloaded_only {
-            batch_select_undownloaded(&kinds)
-        } else {
-            batch_select_all(&kinds)
-        };
-        if let Some(p) = self.detail.as_mut().and_then(|d| d.batch_popup.as_mut()) {
+        let sel = batch_select_all(&kinds);
+        if let Some(p) = self.detail.as_mut().and_then(|d| d.batch_mode.as_mut()) {
             p.sel = sel;
             p.anchor = None;
         }
     }
 
-    /// 「开始下载」：关闭弹窗；失败任务直接重试，其余选中集进批量解析队列
+    /// 「开始下载」：退出勾选模式；失败任务直接重试，其余所选集进批量解析队列
     fn batch_dl_start(&mut self) {
         let Some(d) = self.detail.as_ref() else { return };
-        let Some(popup) = d.batch_popup.as_ref() else { return };
+        let Some(mode) = d.batch_mode.as_ref() else { return };
         let Some(data) = d.data.as_ref() else { return };
         let Some(src) = data.sources.get(d.src_idx) else { return };
         let site_key = d.site_key.clone();
@@ -4906,14 +4870,14 @@ impl App {
             data.name.trim().to_string()
         };
         let episodes = src.episodes.clone();
-        let mut selected: Vec<usize> = popup.sel.iter().copied().collect();
+        let mut selected: Vec<usize> = mode.sel.iter().copied().collect();
         selected.retain(|i| *i < episodes.len());
         selected.sort_unstable();
         selected.dedup();
         let failed_marks = d.batch_failed.clone();
-        // 点「开始下载」立即关闭弹窗
+        // 点「开始下载」立即退出勾选模式（剧集恢复常态）
         if let Some(d) = self.detail.as_mut() {
-            d.batch_popup = None;
+            d.batch_mode = None;
         }
         if selected.is_empty() {
             return;
@@ -5119,84 +5083,6 @@ impl App {
             player::handle_keys(self, ctx);
             return;
         }
-        // 详情页批量下载弹窗（v0.3.63）：只处理弹窗内按键，焦点不穿透到底层详情页
-        if self.route == Route::Detail
-            && self
-                .detail
-                .as_ref()
-                .map(|d| d.batch_popup.is_some())
-                .unwrap_or(false)
-        {
-            let (left, right, up, down, enter, esc, space, tab) = ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::ArrowLeft),
-                    i.key_pressed(egui::Key::ArrowRight),
-                    i.key_pressed(egui::Key::ArrowUp),
-                    i.key_pressed(egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::Enter),
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Space),
-                    i.key_pressed(egui::Key::Tab),
-                )
-            });
-            if esc {
-                self.pending = Some(Act::BatchDlClose);
-                ctx.request_repaint();
-                return;
-            }
-            if tab {
-                let dir = if ctx.input(|i| i.modifiers.shift) { -1 } else { 1 };
-                if self.focus.cycle(dir, |a| {
-                    matches!(
-                        a,
-                        Act::BatchDlClose
-                            | Act::BatchDlSelectAll
-                            | Act::BatchDlSelectUndownloaded
-                            | Act::BatchDlClear
-                            | Act::BatchDlStart
-                    )
-                }) {
-                    ctx.request_repaint();
-                }
-                return;
-            }
-            // 弹窗内按键只允许落在弹窗自己的焦点项上（网格格 / 工具按钮 / 取消 / × / 开始下载）
-            let is_modal = |a: &Act| {
-                matches!(
-                    a,
-                    Act::BatchDlClose
-                        | Act::BatchDlClick { .. }
-                        | Act::BatchDlSelectAll
-                        | Act::BatchDlSelectUndownloaded
-                        | Act::BatchDlClear
-                        | Act::BatchDlStart
-                )
-            };
-            let mut moved = false;
-            if left {
-                moved |= self.focus.move_dir_where(Dir::Left, &is_modal);
-            }
-            if right {
-                moved |= self.focus.move_dir_where(Dir::Right, &is_modal);
-            }
-            if up {
-                moved |= self.focus.move_dir_where(Dir::Up, &is_modal);
-            }
-            if down {
-                moved |= self.focus.move_dir_where(Dir::Down, &is_modal);
-            }
-            if moved {
-                ctx.request_repaint();
-            }
-            if enter || space {
-                if let Some(it) = self.focus.current() {
-                    if is_modal(&it.act) {
-                        self.pending = Some(it.act);
-                    }
-                }
-            }
-            return;
-        }
         // 下载页确认框（取消下载并删除临时文件）：Esc = 取消
         if self.dl_confirm.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -5279,12 +5165,28 @@ impl App {
             return;
         }
 
-        // 直接敲字：非设置页自动聚焦顶部搜索框（0 点击开搜）；设置页自动聚焦配置输入框
+        // 详情页批量勾选模式（v0.3.64）：Esc 退出勾选模式（留在详情页，不返回上一页）
+        if esc
+            && self.route == Route::Detail
+            && self
+                .detail
+                .as_ref()
+                .map(|d| d.batch_mode.is_some())
+                .unwrap_or(false)
+        {
+            self.pending = Some(Act::BatchDlClose);
+            ctx.request_repaint();
+            return;
+        }
+
+        // 直接敲字：非设置页自动聚焦顶部搜索框（0 点击开搜）；设置页自动聚焦配置输入框。
+        // 纯空白（空格键）不算「敲字」：空格是键盘激活当前焦点控件（如勾选剧集）的按键，不能抢去搜索框
         let typed = ctx.input(|i| {
             i.events.iter().any(|e| {
                 matches!(
                     e,
-                    egui::Event::Text(t) if !t.is_empty() && !t.chars().all(|c| c.is_control())
+                    egui::Event::Text(t)
+                        if !t.is_empty() && !t.chars().all(|c| c.is_control() || c.is_whitespace())
                 )
             })
         });
@@ -5903,14 +5805,14 @@ impl App {
     fn apply_landing(&mut self) {
         let ok = match self.route {
             Route::Detail => {
-                let popup = self
+                let batch = self
                     .detail
                     .as_ref()
-                    .map(|d| d.batch_popup.is_some())
+                    .map(|d| d.batch_mode.is_some())
                     .unwrap_or(false);
-                if popup {
-                    // 打开批量下载弹窗：焦点落到第一个可选剧集格（默认不预选）；
-                    // 全部不可选（如都已下载完成）时落到右上角 ×，避免停在背景顶栏的焦点项上
+                if batch {
+                    // 进入批量勾选模式：焦点落到第一个可选剧集复选框（默认不预选）；
+                    // 全部不可选（如都已下载完成）时落「开始下载」槽位/「取消」，避免停在顶栏
                     self.focus.focus_act(|a| matches!(a, Act::BatchDlClick { .. }))
                         || self.focus.focus_act(|a| matches!(a, Act::BatchDlClose))
                 } else {
@@ -6137,14 +6039,15 @@ impl eframe::App for App {
             crate::win::hide_player_bar();
         }
 
-        // v0.3.63：批量下载弹窗打开时打断 egui 自带键盘焦点。
-        // 弹窗的按键全部由 handle_keys 的弹窗分支处理；若留着 egui 自己的焦点，
-        // Tab 会把焦点移到背景控件，随后 Enter/Space 会把背景控件「点」下去（例如切到顶栏其它页或聚焦搜索框）。
+        // v0.3.64：详情页批量勾选模式打开期间打断 egui 自带键盘焦点。
+        // 勾选格 / 全选 / 取消 / 开始下载的按键统一由自定义焦点（handle_keys）处理；若留着 egui 焦点
+        // （鼠标点过的控件会被 egui 记住），空格 / 回车会被 egui 当成再点一次那个控件，
+        // 把本帧的待执行动作覆盖掉（例如空格勾选剧集时被当成再点一次「批量下载」，选择被重置）。
         if self.route == Route::Detail
             && self
                 .detail
                 .as_ref()
-                .map(|d| d.batch_popup.is_some())
+                .map(|d| d.batch_mode.is_some())
                 .unwrap_or(false)
         {
             ctx.memory_mut(|m| {
@@ -6757,7 +6660,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_selection_all_undownloaded_and_range() {
+    fn batch_selection_all_and_range() {
         use crate::download::DlState;
         use BatchEpKind::*;
         // 0=Free 1=Retry 2=Done 3=Running 4=ParseFailed 5=Free 6=Queued
@@ -6772,8 +6675,6 @@ mod tests {
         ];
         let all = batch_select_all(&kinds);
         assert_eq!(all.iter().copied().collect::<Vec<_>>(), vec![0, 1, 4, 5]);
-        let un = batch_select_undownloaded(&kinds);
-        assert_eq!(un.iter().copied().collect::<Vec<_>>(), vec![0, 5]);
         // Shift 连选 0..=6：只把可选格（0/1/4/5）设为选中，置灰格跳过
         let mut sel = std::collections::BTreeSet::new();
         batch_range_select(&mut sel, &kinds, 0, 6);
@@ -6818,107 +6719,27 @@ mod tests {
         assert!(s.starts_with("批量下载失败：8 集地址均解析失败"));
         let s = batch_done_text(1, 0, &many, false);
         assert!(s.contains("8 集解析失败（第1、2、3、4、5、6等集）"), "{}", s);
-        // 摘要文案
+        // 勾选模式已选计数文案
+        assert_eq!(batch_count_text(0, 8), "已选 0 / 8 集");
+        assert_eq!(batch_count_text(3, 12), "已选 3 / 12 集");
+    }
+
+    #[test]
+    fn detail_batch_buttons_geometry() {
+        // 1280×720 逻辑窗详情页：「收藏」(432,280,152,48) 右侧 14 为主操作槽位（152×48），取消按钮 84×48 在其右 10
+        let fav = Rect::from_min_size(Pos2::new(432.0, 280.0), Vec2::new(152.0, 48.0));
+        let btn = detail_batch_btn_rect(fav);
         assert_eq!(
-            batch_summary_line1(3),
-            "已选 3 集 · 最多同时下载 2 集，其余自动排队"
+            (btn.left(), btn.top(), btn.width(), btn.height()),
+            (598.0, 280.0, 152.0, 48.0)
         );
-        assert_eq!(batch_summary_line2(0, 0), None);
-        assert_eq!(batch_summary_line2(2, 0).as_deref(), Some("含 2 集重试"));
-        assert_eq!(batch_summary_line2(1, 3).as_deref(), Some("含 1 集重试 / 3 集重新解析"));
-    }
-
-    #[test]
-    fn batch_popup_geometry_and_columns() {
-        let full = Rect::from_min_size(Pos2::new(0.0, 48.0), Vec2::new(1280.0, 672.0));
-        let card = batch_card_rect(full);
-        assert_eq!(card.width(), 720.0);
-        assert_eq!(card.height(), 560.0);
-        assert!((card.center() - full.center()).length() < 0.01);
-        // 极小可用区：卡片被夹到最小尺寸且不超出边界约束
-        let small = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 300.0));
-        let c2 = batch_card_rect(small);
-        assert_eq!(c2.width(), 300.0);
-        assert_eq!(c2.height(), 300.0);
-        // 列数：默认 6 列；窄卡片依次 5 / 4 列
-        assert_eq!(batch_grid_cols(720.0), 6);
-        assert_eq!(batch_grid_cols(560.0), 5);
-        assert_eq!(batch_grid_cols(460.0), 4);
-        assert_eq!(batch_grid_cols(200.0), 2);
-    }
-
-    #[test]
-    fn focus_tab_cycle_among_modal_buttons() {
-        let mut f = Focus::new();
-        f.begin("batch");
-        let r = |i: usize| Rect::from_min_size(Pos2::new(i as f32 * 60.0, 100.0), Vec2::new(50.0, 28.0));
-        f.push(r(0), Act::BatchDlClose);
-        f.push(r(1), Act::BatchDlClick { idx: 0, shift: false });
-        f.push(r(2), Act::BatchDlClick { idx: 1, shift: false });
-        f.push(r(3), Act::BatchDlSelectAll);
-        f.push(r(4), Act::BatchDlStart);
-        let pred = |a: &Act| {
-            matches!(
-                a,
-                Act::BatchDlClose
-                    | Act::BatchDlSelectAll
-                    | Act::BatchDlSelectUndownloaded
-                    | Act::BatchDlClear
-                    | Act::BatchDlStart
-            )
-        };
-        // 从第一个（关闭）前进：跳过中间网格格，落到「全选」，再前进到「开始下载」，再回绕到「关闭」
-        f.cur = 0;
-        assert!(f.cycle(1, pred));
-        assert_eq!(f.cur, 3);
-        assert!(f.cycle(1, pred));
-        assert_eq!(f.cur, 4);
-        assert!(f.cycle(1, pred));
-        assert_eq!(f.cur, 0);
-        // 反向：从关闭回绕到开始下载，再到全选
-        assert!(f.cycle(-1, pred));
-        assert_eq!(f.cur, 4);
-        assert!(f.cycle(-1, pred));
-        assert_eq!(f.cur, 3);
-        // 从网格格前进：落到后面的「全选」
-        f.cur = 1;
-        assert!(f.cycle(1, pred));
-        assert_eq!(f.cur, 3);
-    }
-
-    #[test]
-    fn focus_move_dir_where_stays_in_modal() {
-        let mut f = Focus::new();
-        f.begin("popup");
-        let r = |x: f32, y: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(50.0, 28.0));
-        // 背景顶栏项（正上方）与底层详情按钮（正下方）都不属于弹窗
-        f.push(r(100.0, 20.0), Act::PlayDetail);
-        f.push(r(100.0, 160.0), Act::Favorite);
-        // 弹窗项：网格两格 + 工具按钮
-        f.push(r(100.0, 100.0), Act::BatchDlClick { idx: 0, shift: false });
-        f.push(r(160.0, 100.0), Act::BatchDlSelectAll);
-        let is_modal = |a: &Act| {
-            matches!(
-                a,
-                Act::BatchDlClose
-                    | Act::BatchDlClick { .. }
-                    | Act::BatchDlSelectAll
-                    | Act::BatchDlSelectUndownloaded
-                    | Act::BatchDlClear
-                    | Act::BatchDlStart
-            )
-        };
-        f.cur = 2;
-        // 弹窗内移动：上 / 下都没有弹窗项可去，不穿透到背景顶栏或底层按钮
-        assert!(!f.move_dir_where(Dir::Up, &is_modal));
-        assert!(!f.move_dir_where(Dir::Down, &is_modal));
-        assert_eq!(f.cur, 2);
-        // 弹窗内移动：右到工具按钮
-        assert!(f.move_dir_where(Dir::Right, &is_modal));
-        assert_eq!(f.cur, 3);
-        // 对照：不过滤时同一位置按「上」会穿到背景顶栏项
-        f.cur = 2;
-        assert!(f.move_dir(Dir::Up));
-        assert_eq!(f.cur, 0);
+        let cancel = detail_batch_cancel_rect(btn);
+        assert_eq!(
+            (cancel.left(), cancel.top(), cancel.width(), cancel.height()),
+            (760.0, 280.0, 84.0, 48.0)
+        );
+        // 不与「收藏」重叠；取消与主槽位间隔 10
+        assert!(btn.left() > fav.right());
+        assert!((cancel.left() - btn.right() - 10.0).abs() < 0.01);
     }
 }
