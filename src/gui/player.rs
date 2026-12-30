@@ -3120,6 +3120,36 @@ pub(crate) fn ctrl_idle_ms(secs: u64) -> Option<u64> {
     }
 }
 
+/// 显隐（自动隐藏）模式下控制条浮窗显示时的整窗不透明度（v0.3.62）：半透明地浮在画面之上，
+/// 仍能透出后面的播放画面；淡入淡出在 0 ↔ 该值之间渐变。
+pub(crate) const CTRL_AUTO_SHOW_ALPHA: f32 = 0.8;
+
+/// 控制条自动隐藏是否启用（`ctrl_hide_secs != 0`；0 = 永不隐藏）。
+pub(crate) fn ctrl_auto_hide(secs: u64) -> bool {
+    ctrl_idle_ms(secs).is_some()
+}
+
+/// 控制条显示时的整窗不透明度（v0.3.62）：显隐模式下为半透明 `CTRL_AUTO_SHOW_ALPHA`；
+/// 未启用显隐（永不隐藏）模式下为 1.0 不透明（此时画面区底部让出控制条高度，控制条不叠在画面上）。
+pub(crate) fn ctrl_shown_alpha(ctrl_hide_secs: u64) -> f32 {
+    if ctrl_auto_hide(ctrl_hide_secs) {
+        CTRL_AUTO_SHOW_ALPHA
+    } else {
+        1.0
+    }
+}
+
+/// 画面区矩形（v0.3.62）：
+/// - 显隐模式（自动隐藏）：恒定铺满整屏，控制条半透明浮在画面上、按需淡入淡出，画面区尺寸不变；
+/// - 未启用显隐（永不隐藏）：底部让出控制条高度（`base_bar_top` 以上为画面区），控制条不遮挡画面。
+pub(crate) fn player_video_rect(screen: Rect, base_bar_top: f32, auto_hide: bool) -> Rect {
+    if auto_hide {
+        Rect::from_min_max(screen.min, screen.max)
+    } else {
+        Rect::from_min_max(screen.min, Pos2::new(screen.right(), base_bar_top))
+    }
+}
+
 /// 是否显示暂停大浮标（纯函数，v0.3.19）：本机播放中、已暂停、且没有被投屏面板 / 选集浮窗盖住
 /// （v0.3.21 起视频信息卡片是独立浮窗、不遮画面中心，不再影响浮标）。
 pub(crate) fn pause_badge_wanted(
@@ -5492,6 +5522,9 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         .map(|p| p.kind == PlayerKind::Vod && (p.ep_pinned || p.ep_hover_until.is_some()))
         .unwrap_or(false);
     let seek_dragging = app.player.as_ref().map(|p| p.seek_frac.is_some()).unwrap_or(false);
+    let ctrl_hide_secs = app.native.ctrl_hide_secs;
+    // 自动隐藏是否启用（v0.3.62）：显隐模式 = 浮窗半透明、画面恒定整屏；永不隐藏 = 控制条不透明、画面区让出底部
+    let ctrl_auto = ctrl_auto_hide(ctrl_hide_secs);
     let show_ctrl = !playing
         || app.cast.open
         || ep_was_open
@@ -5502,22 +5535,24 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         || pointer_down
         || near_bottom
         || seek_dragging
-        || ctrl_idle_ms(app.native.ctrl_hide_secs)
+        || ctrl_idle_ms(ctrl_hide_secs)
             .map(|ms| app.fs_last_activity.elapsed() < Duration::from_millis(ms))
             .unwrap_or(true);
-    // 控制条浮窗淡入淡出（v0.3.61）：显示 / 隐藏的目标不透明度 1 / 0，约 CTRL_FADE_MS 毫秒渐变；
+    // 控制条浮窗淡入淡出（v0.3.61 / v0.3.62）：显示 / 隐藏的目标不透明度为
+    // 「ctrl_shown_alpha（显隐模式半透明 0.8；永不隐藏模式 1.0）」/ 0，约 CTRL_FADE_MS 毫秒渐变；
     // 不透明度 > 0 期间浮窗可见（淡出完成才真正隐藏）
+    let ctrl_shown = ctrl_shown_alpha(ctrl_hide_secs);
+    let ctrl_target = if show_ctrl { ctrl_shown } else { 0.0_f32 };
     let ctrl_alpha = {
         let now = Instant::now();
         if let Some(p) = app.player.as_mut() {
             let dt = now.saturating_duration_since(p.ctrl_alpha_at).as_secs_f32().min(0.08);
             p.ctrl_alpha_at = now;
-            let target = if show_ctrl { 1.0_f32 } else { 0.0_f32 };
             let step = dt / (CTRL_FADE_MS as f32 / 1000.0);
-            if p.ctrl_alpha < target {
-                p.ctrl_alpha = (p.ctrl_alpha + step).min(target);
-            } else if p.ctrl_alpha > target {
-                p.ctrl_alpha = (p.ctrl_alpha - step).max(target);
+            if p.ctrl_alpha < ctrl_target {
+                p.ctrl_alpha = (p.ctrl_alpha + step).min(ctrl_target);
+            } else if p.ctrl_alpha > ctrl_target {
+                p.ctrl_alpha = (p.ctrl_alpha - step).max(ctrl_target);
             }
             p.ctrl_alpha
         } else {
@@ -5525,14 +5560,15 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         }
     };
     let ctrl_window_visible = ctrl_alpha > 0.001;
-    if (show_ctrl && ctrl_alpha < 1.0) || (!show_ctrl && ctrl_alpha > 0.0) {
+    if (ctrl_alpha - ctrl_target).abs() > 0.001 {
         // 淡入 / 淡出进行中：按帧推进动画
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
-    // v0.3.61：画面区恒定铺满整屏（控制条浮在画面之上，不再挤占底部让视频子窗口改尺寸）
+    // v0.3.61：显隐模式下画面区恒定铺满整屏（控制条浮在画面之上，不再挤占底部让视频子窗口改尺寸）；
+    // v0.3.62：未启用显隐（永不隐藏）时底部让出控制条高度，控制条不再遮挡画面
     // v0.3.31：全屏退出按钮已回到控制条，原先「鼠标移到屏幕顶部才出现」的自绘顶栏整块去掉
-    let video_rect = Rect::from_min_max(screen.min, screen.max);
+    let video_rect = player_video_rect(screen, base_bar_top, ctrl_auto);
 
     // 控制条按钮矩形（与绘制共用）；「选集」入口在剧名旁（v0.3.18），由 ep_chip_geom 计算
     let btn_rects = layout_player_buttons(screen, fullscreen, base_bar_top, &snap.btn_list);
@@ -5674,7 +5710,8 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
     // 所以每帧轮询系统鼠标左键状态取“按下沿”，再按轮询到的光标位置判断是否落在画面区。
     // 投屏中 / 选表面板打开 / 信息卡片打开 / 控制条区域都不触发。
     // v0.3.61：控制条浮窗可见时，底部控制条整条不算画面区（点在控制条上的点击由浮窗自己处理）
-    let click_rect = if ctrl_window_visible {
+    // v0.3.62：未启用显隐时 video_rect 本身已不含底部控制条；显隐模式浮窗可见时仍要排除底部整条
+    let click_rect = if !ctrl_auto || ctrl_window_visible {
         Rect::from_min_max(screen.min, Pos2::new(screen.right(), base_bar_top))
     } else {
         screen
@@ -5926,7 +5963,7 @@ pub fn draw_player(app: &mut App, ctx: &egui::Context) -> (Option<PlayerBtn>, Op
         .map(|(r, c)| r.contains(Pos2::new(c.0, c.1)))
         .unwrap_or(false)
         || ep_open;
-    // 同步控制条浮窗（显隐 + 淡入淡出整窗透明度）；隐藏时收起浮窗
+    // 同步控制条浮窗（显隐 + 淡入淡出整窗透明度；v0.3.62 起显隐模式显示态为半透明 0.8，永不隐藏模式 1.0）；隐藏时收起浮窗
     #[cfg(windows)]
     if let Some(h) = app.main_hwnd {
         if ctrl_window_visible {
@@ -7683,6 +7720,30 @@ mod tests {
         assert_eq!(ctrl_idle_ms(0), None);
         let d = super::super::NativeData::default();
         assert_eq!(d.ctrl_hide_secs, 10);
+    }
+
+    #[test]
+    fn ctrl_bar_alpha_and_video_rect_follow_auto_hide_mode() {
+        // v0.3.62：显隐模式（ctrl_hide_secs > 0）控制条半透明浮在整屏画面上；
+        // 永不隐藏（0）时控制条不透明，画面区底部让出控制条高度（不遮挡画面）
+        assert!(ctrl_auto_hide(10));
+        assert!(!ctrl_auto_hide(0));
+        assert!((ctrl_shown_alpha(10) - 0.8).abs() < 1e-6);
+        assert!((ctrl_shown_alpha(5) - 0.8).abs() < 1e-6);
+        assert_eq!(ctrl_shown_alpha(0), 1.0);
+
+        let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1280.0, 720.0));
+        let auto = player_video_rect(screen, 720.0 - BAR_H_WIN, true);
+        assert_eq!(auto, screen);
+        let fixed = player_video_rect(screen, 720.0 - BAR_H_WIN, false);
+        assert_eq!(fixed.min, screen.min);
+        assert_eq!(fixed.right(), 1280.0);
+        assert_eq!(fixed.bottom(), 616.0);
+        // 全屏同理：底部让出 BAR_H_FS（84）
+        let fs = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1440.0, 960.0));
+        let fs_fixed = player_video_rect(fs, 960.0 - BAR_H_FS, false);
+        assert_eq!(fs_fixed.bottom(), 876.0);
+        assert_eq!(player_video_rect(fs, 960.0 - BAR_H_FS, true), fs);
     }
 
     #[test]
