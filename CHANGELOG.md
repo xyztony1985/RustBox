@@ -6,6 +6,16 @@ RustBox 各版本的变更记录，新版本在上。格式参考 [Keep a Change
 - 完整现状说明看 [`README.md`](README.md)，设计细节看 [`docs/DESIGN.md`](docs/DESIGN.md)——这两份文档各自只有一份，正文永远只保留最新口径（需求冲突 / 反复时直接改写为最终结果）；本文件只记录每个版本改了什么、为什么改。
 - 发布流程：推送到 `main` 后由 `.github/workflows/ci.yml` 自动构建、测试；若 `Cargo.toml` 的版本还没有对应 Release，则自动打标签 `v<版本>` 并创建 GitHub Release。
 
+## [v0.3.61] - 2026-12-30
+
+### 优化
+
+- **播放页底部控制条改为独立分层浮窗（`RustBoxCtrlBar`），画面区不再因控制条显隐而缩放**：控制条从 egui 布局整体迁到 `src/win.rs` 的原生分层浮窗（沿用时间气泡 / 信息卡片 / 选集浮窗那套 `OverlaySlot` + GDI `OverlayOp` 机制），视频子窗口恒定铺满整屏（窗口与全屏一致，控制条显示时不再让出 104 / 84px），控制条浮在画面底部之上：
+  - 显隐改为整窗透明度淡入淡出（`SetLayeredWindowAttributes(LWA_ALPHA)`，`CTRL_FADE_MS = 140ms`，过渡期每帧请求重绘、静止即停）；隐藏条件（暂停 / 打开投屏面板 / 选集浮窗 / 信息卡片 / 更多菜单、控制条键盘焦点、按住鼠标、指针停在底部、空闲 `ctrl_hide_secs` 秒）不变；控制条可见时底部整条不算画面点击区（点画面切暂停的判定区 `click_rect` 去掉控制条；控制条隐藏后整屏都算画面）；
+  - 进度条悬停 / 点击 / 拖动、按钮点击与右键、选集胶囊点击都在浮窗里命中（`ctrl_bar_hit` → `CtrlHit::Btn / EpChip / Progress`）；拖动中每帧按轮询光标更新预览，松开（`win::left_button_state`）提交一次 `SeekTo`；时间气泡 / 信息卡片 / 更多菜单 / 选集浮窗照旧，由播放器帧按同一几何同步；
+  - 控制条全部内容由 `player::ctrl_bar_ops` 生成 GDI 指令重绘（背景 + 顶部 1px 线、进度条 / 缓冲段 / 拖柄、时间与速率标签、「i」圆圈、剧名、「选集」胶囊、右侧按钮）；按钮底色 / 悬停 / 焦点环复用 `theme::button_fill_colors` / `theme::button_focus_draws_ring`（主按钮实心无焦点外环，次按钮悬停提亮 + 2px `accent` 外环）；全屏按 84 高规格重绘（按钮文案「退出全屏」、字号 13）；
+  - `win::sync_player_bar` / `hide_player_bar` / `take_player_bar_events` 为浮窗接口（直角满宽、`WM_LBUTTONUP` 触发重绘），退出播放器 / 进入小窗 / 关闭时收起浮窗；新增单测 `ctrl_bar_ops_draw_bar_title_chip_buttons_and_progress`、`ctrl_bar_hit_checks_buttons_chip_then_progress`。
+
 ## [v0.3.60] - 2026-12-29
 
 ### 新增

@@ -854,7 +854,7 @@ pub fn draw_button_with(
 /// 按钮底色与文字色（纯函数，便于单测）：
 /// - 主按钮（v0.3.59）：常态 `accent`、悬停提亮 10%；**焦点不改变底色、不画任何边框**（与「搜索」按钮一致）；
 /// - 次按钮：常态 `card`，悬停 / 焦点 `card_hi` + 外圈 `focus_ring`。
-fn button_fill_colors(pal: &Palette, primary: bool, focused: bool, hovered: bool) -> (Color32, Color32) {
+pub(crate) fn button_fill_colors(pal: &Palette, primary: bool, focused: bool, hovered: bool) -> (Color32, Color32) {
     if primary {
         let f = if hovered {
             mix(pal.accent, Color32::WHITE, 0.10)

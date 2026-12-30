@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, UpdateLayeredWindow,
     GWL_STYLE, IDC_ARROW, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
     SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WNDPROC,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -1221,6 +1221,12 @@ static TOAST_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
 static TOAST_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
 static TOAST_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 
+static CTRL_HWND: AtomicIsize = AtomicIsize::new(0);
+static CTRL_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static CTRL_STATE: Mutex<Option<OverlayState>> = Mutex::new(None);
+static CTRL_EVENTS: Mutex<Vec<EpEvent>> = Mutex::new(Vec::new());
+static CTRL_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+
 /// 选集浮窗（可交互、圆角 14）
 static EP_SLOT: OverlaySlot = OverlaySlot {
     class: "RustBoxEpPanel",
@@ -1279,6 +1285,19 @@ static TOAST_SLOT: OverlaySlot = OverlaySlot {
     state: &TOAST_STATE,
     events: &TOAST_EVENTS,
     ctx: &TOAST_CTX,
+};
+
+/// 播放器底部控制条（v0.3.61：独立分层浮窗，浮在恒定铺满的视频子窗口之上，显隐不再改变画面区大小；
+/// 分层窗口整窗透明度做淡入淡出；可交互（按钮 / 进度条 / 选集胶囊），直角满宽（radius 0 = 不设窗口区））
+static CTRL_SLOT: OverlaySlot = OverlaySlot {
+    class: "RustBoxCtrlBar",
+    radius: 0.0,
+    ex: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+    hwnd: &CTRL_HWND,
+    rect: &CTRL_RECT,
+    state: &CTRL_STATE,
+    events: &CTRL_EVENTS,
+    ctx: &CTRL_CTX,
 };
 
 /// 按指令列表绘制浮窗内容（GDI）。
@@ -1510,6 +1529,11 @@ unsafe fn slot_proc(slot: &OverlaySlot, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             slot_request_repaint(slot);
             0
         }
+        WM_LBUTTONUP => {
+            // 松开左键也要让主循环立刻再跑一帧（进度条拖动结束 / 按钮抬起状态更新）
+            slot_request_repaint(slot);
+            0
+        }
         WM_MOUSELEAVE => {
             slot.events
                 .lock()
@@ -1543,6 +1567,10 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         return -1; // HTTRANSPARENT：toast 不挡鼠标，点击仍落到视频 / 主窗口
     }
     slot_proc(&TOAST_SLOT, hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn ctrl_bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    slot_proc(&CTRL_SLOT, hwnd, msg, wp, lp)
 }
 
 fn slot_sync(
@@ -1606,10 +1634,13 @@ fn slot_sync(
             c
         };
         if rect_changed {
-            let r = ((slot.radius * ppp_n).round() as i32).max(2);
-            let rgn = CreateRoundRectRgn(0, 0, prect.2 + 1, prect.3 + 1, r * 2, r * 2);
-            if !rgn.is_null() {
-                SetWindowRgn(h, rgn, 1);
+            // radius <= 0 的浮窗（满宽控制条）保持系统默认的直角窗口区域，不设圆角裁剪区
+            if slot.radius > 0.0 {
+                let r = ((slot.radius * ppp_n).round() as i32).max(2);
+                let rgn = CreateRoundRectRgn(0, 0, prect.2 + 1, prect.3 + 1, r * 2, r * 2);
+                if !rgn.is_null() {
+                    SetWindowRgn(h, rgn, 1);
+                }
             }
             SetWindowPos(
                 h,
@@ -1747,6 +1778,40 @@ pub fn sync_toast(
 /// 收起 toast 浮窗（播放器关闭 / 离开播放界面时调用）。
 pub fn hide_toast() {
     slot_hide(&TOAST_SLOT);
+}
+
+/// 每帧同步播放器底部控制条（v0.3.61：独立分层浮窗，浮在恒定铺满的视频子窗口之上；
+/// `rect` 为主窗口客户区内的逻辑矩形（底部整条），`alpha` 为整窗不透明度 0..=255（淡入淡出）。
+pub fn sync_player_bar(
+    main: HWND,
+    show: bool,
+    rect: (f32, f32, f32, f32),
+    ppp: f32,
+    ctx: &eframe::egui::Context,
+    ops: Vec<OverlayOp>,
+    alpha: u8,
+) {
+    if !show {
+        slot_hide(&CTRL_SLOT);
+        return;
+    }
+    slot_sync(&CTRL_SLOT, Some(ctrl_bar_proc), main, true, rect, ppp, ctx, ops);
+    let h = CTRL_HWND.load(Ordering::Relaxed) as HWND;
+    if !h.is_null() {
+        unsafe {
+            SetLayeredWindowAttributes(h, 0, alpha.max(1), LWA_ALPHA);
+        }
+    }
+}
+
+/// 收起播放器底部控制条（退出播放器 / 进入小窗 / 关闭时调用）。
+pub fn hide_player_bar() {
+    slot_hide(&CTRL_SLOT);
+}
+
+/// 取走控制条浮窗这段时间攒下的鼠标事件（每帧调用一次）。
+pub fn take_player_bar_events() -> Vec<EpEvent> {
+    slot_take_events(&CTRL_SLOT)
 }
 
 /// 取走选集浮窗这段时间攒下的鼠标事件（每帧调用一次）。

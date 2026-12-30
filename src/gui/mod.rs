@@ -5415,6 +5415,7 @@ impl eframe::App for App {
             crate::win::hide_menu_tip();
             crate::win::hide_time_bubble();
             crate::win::hide_toast();
+            crate::win::hide_player_bar();
         }
 
         if let Some(a) = self.pending.take() {
