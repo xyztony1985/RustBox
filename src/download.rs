@@ -557,6 +557,9 @@ struct Shared {
     rt: tokio::runtime::Handle,
     http: reqwest::Client,
     last_save: Mutex<Instant>,
+    /// 串行化 downloads.json 的「快照 → 写 .tmp → 替换」（v0.3.63）：
+    /// 两个任务同时收尾时，后完成的状态不能被先开始但更慢的旧快照覆盖回 Running。
+    save_lock: Mutex<()>,
 }
 
 /// 应用级下载管理器（克隆代价很低，内部共享）。
@@ -603,6 +606,7 @@ impl DownloadManager {
                 rt,
                 http,
                 last_save: Mutex::new(Instant::now()),
+                save_lock: Mutex::new(()),
             }),
         }
     }
@@ -843,6 +847,7 @@ impl DownloadManager {
     }
 
     fn persist(&self) {
+        let _one_writer = self.sh.save_lock.lock().unwrap();
         let (next_id, tasks) = {
             let g = self.sh.inner.lock().unwrap();
             (g.next_id, g.tasks.clone())

@@ -5,8 +5,9 @@ use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, U
 use super::sites::{self, ProbeState, SiteLabel, SortMode};
 use super::theme::{self, Act, Palette, ThemePref};
 use super::{
-    sources_displayed, App, DetailState, ListState, LocalGroup, Load, Route, SearchHit,
-    ID_LOCAL_SEARCH, ID_SETTINGS_INPUT, ID_SITE_FILTER, SEARCH_HIST_MAX, SOURCES_CAP,
+    batch_card_rect, batch_ep_kind, batch_grid_cols, batch_summary_line1, batch_summary_line2,
+    sources_displayed, App, BatchEpKind, DetailState, ListState, LocalGroup, Load, Route,
+    SearchHit, ID_LOCAL_SEARCH, ID_SETTINGS_INPUT, ID_SITE_FILTER, SEARCH_HIST_MAX, SOURCES_CAP,
 };
 use crate::cms::VideoItem;
 
@@ -86,6 +87,51 @@ fn text_w(s: &str, size: f32) -> f32 {
 
 fn chip_w(label: &str, size: f32, pad: f32, min: f32, max: f32) -> f32 {
     (text_w(label, size) + pad).clamp(min, max)
+}
+
+/// 小型操作按钮（v0.3.63：详情页「批量下载」入口 28 高、批量下载弹窗工具行按钮）：
+/// 高由 `rect` 决定，字号 12.5；`accent=true` 用强调色系（解析中状态）。
+fn small_action_btn(
+    p: &egui::Painter,
+    pal: &Palette,
+    rect: Rect,
+    focused: bool,
+    hovered: bool,
+    label: &str,
+    accent: bool,
+) {
+    let r = 8.0;
+    let (fill, tc) = if accent {
+        let f = if hovered || focused {
+            theme::mix(pal.accent_deep, pal.accent, 0.16)
+        } else {
+            pal.accent_deep
+        };
+        (f, pal.accent_soft)
+    } else if hovered || focused {
+        (pal.card_hi, pal.text)
+    } else {
+        (pal.card, pal.btn_text)
+    };
+    p.rect_filled(rect, Rounding::same(r), fill);
+    if !accent {
+        let border = if hovered || focused {
+            theme::mix(pal.line, pal.accent, 0.5)
+        } else {
+            pal.line
+        };
+        p.rect_stroke(rect, Rounding::same(r), Stroke::new(1.0, border));
+    }
+    if focused {
+        theme::focus_ring(p, rect, r, pal.accent);
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        theme::truncate(label, rect.width() - 12.0, 12.5),
+        egui::FontId::proportional(12.5),
+        tc,
+    );
 }
 
 fn measure_wrapped(ui: &Ui, text: &str, size: f32, width: f32, max_lines: usize) -> f32 {
@@ -1475,12 +1521,14 @@ impl App {
             let Some(st): Option<DetailState> = self.detail.clone() else {
                 return;
             };
+            // v0.3.63：批量下载弹窗打开时，底层详情页不登记焦点项（键盘焦点不穿透）
+            let popup_open = st.batch_popup.is_some();
             // 头部：返回
             let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
             let p = ui.painter().clone();
             let back = Rect::from_min_size(head.min, Vec2::new(82.0, 36.0));
             let resp = theme::hit(ui, back, "detail_back");
-            let focused = self.focus.push(back, Act::Back);
+            let focused = if popup_open { false } else { self.focus.push(back, Act::Back) };
             theme::draw_button(&p, back, focused, resp.hovered(), "‹ 返回", false);
             if resp.clicked() {
                 self.pending = Some(Act::Back);
@@ -1498,6 +1546,7 @@ impl App {
                 Load::Done => {}
             }
             let Some(data) = st.data.clone() else { return };
+            let batch_progress = self.batch_active_for_current();
 
             let referer = self
                 .sites
@@ -1520,6 +1569,7 @@ impl App {
                     let mut buttons: Vec<(Rect, Act, String, bool)> = Vec::new();
                     let mut line_label: Option<Rect> = None;
                     let mut ep_label: Option<Rect> = None;
+                    let mut ep_badges: Vec<(Rect, Color32)> = Vec::new();
 
                     let title_rect = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 38.0));
                     y += 44.0;
@@ -1570,7 +1620,8 @@ impl App {
                         .get(st.src_idx)
                         .map(|s| s.episodes.clone())
                         .unwrap_or_default();
-                    ep_label = Some(Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 20.0)));
+                    let ep_label_rect = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(rw, 20.0));
+                    ep_label = Some(ep_label_rect);
                     y += 26.0;
                     {
                         let mut f = Flow::new(rx0, y, rx0 + rw, 8.0);
@@ -1578,9 +1629,47 @@ impl App {
                             let label = format!("{}{}", if i == st.ep_idx { "▶ " } else { "" }, e.name);
                             let r = f.place(94.0, 38.0);
                             chips.push((r, Act::DetailEp(i), label, i == st.ep_idx));
+                            // 下载状态角标（v0.3.63）：绿=已完成 / 黄=下载中·合并中·排队 / 红=失败或解析失败
+                            let badge = match self.dl.hint(&e.url, i, "") {
+                                Some(h) => match h.state {
+                                    crate::download::DlState::Done => Some(pal.ok),
+                                    crate::download::DlState::Failed => Some(pal.bad),
+                                    crate::download::DlState::Running
+                                    | crate::download::DlState::Merging
+                                    | crate::download::DlState::Queued => Some(pal.warn),
+                                    crate::download::DlState::Paused => Some(pal.dim),
+                                },
+                                None if st.batch_failed.contains(&(st.src_idx, i)) => Some(pal.bad),
+                                None => None,
+                            };
+                            if let Some(c) = badge {
+                                ep_badges.push((r, c));
+                            }
                         }
                         y = f.bottom() + 16.0;
                     }
+                    // 批量下载入口（多集：剧集标题行右侧；解析中变「⟳ 解析中 3/12」，点击停止）
+                    let ep_entry: Option<(Rect, String, bool)> = if eps.len() >= 2 {
+                        let (label, parsing) = match batch_progress {
+                            Some((p, t)) => (format!("⟳ 解析中 {}/{}", p, t), true),
+                            None => ("批量下载".to_string(), false),
+                        };
+                        let bw = if parsing {
+                            (text_w(&label, 12.5) + 26.0).max(104.0)
+                        } else {
+                            104.0
+                        };
+                        Some((
+                            Rect::from_min_size(
+                                Pos2::new(rx0 + rw - bw, ep_label_rect.top() - 4.0),
+                                Vec2::new(bw, 28.0),
+                            ),
+                            label,
+                            parsing,
+                        ))
+                    } else {
+                        None
+                    };
                     // 按钮
                     let play_r = Rect::from_min_size(Pos2::new(rx0, y), Vec2::new(180.0, 48.0));
                     let faved = self.is_fav(&st.site_key, &st.id);
@@ -1593,6 +1682,15 @@ impl App {
                         if faved { "★ 已收藏".to_string() } else { "☆ 收藏".to_string() },
                         false,
                     ));
+                    // 单集影片：「收藏」右侧加「下载」按钮（直接解析并加入队列，不弹窗）
+                    if eps.len() == 1 {
+                        buttons.push((
+                            Rect::from_min_size(Pos2::new(fav_r.right() + 14.0, play_r.top()), Vec2::new(112.0, 48.0)),
+                            Act::BatchDlSingle,
+                            "下载".to_string(),
+                            false,
+                        ));
+                    }
 
                     let total_h = y.max(poster.bottom() + 16.0) - origin.y;
                     let _ = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::hover());
@@ -1647,17 +1745,35 @@ impl App {
                     // 线路 / 剧集 chips
                     for (i, (r, act, label, active)) in chips.iter().enumerate() {
                         let resp = theme::hit(ui, *r, ("chip", i));
-                        let f = self.focus.push(*r, act.clone());
+                        let f = if popup_open { false } else { self.focus.push(*r, act.clone()) };
                         theme::draw_chip(&p, *r, f, resp.hovered(), label, *active, 14.0);
                         theme::ensure_visible(ui, *r, f, self.focus.moved);
                         if resp.clicked() {
                             self.pending = Some(act.clone());
                         }
                     }
+                    // 剧集下载状态角标
+                    for (r, c) in &ep_badges {
+                        p.circle_filled(Pos2::new(r.right() - 7.0, r.top() + 7.0), 3.0, *c);
+                    }
+                    // 批量下载入口（右上角）
+                    if let Some((r, label, parsing)) = &ep_entry {
+                        let resp = theme::hit(ui, *r, "detail_batch_entry");
+                        let f = if popup_open {
+                            false
+                        } else {
+                            self.focus.push(*r, Act::BatchDlEntry)
+                        };
+                        small_action_btn(&p, &pal, *r, f, resp.hovered(), label, *parsing);
+                        theme::ensure_visible(ui, *r, f, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(Act::BatchDlEntry);
+                        }
+                    }
                     // 按钮
                     for (i, (r, act, label, primary)) in buttons.iter().enumerate() {
                         let resp = theme::hit(ui, *r, ("dbtn", i));
-                        let f = self.focus.push(*r, act.clone());
+                        let f = if popup_open { false } else { self.focus.push(*r, act.clone()) };
                         let hov = resp.hovered();
                         // 已收藏状态用激活色
                         if !*primary && label.starts_with('★') {
@@ -1686,6 +1802,370 @@ impl App {
                         }
                     }
                     ui.add_space(16.0);
+                });
+        });
+        // v0.3.63：批量下载选集弹窗（覆盖整页 + 遮罩；点击遮罩不关闭）
+        if self
+            .detail
+            .as_ref()
+            .map(|d| d.batch_popup.is_some())
+            .unwrap_or(false)
+        {
+            self.draw_batch_dl_popup(ui, rect);
+        }
+    }
+
+    /// 批量下载选集弹窗（v0.3.63）：遮罩 + 居中卡片（头部 / 工具行 / 剧集网格 / 底栏）
+    fn draw_batch_dl_popup(&mut self, ui: &mut Ui, full: Rect) {
+        let pal = theme::palette();
+        let Some(st) = self.detail.clone() else { return };
+        let Some(popup) = st.batch_popup.clone() else { return };
+        let Some(data) = st.data.clone() else { return };
+        let Some(src) = data.sources.get(st.src_idx).cloned() else { return };
+        let eps = src.episodes;
+        let p = ui.painter().clone();
+
+        // 遮罩：吃掉全部点击（点遮罩不关闭）
+        let _mask = theme::hit(ui, full, "batch_dl_mask");
+        p.rect_filled(full, Rounding::ZERO, pal.overlay);
+        let card = batch_card_rect(full);
+        let _card_hit = theme::hit(ui, card, "batch_dl_card");
+        theme::float_shadow(&p, card, theme::R_PANEL);
+        theme::panel_box(&p, card, pal.panel, false, theme::R_PANEL);
+        p.rect_stroke(card, Rounding::same(theme::R_PANEL), Stroke::new(1.0, pal.line));
+
+        // ── 头部：标题 + 副标题 + 关闭 ×
+        p.text(
+            Pos2::new(card.left() + 22.0, card.top() + 18.0),
+            Align2::LEFT_TOP,
+            "批量下载",
+            egui::FontId::proportional(17.0),
+            pal.text,
+        );
+        let sub = format!(
+            "{} · {} · {} 集",
+            data.name,
+            if src.name.trim().is_empty() { "默认线路" } else { src.name.trim() },
+            eps.len()
+        );
+        p.text(
+            Pos2::new(card.left() + 22.0, card.top() + 44.0),
+            Align2::LEFT_TOP,
+            theme::truncate(&sub, card.width() - 88.0, 12.5),
+            egui::FontId::proportional(12.5),
+            pal.dim,
+        );
+        let close_r = Rect::from_min_size(
+            Pos2::new(card.right() - 18.0 - 30.0, card.top() + 14.0),
+            Vec2::new(30.0, 30.0),
+        );
+        let resp_close = theme::hit(ui, close_r, "batch_dl_close");
+        let f_close = self.focus.push(close_r, Act::BatchDlClose);
+        if resp_close.hovered() || f_close {
+            p.rect_filled(close_r, Rounding::same(8.0), pal.card_hi);
+        }
+        theme::icon_close(
+            &p,
+            close_r.center(),
+            13.0,
+            if resp_close.hovered() || f_close { pal.text } else { pal.dim },
+        );
+        if f_close {
+            theme::focus_ring(&p, close_r, 8.0, pal.accent);
+        }
+        if resp_close.clicked() {
+            self.pending = Some(Act::BatchDlClose);
+        }
+
+        // ── 各剧集格状态（实时来自下载管理器 + 本会话解析失败标记）
+        let mut kinds: Vec<BatchEpKind> = Vec::with_capacity(eps.len());
+        for (i, e) in eps.iter().enumerate() {
+            let h = self.dl.hint(&e.url, i, "");
+            let failed = st.batch_failed.contains(&(st.src_idx, i));
+            kinds.push(batch_ep_kind(h.as_ref(), failed));
+        }
+        let sel_count = popup
+            .sel
+            .iter()
+            .filter(|i| kinds.get(**i).map(|k| k.selectable()).unwrap_or(false))
+            .count();
+        let mut retry_n = 0usize;
+        let mut reparse_n = 0usize;
+        for i in &popup.sel {
+            match kinds.get(*i) {
+                Some(BatchEpKind::Retry) => retry_n += 1,
+                Some(BatchEpKind::ParseFailed) => reparse_n += 1,
+                _ => {}
+            }
+        }
+
+        // ── 工具行：全选 / 仅未下载 / 清空 + 右侧「已选 N / M 集」
+        let ty = card.top() + 76.0;
+        let th = 30.0;
+        let mut tx = card.left() + 22.0;
+        for (label, act) in [
+            ("全选", Act::BatchDlSelectAll),
+            ("仅未下载", Act::BatchDlSelectUndownloaded),
+            ("清空", Act::BatchDlClear),
+        ] {
+            let w = (text_w(label, 12.5) + 24.0).max(56.0);
+            let r = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(w, th));
+            tx += w + 8.0;
+            let resp = theme::hit(ui, r, ("batch_tool", label));
+            let f = self.focus.push(r, act.clone());
+            small_action_btn(&p, &pal, r, f, resp.hovered(), label, false);
+            if resp.clicked() {
+                self.pending = Some(act);
+            }
+        }
+        let count_txt = format!("已选 {} / {} 集", sel_count, eps.len());
+        p.text(
+            Pos2::new(card.right() - 22.0, ty + th * 0.5),
+            Align2::RIGHT_CENTER,
+            count_txt,
+            egui::FontId::proportional(12.5),
+            if sel_count > 0 { pal.text } else { pal.dim },
+        );
+
+        // ── 底栏：左侧两行摘要 + 右侧 取消 / 开始下载
+        let footer_h = 78.0;
+        let footer_top = card.bottom() - footer_h;
+        let bh = 34.0;
+        let start_w = 136.0;
+        let cancel_w = 92.0;
+        let btn_y = footer_top + (footer_h - bh) * 0.5;
+        let start_r = Rect::from_min_size(
+            Pos2::new(card.right() - 22.0 - start_w, btn_y),
+            Vec2::new(start_w, bh),
+        );
+        let cancel_r = Rect::from_min_size(
+            Pos2::new(start_r.left() - 10.0 - cancel_w, btn_y),
+            Vec2::new(cancel_w, bh),
+        );
+        let max_txt_w = (cancel_r.left() - 12.0 - (card.left() + 22.0)).max(80.0);
+        let line1 = batch_summary_line1(sel_count);
+        p.text(
+            Pos2::new(card.left() + 22.0, footer_top + 15.0),
+            Align2::LEFT_TOP,
+            theme::truncate(&line1, max_txt_w, 13.0),
+            egui::FontId::proportional(13.0),
+            pal.dim,
+        );
+        if let Some(line2) = batch_summary_line2(retry_n, reparse_n) {
+            p.text(
+                Pos2::new(card.left() + 22.0, footer_top + 37.0),
+                Align2::LEFT_TOP,
+                theme::truncate(&line2, max_txt_w, 11.5),
+                egui::FontId::proportional(11.5),
+                pal.faint,
+            );
+        }
+        let resp_cancel = theme::hit(ui, cancel_r, "batch_dl_cancel");
+        let f_cancel = self.focus.push(cancel_r, Act::BatchDlClose);
+        theme::draw_button(&p, cancel_r, f_cancel, resp_cancel.hovered(), "取消", false);
+        if resp_cancel.clicked() {
+            self.pending = Some(Act::BatchDlClose);
+        }
+        let start_label = format!("开始下载（{}）", sel_count);
+        if sel_count > 0 {
+            let resp_start = theme::hit(ui, start_r, "batch_dl_start");
+            let f_start = self.focus.push(start_r, Act::BatchDlStart);
+            theme::draw_button(&p, start_r, f_start, resp_start.hovered(), &start_label, true);
+            if resp_start.clicked() {
+                self.pending = Some(Act::BatchDlStart);
+            }
+        } else {
+            // N = 0：置灰、不可点、移出焦点链
+            p.rect_filled(
+                start_r,
+                Rounding::same(theme::R_BTN),
+                theme::mix(pal.panel, pal.card_hi, 0.45),
+            );
+            p.text(
+                start_r.center(),
+                Align2::CENTER_CENTER,
+                &start_label,
+                egui::FontId::proportional(15.0),
+                pal.faint,
+            );
+        }
+
+        // ── 剧集网格（独立滚动；窄卡片自动减列）
+        let grid_rect = Rect::from_min_max(
+            Pos2::new(card.left() + 22.0, ty + th + 12.0),
+            Pos2::new(card.right() - 22.0, footer_top - 8.0),
+        );
+        if eps.is_empty() {
+            p.text(
+                grid_rect.center(),
+                Align2::CENTER_CENTER,
+                "该线路没有剧集",
+                egui::FontId::proportional(13.0),
+                pal.dim,
+            );
+            return;
+        }
+        let cols = batch_grid_cols(card.width());
+        let gap = 8.0;
+        let cell_h = 44.0;
+        let rows = (eps.len() + cols - 1) / cols;
+        scope(ui, grid_rect, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("batch_dl_grid", st.site_key.clone(), st.id.clone(), st.src_idx))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let cw = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
+                    let total_h = rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gap;
+                    let (area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), total_h), Sense::hover());
+                    let origin = area.min;
+                    let p2 = ui.painter().clone();
+                    for i in 0..eps.len() {
+                        let col = i % cols;
+                        let row = i / cols;
+                        let r = Rect::from_min_size(
+                            Pos2::new(
+                                origin.x + col as f32 * (cw + gap),
+                                origin.y + row as f32 * (cell_h + gap),
+                            ),
+                            Vec2::new(cw, cell_h),
+                        );
+                        let kind = kinds[i];
+                        let rad = Rounding::same(10.0);
+                        let (sub, sub_col, bar_col): (Option<String>, Color32, Color32) = match kind {
+                            BatchEpKind::Free => (None, pal.dim, pal.dim),
+                            BatchEpKind::Retry => (Some("失败·可重试".to_string()), pal.bad, pal.bad),
+                            BatchEpKind::ParseFailed => {
+                                (Some("上次解析失败".to_string()), pal.bad, pal.bad)
+                            }
+                            BatchEpKind::Done => (Some("已完成".to_string()), pal.ok, pal.ok),
+                            BatchEpKind::Busy(state, pct) => match state {
+                                crate::download::DlState::Running
+                                | crate::download::DlState::Merging => {
+                                    let s = match pct {
+                                        Some(x) => format!("下载中 {}%", x),
+                                        None => "下载中".to_string(),
+                                    };
+                                    (Some(s), pal.warn, pal.warn)
+                                }
+                                crate::download::DlState::Queued => {
+                                    (Some("排队中".to_string()), pal.dim, pal.dim)
+                                }
+                                crate::download::DlState::Paused => {
+                                    (Some("已暂停".to_string()), pal.dim, pal.dim)
+                                }
+                                _ => (None, pal.dim, pal.dim),
+                            },
+                        };
+                        let name = &eps[i].name;
+                        if kind.selectable() {
+                            let sel = popup.sel.contains(&i);
+                            let resp = theme::hit(ui, r, ("bcell", i));
+                            let focused = self.focus.push(r, Act::BatchDlClick { idx: i, shift: false });
+                            let hov = resp.hovered();
+                            let fill = if sel {
+                                if hov || focused {
+                                    theme::mix(pal.accent_deep, pal.accent, 0.16)
+                                } else {
+                                    pal.accent_deep
+                                }
+                            } else if hov || focused {
+                                pal.card_hi
+                            } else {
+                                pal.card
+                            };
+                            p2.rect_filled(r, rad, fill);
+                            if !sel {
+                                let border = if hov || focused {
+                                    theme::mix(pal.line, pal.accent, 0.55)
+                                } else {
+                                    pal.line
+                                };
+                                p2.rect_stroke(r, rad, Stroke::new(1.0, border));
+                            }
+                            if focused {
+                                theme::focus_ring(&p2, r, 10.0, pal.accent);
+                            }
+                            // 复选框
+                            let cb = Rect::from_center_size(
+                                Pos2::new(r.left() + 18.0, r.center().y),
+                                Vec2::new(16.0, 16.0),
+                            );
+                            if sel {
+                                p2.rect_filled(cb, Rounding::same(4.0), pal.accent);
+                                theme::icon_check(&p2, cb.center(), 11.0, pal.accent_text);
+                            } else {
+                                let edge = if hov || focused { pal.accent } else { pal.dim };
+                                p2.rect_stroke(cb, Rounding::same(4.0), Stroke::new(1.4, edge));
+                            }
+                            let nx = cb.right() + 8.0;
+                            let max_w = (r.right() - 8.0 - nx).max(10.0);
+                            let name_col = if sel { pal.accent_soft } else { pal.text };
+                            if let Some(s) = &sub {
+                                p2.text(
+                                    Pos2::new(nx, r.top() + 6.0),
+                                    Align2::LEFT_TOP,
+                                    theme::truncate(name, max_w, 13.0),
+                                    egui::FontId::proportional(13.0),
+                                    name_col,
+                                );
+                                p2.text(
+                                    Pos2::new(nx, r.bottom() - 6.0),
+                                    Align2::LEFT_BOTTOM,
+                                    theme::truncate(s, max_w, 10.0),
+                                    egui::FontId::proportional(10.0),
+                                    sub_col,
+                                );
+                            } else {
+                                p2.text(
+                                    Pos2::new(nx, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    theme::truncate(name, max_w, 13.0),
+                                    egui::FontId::proportional(13.0),
+                                    name_col,
+                                );
+                            }
+                            if resp.clicked() {
+                                let shift = ui.input(|inp| inp.modifiers.shift);
+                                self.pending = Some(Act::BatchDlClick { idx: i, shift });
+                            }
+                            theme::ensure_visible(ui, r, focused, self.focus.moved);
+                        } else {
+                            // 置灰不可选：左侧状态竖条 + 集名 + 副标签
+                            p2.rect_filled(r, rad, theme::mix(pal.panel, pal.card, 0.55));
+                            p2.rect_stroke(r, rad, Stroke::new(1.0, pal.line));
+                            let bar = Rect::from_center_size(
+                                Pos2::new(r.left() + 12.0, r.center().y),
+                                Vec2::new(4.0, 22.0),
+                            );
+                            p2.rect_filled(bar, Rounding::same(2.0), bar_col);
+                            let nx = bar.right() + 10.0;
+                            let max_w = (r.right() - 8.0 - nx).max(10.0);
+                            if let Some(s) = &sub {
+                                p2.text(
+                                    Pos2::new(nx, r.top() + 6.0),
+                                    Align2::LEFT_TOP,
+                                    theme::truncate(name, max_w, 13.0),
+                                    egui::FontId::proportional(13.0),
+                                    pal.dim,
+                                );
+                                p2.text(
+                                    Pos2::new(nx, r.bottom() - 6.0),
+                                    Align2::LEFT_BOTTOM,
+                                    theme::truncate(s, max_w, 10.0),
+                                    egui::FontId::proportional(10.0),
+                                    sub_col,
+                                );
+                            } else {
+                                p2.text(
+                                    Pos2::new(nx, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    theme::truncate(name, max_w, 13.0),
+                                    egui::FontId::proportional(13.0),
+                                    pal.dim,
+                                );
+                            }
+                        }
+                    }
                 });
         });
     }
@@ -2613,7 +3093,7 @@ impl App {
                     ui,
                     list_rect,
                     "还没有下载任务",
-                    "在点播播放器的「更多」菜单里点「下载本集」即可离线下载",
+                    "在详情页点「批量下载」，或在点播播放器的「更多」菜单里点「下载本集」即可离线下载",
                     Some(("去点播", Act::DlGoVod)),
                     Some(("打开文件夹", Act::DlOpenDir)),
                 );

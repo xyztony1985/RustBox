@@ -262,6 +262,8 @@ pub enum Msg {
     /// 单个频道的测速结果：`Ok((耗时 ms, 顺带取回的首页))`
     Probe { epoch: u64, key: String, out: Result<(u32, ListPage), ()> },
     Resolved { seq: u64, out: ResolveOutcome },
+    /// 详情页批量下载（v0.3.63）：单集地址解析完成（成功由主线程加入下载队列）
+    BatchDlResolved { seq: u64, ep_idx: usize, out: ResolveOutcome },
     Image { url: String, res: Result<egui::ColorImage, String> },
     Mpv(MpvEvent),
     /// WebView2 播放引擎（v0.3.22）：播放页通过 IPC 回传的事件（JSON 字符串）
@@ -544,7 +546,207 @@ pub struct DetailState {
     pub load: Load,
     pub src_idx: usize,
     pub ep_idx: usize,
+    /// 批量下载选集弹窗状态（v0.3.63；None = 未打开）
+    pub batch_popup: Option<BatchDlPopup>,
+    /// 本详情页会话内批量解析失败的剧集（线路下标, 集下标）：重开弹窗显示「上次解析失败」可勾选重试；
+    /// 重新加载详情页 / 切线路时清空
+    pub batch_failed: std::collections::BTreeSet<(usize, usize)>,
 }
+
+/// 批量下载弹窗的会话状态（v0.3.63）：已勾选的剧集下标 + Shift 连选锚点
+#[derive(Clone, Default)]
+pub struct BatchDlPopup {
+    pub sel: std::collections::BTreeSet<usize>,
+    pub anchor: Option<usize>,
+}
+
+/// 批量下载弹出网格里每个剧集格的状态（v0.3.63）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchEpKind {
+    /// 无任务：可勾选，解析后入队
+    Free,
+    /// 已有任务但下载失败：可勾选，直接 resume 重试（不重新解析）
+    Retry,
+    /// 上次批量解析失败（无任务）：可勾选，重新解析
+    ParseFailed,
+    /// 已完成：不可选
+    Done,
+    /// 排队中 / 下载中 / 合并中 / 已暂停：不可选（附下载状态与百分比）
+    Busy(crate::download::DlState, Option<u8>),
+}
+
+impl BatchEpKind {
+    pub fn selectable(self) -> bool {
+        matches!(self, BatchEpKind::Free | BatchEpKind::Retry | BatchEpKind::ParseFailed)
+    }
+}
+
+/// 由下载任务摘要 + 上次解析失败标记判定剧集格状态（纯函数便于测试）
+pub fn batch_ep_kind(hint: Option<&crate::download::DlHint>, parse_failed: bool) -> BatchEpKind {
+    use crate::download::DlState;
+    match hint {
+        Some(h) => match h.state {
+            DlState::Failed => BatchEpKind::Retry,
+            DlState::Done => BatchEpKind::Done,
+            s => {
+                let pct = if matches!(s, DlState::Running | DlState::Merging) {
+                    h.pct
+                } else {
+                    None
+                };
+                BatchEpKind::Busy(s, pct)
+            }
+        },
+        None if parse_failed => BatchEpKind::ParseFailed,
+        None => BatchEpKind::Free,
+    }
+}
+
+/// 全选：所有可选剧集（无任务 / 失败可重试 / 上次解析失败）
+pub fn batch_select_all(kinds: &[BatchEpKind]) -> std::collections::BTreeSet<usize> {
+    kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| k.selectable())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 仅未下载：只选没有任何任务的剧集（不选失败任务与上次解析失败）
+pub fn batch_select_undownloaded(kinds: &[BatchEpKind]) -> std::collections::BTreeSet<usize> {
+    kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| matches!(k, BatchEpKind::Free))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Shift 连选：把 a..=b（按集序）之间所有可选剧集设为选中（置灰跳过）
+pub fn batch_range_select(
+    sel: &mut std::collections::BTreeSet<usize>,
+    kinds: &[BatchEpKind],
+    a: usize,
+    b: usize,
+) {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    for i in lo..=hi {
+        if kinds.get(i).map(|k| k.selectable()).unwrap_or(false) {
+            sel.insert(i);
+        }
+    }
+}
+
+/// 弹窗底部摘要第一行
+pub fn batch_summary_line1(selected: usize) -> String {
+    format!(
+        "已选 {} 集 · 最多同时下载 {} 集，其余自动排队",
+        selected,
+        crate::download::MAX_ACTIVE
+    )
+}
+
+/// 弹窗底部摘要第二行（含重试 / 重新解析时显示；否则返回 None）
+pub fn batch_summary_line2(retry_n: usize, reparse_n: usize) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if retry_n > 0 {
+        parts.push(format!("{} 集重试", retry_n));
+    }
+    if reparse_n > 0 {
+        parts.push(format!("{} 集重新解析", reparse_n));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("含 {}", parts.join(" / ")))
+    }
+}
+
+/// 批量下载结束（或停止）时的 Toast 文案（纯函数便于测试）。
+/// `failed` 是解析失败的集下标（0 起），文案里按集序转成「第 N 集」。
+pub fn batch_done_text(ok: usize, skipped: usize, failed: &[usize], stopped: bool) -> String {
+    if stopped {
+        return format!("已停止解析（已加入 {} 集）", ok);
+    }
+    if ok == 0 && skipped == 0 {
+        return format!("批量下载失败：{} 集地址均解析失败", failed.len());
+    }
+    if failed.is_empty() && skipped == 0 {
+        return format!("批量下载已加入 {} 集（在顶栏「下载」页查看）", ok);
+    }
+    let mut s = format!("批量下载：已加入 {} 集", ok);
+    if !failed.is_empty() {
+        let mut fs: Vec<usize> = failed.to_vec();
+        fs.sort_unstable();
+        fs.dedup();
+        const SHOW: usize = 6;
+        let shown: Vec<String> = fs.iter().take(SHOW).map(|i| (i + 1).to_string()).collect();
+        let list = if fs.len() > SHOW {
+            format!("{}等", shown.join("、"))
+        } else {
+            shown.join("、")
+        };
+        s.push_str(&format!("，{} 集解析失败（第{}集）", fs.len(), list));
+    }
+    if skipped > 0 {
+        s.push_str(&format!("，{} 集已有任务已跳过", skipped));
+    }
+    s
+}
+
+/// 批量下载弹窗卡片矩形：宽 min(720, 可用宽−48)，高 min(560, 可用高−32)，居中（纯函数便于测试）
+pub fn batch_card_rect(full: Rect) -> Rect {
+    let w = 720.0f32.min((full.width() - 48.0).max(300.0));
+    let h = 560.0f32.min((full.height() - 32.0).max(300.0));
+    Rect::from_center_size(full.center(), Vec2::new(w, h))
+}
+
+/// 批量下载弹窗剧集网格列数：默认 6 列，窄卡片依次 5 / 4 列（纯函数便于测试）。
+/// 内容宽 = 卡片宽 − 44（左右各 22 内边距）；每列至少约 96 宽（列距 8）。
+pub fn batch_grid_cols(card_w: f32) -> usize {
+    let inner = (card_w - 44.0).max(80.0);
+    (((inner + 8.0) / 104.0).floor() as usize).clamp(2, 8)
+}
+
+/// 一次批量解析任务（v0.3.63）：详情页提交的选集快照；后台按集序并发解析（上限 2），
+/// 每集成功即加入下载队列；全部结束（或用户停止且进行中的解析返回）后汇总 Toast。
+pub struct BatchJob {
+    pub seq: u64,
+    /// 单集影片「下载」按钮触发（不走批量汇总文案）
+    pub single: bool,
+    pub site_key: String,
+    pub detail_id: String,
+    pub src_idx: usize,
+    pub title: String,
+    pub ep_total: usize,
+    /// 提交时该线路的完整剧集快照（切线路后仍可继续解析）
+    pub episodes: Vec<crate::cms::Episode>,
+    /// 需要解析的剧集下标（按集序）
+    pub queue: Vec<usize>,
+    /// 下一个待提交解析的 `queue` 位置
+    pub next: usize,
+    /// 正在解析中的请求数
+    pub inflight: usize,
+    /// 已返回结果的请求数（入口进度显示 `processed / total`）
+    pub processed: usize,
+    /// 需要解析的总数（`queue.len()`）
+    pub total: usize,
+    /// 已成功加入 / 继续的集数
+    pub ok: usize,
+    /// 解析完成时发现已有任务而跳过的集数
+    pub skipped: usize,
+    /// 解析失败的集下标
+    pub failed: Vec<usize>,
+    /// 用户点了「停止剩余解析」：不再提交新解析，等进行中的返回后收尾
+    pub stopped: bool,
+    pub referer: String,
+    pub ad_filter: bool,
+    /// 最近一次成功创建的任务显示名（单集「下载」提示用）
+    pub last_name: String,
+}
+
+/// 批量解析并发上限（对站点接口温和）
+pub const BATCH_RESOLVE_CONCURRENCY: usize = 2;
 
 #[derive(Clone)]
 pub struct SearchHit {
@@ -961,6 +1163,10 @@ pub struct App {
     dl_info: Option<u64>,
     /// 空闲起点：最近一次处于播放 / 投屏的时刻（重启前未完成的任务等空闲 N 秒后自动继续）
     dl_idle_since: Instant,
+    /// 详情页批量解析任务（v0.3.63）：后台按集解析地址，成功即加入下载队列
+    pub batch: Option<BatchJob>,
+    /// 批量解析任务序号（丢弃过期回包）
+    batch_seq: u64,
 
     pub native: NativeData,
     pub native_path: PathBuf,
@@ -1166,6 +1372,8 @@ impl App {
             dl_confirm: None,
             dl_info: None,
             dl_idle_since: Instant::now(),
+            batch: None,
+            batch_seq: 0,
             native,
             native_path,
             settings_input: String::new(),
@@ -1223,7 +1431,13 @@ impl App {
                 None => "list".to_string(),
             },
             Route::Detail => match &self.detail {
-                Some(d) => format!("detail:{}:{}:{}", d.site_key, d.id, d.data.is_some()),
+                Some(d) => format!(
+                    "detail:{}:{}:{}:bp{}",
+                    d.site_key,
+                    d.id,
+                    d.data.is_some(),
+                    d.batch_popup.is_some()
+                ),
                 None => "detail".to_string(),
             },
             // 搜索页：结果流式到达时不重置焦点，只在「开始搜 / 搜完」时重新落地
@@ -1265,6 +1479,12 @@ impl App {
         // 离开原页面时收起下载页的弹窗（确认框 / 信息弹窗）
         self.dl_confirm = None;
         self.dl_info = None;
+        // 离开详情页时收起批量下载弹窗（v0.3.63；后台批量解析继续）
+        if self.route != Route::Detail {
+            if let Some(d) = &mut self.detail {
+                d.batch_popup = None;
+            }
+        }
         match self.route {
             Route::Home => {
                 if self.home.is_none() && !self.home_load.is_loading() && !self.sites.is_empty() {
@@ -1523,6 +1743,8 @@ impl App {
             load: Load::Loading,
             src_idx: hist.as_ref().map(|h| h.src_idx).unwrap_or(0),
             ep_idx: hist.as_ref().map(|h| h.ep_idx).unwrap_or(0),
+            batch_popup: None,
+            batch_failed: std::collections::BTreeSet::new(),
         });
         self.load_detail();
     }
@@ -1539,6 +1761,9 @@ impl App {
         if let Some(d) = &mut self.detail {
             d.data = None;
             d.load = Load::Loading;
+            // 重新加载详情：收起批量下载弹窗并清空本轮解析失败记录（v0.3.63）
+            d.batch_popup = None;
+            d.batch_failed.clear();
         }
         let http = self.state.http.clone();
         let tx = self.tx.clone();
@@ -3311,6 +3536,7 @@ impl App {
                 }
             }
             Msg::Resolved { seq, out } => player::on_resolved(self, seq, out),
+            Msg::BatchDlResolved { seq, ep_idx, out } => self.on_batch_dl_resolved(seq, ep_idx, out),
             Msg::CastScan { seq, res } => {
                 if seq != self.cast.scan_seq {
                     return;
@@ -4106,12 +4332,14 @@ impl App {
             Act::DetailSource(i) => {
                 if let Some(d) = &mut self.detail {
                     if let Some(data) = &d.data {
-                        if i < data.sources.len() {
+                        if i < data.sources.len() && i != d.src_idx {
                             d.src_idx = i;
                             let n = data.sources[i].episodes.len();
                             if d.ep_idx >= n {
                                 d.ep_idx = 0;
                             }
+                            // v0.3.63：切线路清空本轮批量解析失败记录（旧线路解析继续在后台跑，不阻塞新线路）
+                            d.batch_failed.clear();
                         }
                     }
                 }
@@ -4162,6 +4390,24 @@ impl App {
                     self.toast("该影片没有可播放线路");
                 }
             }
+            // ── 详情页批量下载（v0.3.63）
+            Act::BatchDlEntry => self.batch_dl_entry(),
+            Act::BatchDlSingle => self.batch_dl_single(),
+            Act::BatchDlClose => {
+                if let Some(d) = &mut self.detail {
+                    d.batch_popup = None;
+                }
+            }
+            Act::BatchDlClick { idx, shift } => self.batch_dl_click(idx, shift),
+            Act::BatchDlSelectAll => self.batch_dl_select(false),
+            Act::BatchDlSelectUndownloaded => self.batch_dl_select(true),
+            Act::BatchDlClear => {
+                if let Some(p) = self.detail.as_mut().and_then(|d| d.batch_popup.as_mut()) {
+                    p.sel.clear();
+                    p.anchor = None;
+                }
+            }
+            Act::BatchDlStart => self.batch_dl_start(),
             Act::SwitchSource(src) => {
                 if !self.cfg_loading && self.active_source().as_ref() != Some(&src) {
                     self.start_load_source(src, false);
@@ -4477,6 +4723,389 @@ impl App {
             .map(|h| h.label())
     }
 
+    // ───────────── 详情页批量下载（v0.3.63） ─────────────
+
+    /// 当前详情页 + 当前线路若正在批量解析，返回 `(已返回数, 需解析总数)`（入口按钮显示进度 / 可停止）
+    pub(crate) fn batch_active_for_current(&self) -> Option<(usize, usize)> {
+        let d = self.detail.as_ref()?;
+        let j = self.batch.as_ref()?;
+        if self.route != Route::Detail || j.stopped {
+            return None;
+        }
+        if j.site_key == d.site_key && j.detail_id == d.id && j.src_idx == d.src_idx {
+            Some((j.processed, j.total))
+        } else {
+            None
+        }
+    }
+
+    /// 当前详情页、当前线路各剧集格的状态（按集序）
+    fn batch_kinds_for_detail(&self) -> Vec<BatchEpKind> {
+        let Some(d) = &self.detail else {
+            return Vec::new();
+        };
+        let Some(data) = &d.data else {
+            return Vec::new();
+        };
+        let Some(src) = data.sources.get(d.src_idx) else {
+            return Vec::new();
+        };
+        src.episodes
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let hint = self.dl.hint(&e.url, i, "");
+                let failed = d.batch_failed.contains(&(d.src_idx, i));
+                batch_ep_kind(hint.as_ref(), failed)
+            })
+            .collect()
+    }
+
+    /// 详情页入口按钮：批量解析中 → 停止剩余解析；否则打开选集弹窗（默认不预选）
+    fn batch_dl_entry(&mut self) {
+        if self.batch_active_for_current().is_some() {
+            if let Some(j) = self.batch.as_mut() {
+                j.stopped = true;
+            }
+            self.batch_dl_maybe_finish();
+        } else if let Some(d) = self.detail.as_mut() {
+            if d.data.is_some() {
+                d.batch_popup = Some(BatchDlPopup::default());
+            }
+        }
+    }
+
+    /// 单集影片「下载」按钮：直接解析地址并加入队列（不弹窗）
+    fn batch_dl_single(&mut self) {
+        use crate::download::DlState;
+        let Some(d) = self.detail.as_ref() else { return };
+        let Some(data) = d.data.as_ref() else { return };
+        let Some(src) = data.sources.get(d.src_idx) else { return };
+        let Some(ep) = src.episodes.first() else { return };
+        let raw = ep.url.clone();
+        let site_key = d.site_key.clone();
+        let detail_id = d.id.clone();
+        let src_idx = d.src_idx;
+        let title = if data.name.trim().is_empty() {
+            "未命名".to_string()
+        } else {
+            data.name.trim().to_string()
+        };
+        let ep_total = src.episodes.len();
+        if let Some(h) = self.dl.hint(&raw, 0, "") {
+            let pct = h.pct.map(|x| format!(" {}%", x)).unwrap_or_default();
+            match h.state {
+                DlState::Paused | DlState::Failed => {
+                    self.dl.resume(h.id);
+                    self.dl_snap = self.dl.snapshot();
+                    self.toast(format!("已继续下载：{}", title));
+                }
+                DlState::Done => {
+                    self.toast(format!("已下载完成：{}（在「下载」页查看 / 播放）", title));
+                }
+                _ => self.toast(format!("正在下载：{}{}", title, pct)),
+            }
+            return;
+        }
+        if let Some(j) = self.batch.as_ref() {
+            if j.single
+                && !j.stopped
+                && j.site_key == site_key
+                && j.detail_id == detail_id
+                && j.src_idx == src_idx
+            {
+                self.toast("正在解析下载地址，请稍候…");
+                return;
+            }
+        }
+        let referer = self
+            .sites
+            .iter()
+            .find(|s| s.key == site_key)
+            .map(|s| crate::util::origin_of(&s.api))
+            .unwrap_or_default();
+        let ad_filter = self.native.ad_filter;
+        self.batch_seq = self.batch_seq.wrapping_add(1);
+        let seq = self.batch_seq;
+        self.batch = Some(BatchJob {
+            seq,
+            single: true,
+            site_key,
+            detail_id,
+            src_idx,
+            title,
+            ep_total,
+            episodes: src.episodes.clone(),
+            queue: vec![0],
+            next: 0,
+            inflight: 0,
+            processed: 0,
+            total: 1,
+            ok: 0,
+            skipped: 0,
+            failed: Vec::new(),
+            stopped: false,
+            referer,
+            ad_filter,
+            last_name: String::new(),
+        });
+        self.batch_dl_pump();
+        self.toast("正在解析下载地址…");
+    }
+
+    /// 点击弹窗剧集格：普通切换勾选 / Shift 区间连选；更新上次点击锚点
+    fn batch_dl_click(&mut self, idx: usize, shift: bool) {
+        let kinds = self.batch_kinds_for_detail();
+        if idx >= kinds.len() {
+            return;
+        }
+        let Some(p) = self.detail.as_mut().and_then(|d| d.batch_popup.as_mut()) else {
+            return;
+        };
+        if shift {
+            if let Some(anchor) = p.anchor {
+                batch_range_select(&mut p.sel, &kinds, anchor, idx);
+                return;
+            }
+        }
+        if !kinds[idx].selectable() {
+            return;
+        }
+        if !p.sel.remove(&idx) {
+            p.sel.insert(idx);
+        }
+        p.anchor = Some(idx);
+    }
+
+    /// 弹窗快捷选择：全选 / 仅未下载
+    fn batch_dl_select(&mut self, undownloaded_only: bool) {
+        let kinds = self.batch_kinds_for_detail();
+        let sel = if undownloaded_only {
+            batch_select_undownloaded(&kinds)
+        } else {
+            batch_select_all(&kinds)
+        };
+        if let Some(p) = self.detail.as_mut().and_then(|d| d.batch_popup.as_mut()) {
+            p.sel = sel;
+            p.anchor = None;
+        }
+    }
+
+    /// 「开始下载」：关闭弹窗；失败任务直接重试，其余选中集进批量解析队列
+    fn batch_dl_start(&mut self) {
+        let Some(d) = self.detail.as_ref() else { return };
+        let Some(popup) = d.batch_popup.as_ref() else { return };
+        let Some(data) = d.data.as_ref() else { return };
+        let Some(src) = data.sources.get(d.src_idx) else { return };
+        let site_key = d.site_key.clone();
+        let detail_id = d.id.clone();
+        let src_idx = d.src_idx;
+        let title = if data.name.trim().is_empty() {
+            "未命名".to_string()
+        } else {
+            data.name.trim().to_string()
+        };
+        let episodes = src.episodes.clone();
+        let mut selected: Vec<usize> = popup.sel.iter().copied().collect();
+        selected.retain(|i| *i < episodes.len());
+        selected.sort_unstable();
+        selected.dedup();
+        let failed_marks = d.batch_failed.clone();
+        // 点「开始下载」立即关闭弹窗
+        if let Some(d) = self.detail.as_mut() {
+            d.batch_popup = None;
+        }
+        if selected.is_empty() {
+            return;
+        }
+        let referer = self
+            .sites
+            .iter()
+            .find(|s| s.key == site_key)
+            .map(|s| crate::util::origin_of(&s.api))
+            .unwrap_or_default();
+        let ad_filter = self.native.ad_filter;
+        let total_selected = selected.len();
+        let mut ok = 0usize;
+        let mut skipped = 0usize;
+        let mut queue: Vec<usize> = Vec::new();
+        for i in &selected {
+            let raw = episodes[*i].url.clone();
+            let hint = self.dl.hint(&raw, *i, "");
+            let parse_failed = failed_marks.contains(&(src_idx, *i));
+            match batch_ep_kind(hint.as_ref(), parse_failed) {
+                BatchEpKind::Retry => {
+                    if let Some(h) = hint {
+                        self.dl.resume(h.id);
+                        ok += 1;
+                    }
+                }
+                BatchEpKind::Free | BatchEpKind::ParseFailed => queue.push(*i),
+                _ => skipped += 1,
+            }
+        }
+        self.dl_snap = self.dl.snapshot();
+        if queue.is_empty() {
+            self.toast(batch_done_text(ok, skipped, &[], false));
+            return;
+        }
+        self.batch_seq = self.batch_seq.wrapping_add(1);
+        let seq = self.batch_seq;
+        self.batch = Some(BatchJob {
+            seq,
+            single: false,
+            site_key,
+            detail_id,
+            src_idx,
+            title,
+            ep_total: episodes.len(),
+            episodes,
+            total: queue.len(),
+            queue,
+            next: 0,
+            inflight: 0,
+            processed: 0,
+            ok,
+            skipped,
+            failed: Vec::new(),
+            stopped: false,
+            referer,
+            ad_filter,
+            last_name: String::new(),
+        });
+        self.batch_dl_pump();
+        self.toast(format!(
+            "开始批量下载：共 {} 集，正在解析地址…",
+            total_selected
+        ));
+    }
+
+    /// 提交解析任务直到达到并发上限（`BATCH_RESOLVE_CONCURRENCY = 2`）
+    fn batch_dl_pump(&mut self) {
+        loop {
+            let (seq, ep_idx, raw) = {
+                let Some(j) = self.batch.as_mut() else { return };
+                if j.stopped || j.inflight >= BATCH_RESOLVE_CONCURRENCY || j.next >= j.queue.len() {
+                    return;
+                }
+                let ep_idx = j.queue[j.next];
+                j.next += 1;
+                j.inflight += 1;
+                (
+                    j.seq,
+                    ep_idx,
+                    j.episodes
+                        .get(ep_idx)
+                        .map(|e| e.url.clone())
+                        .unwrap_or_default(),
+                )
+            };
+            let http = self.state.http.clone();
+            let parses = self.state.config().parses.clone();
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                let out = crate::parse::resolve(&http, &raw, &parses, None).await;
+                let _ = tx.send(Msg::BatchDlResolved { seq, ep_idx, out });
+            });
+        }
+    }
+
+    /// 全部返回（或停止后进行中的解析都返回）时收尾并弹结果 Toast
+    fn batch_dl_maybe_finish(&mut self) {
+        let done = match self.batch.as_ref() {
+            Some(j) => j.inflight == 0 && (j.stopped || j.next >= j.queue.len()),
+            None => false,
+        };
+        if !done {
+            return;
+        }
+        let Some(j) = self.batch.take() else { return };
+        let text = if j.single {
+            if j.ok > 0 {
+                let name = if j.last_name.is_empty() {
+                    j.title.clone()
+                } else {
+                    j.last_name.clone()
+                };
+                format!("已加入下载：{}（在顶栏「下载」页查看）", name)
+            } else if j.skipped > 0 {
+                "已有下载任务（在顶栏「下载」页查看）".to_string()
+            } else {
+                "下载失败：播放地址解析失败".to_string()
+            }
+        } else {
+            batch_done_text(j.ok, j.skipped, &j.failed, j.stopped)
+        };
+        self.toast(text);
+    }
+
+    /// 单集解析返回：成功即加入下载队列（已有任务计跳过或继续），失败记录红点；随后继续提交 / 收尾
+    fn on_batch_dl_resolved(&mut self, seq: u64, ep_idx: usize, out: ResolveOutcome) {
+        use crate::download::{AddOutcome, DlSpec, DlState};
+        let Some(j) = self.batch.as_mut() else { return };
+        if j.seq != seq {
+            return;
+        }
+        j.inflight = j.inflight.saturating_sub(1);
+        j.processed += 1;
+        let raw = j
+            .episodes
+            .get(ep_idx)
+            .map(|e| e.url.clone())
+            .unwrap_or_default();
+        let key = (j.site_key.clone(), j.detail_id.clone(), j.src_idx);
+        if out.ok {
+            let spec = DlSpec {
+                title: j.title.clone(),
+                ep_label: if j.ep_total > 1 {
+                    format!("第{}集", ep_idx + 1)
+                } else {
+                    String::new()
+                },
+                ep_idx,
+                ep_total: j.ep_total,
+                url: out.raw_url.trim().to_string(),
+                raw_url: raw,
+                ua: String::new(),
+                referer: j.referer.clone(),
+                ad_filter: j.ad_filter,
+            };
+            let single = j.single;
+            match self.dl.add(spec) {
+                AddOutcome::Created(t) => {
+                    j.ok += 1;
+                    if single {
+                        j.last_name = t.display_name();
+                    }
+                }
+                AddOutcome::Existing(t) => match t.state {
+                    DlState::Paused | DlState::Failed => {
+                        self.dl.resume(t.id);
+                        j.ok += 1;
+                    }
+                    _ => {
+                        j.skipped += 1;
+                    }
+                },
+            }
+            if let Some(d) = self.detail.as_mut() {
+                if d.site_key == key.0 && d.id == key.1 && d.src_idx == key.2 {
+                    d.batch_failed.remove(&(key.2, ep_idx));
+                }
+            }
+        } else {
+            j.failed.push(ep_idx);
+            if let Some(d) = self.detail.as_mut() {
+                if d.site_key == key.0 && d.id == key.1 {
+                    d.batch_failed.insert((key.2, ep_idx));
+                }
+            }
+        }
+        self.dl_snap = self.dl.snapshot();
+        self.batch_dl_pump();
+        self.batch_dl_maybe_finish();
+    }
+
     fn open_in_explorer(&mut self, arg: &str) {
         if let Err(e) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
             self.toast(format!("无法打开资源管理器：{}", e));
@@ -4488,6 +5117,84 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if self.player.as_ref().map(|p| !p.mini).unwrap_or(false) {
             player::handle_keys(self, ctx);
+            return;
+        }
+        // 详情页批量下载弹窗（v0.3.63）：只处理弹窗内按键，焦点不穿透到底层详情页
+        if self.route == Route::Detail
+            && self
+                .detail
+                .as_ref()
+                .map(|d| d.batch_popup.is_some())
+                .unwrap_or(false)
+        {
+            let (left, right, up, down, enter, esc, space, tab) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::Tab),
+                )
+            });
+            if esc {
+                self.pending = Some(Act::BatchDlClose);
+                ctx.request_repaint();
+                return;
+            }
+            if tab {
+                let dir = if ctx.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                if self.focus.cycle(dir, |a| {
+                    matches!(
+                        a,
+                        Act::BatchDlClose
+                            | Act::BatchDlSelectAll
+                            | Act::BatchDlSelectUndownloaded
+                            | Act::BatchDlClear
+                            | Act::BatchDlStart
+                    )
+                }) {
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            // 弹窗内按键只允许落在弹窗自己的焦点项上（网格格 / 工具按钮 / 取消 / × / 开始下载）
+            let is_modal = |a: &Act| {
+                matches!(
+                    a,
+                    Act::BatchDlClose
+                        | Act::BatchDlClick { .. }
+                        | Act::BatchDlSelectAll
+                        | Act::BatchDlSelectUndownloaded
+                        | Act::BatchDlClear
+                        | Act::BatchDlStart
+                )
+            };
+            let mut moved = false;
+            if left {
+                moved |= self.focus.move_dir_where(Dir::Left, &is_modal);
+            }
+            if right {
+                moved |= self.focus.move_dir_where(Dir::Right, &is_modal);
+            }
+            if up {
+                moved |= self.focus.move_dir_where(Dir::Up, &is_modal);
+            }
+            if down {
+                moved |= self.focus.move_dir_where(Dir::Down, &is_modal);
+            }
+            if moved {
+                ctx.request_repaint();
+            }
+            if enter || space {
+                if let Some(it) = self.focus.current() {
+                    if is_modal(&it.act) {
+                        self.pending = Some(it.act);
+                    }
+                }
+            }
             return;
         }
         // 下载页确认框（取消下载并删除临时文件）：Esc = 取消
@@ -5196,11 +5903,23 @@ impl App {
     fn apply_landing(&mut self) {
         let ok = match self.route {
             Route::Detail => {
-                let ok = self.focus.focus_act(|a| matches!(a, Act::PlayDetail));
-                // 打开详情时保持页面在顶部（封面 / 标题 / 剧集）：剧集很多时「立即播放」在首屏之外，
-                // 这里只把焦点放上去，不自动滚动过去；之后按方向键移动焦点时再正常滚动。
-                self.focus.reveal_next = false;
-                ok
+                let popup = self
+                    .detail
+                    .as_ref()
+                    .map(|d| d.batch_popup.is_some())
+                    .unwrap_or(false);
+                if popup {
+                    // 打开批量下载弹窗：焦点落到第一个可选剧集格（默认不预选）；
+                    // 全部不可选（如都已下载完成）时落到右上角 ×，避免停在背景顶栏的焦点项上
+                    self.focus.focus_act(|a| matches!(a, Act::BatchDlClick { .. }))
+                        || self.focus.focus_act(|a| matches!(a, Act::BatchDlClose))
+                } else {
+                    let ok = self.focus.focus_act(|a| matches!(a, Act::PlayDetail));
+                    // 打开详情时保持页面在顶部（封面 / 标题 / 剧集）：剧集很多时「立即播放」在首屏之外，
+                    // 这里只把焦点放上去，不自动滚动过去；之后按方向键移动焦点时再正常滚动。
+                    self.focus.reveal_next = false;
+                    ok
+                }
             }
             Route::List => {
                 let hit = self
@@ -5418,6 +6137,24 @@ impl eframe::App for App {
             crate::win::hide_player_bar();
         }
 
+        // v0.3.63：批量下载弹窗打开时打断 egui 自带键盘焦点。
+        // 弹窗的按键全部由 handle_keys 的弹窗分支处理；若留着 egui 自己的焦点，
+        // Tab 会把焦点移到背景控件，随后 Enter/Space 会把背景控件「点」下去（例如切到顶栏其它页或聚焦搜索框）。
+        if self.route == Route::Detail
+            && self
+                .detail
+                .as_ref()
+                .map(|d| d.batch_popup.is_some())
+                .unwrap_or(false)
+        {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+                m.stop_text_input();
+            });
+        }
+
         if let Some(a) = self.pending.take() {
             self.do_act(a, ctx);
         }
@@ -5433,7 +6170,8 @@ impl eframe::App for App {
             || self.cast.scanning
             || self.comp.any_active()
             || self.dl.any_active()
-            || self.dl.has_auto_waiting();
+            || self.dl.has_auto_waiting()
+            || self.batch.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 80 } else { 400 }));
     }
 }
@@ -5977,5 +6715,210 @@ mod tests {
         assert_eq!(hit[0].name, "b.mkv");
         // 续播键带 local| 前缀，与点播 / 直播的键空间隔离
         assert_eq!(crate::local::resume_key("D:\\a.mp4"), "local|D:\\a.mp4");
+    }
+
+    // ── v0.3.63 点播页批量下载 ──
+
+    fn dl_hint(id: u64, state: crate::download::DlState, pct: Option<u8>) -> crate::download::DlHint {
+        crate::download::DlHint {
+            id,
+            state,
+            pct,
+            auto_resume: false,
+        }
+    }
+
+    #[test]
+    fn batch_ep_kind_table_covers_all_task_states() {
+        use crate::download::DlState;
+        use BatchEpKind::*;
+        // 无任务 / 解析失败
+        assert_eq!(batch_ep_kind(None, false), Free);
+        assert_eq!(batch_ep_kind(None, true), ParseFailed);
+        assert!(Free.selectable() && ParseFailed.selectable());
+        // 任务状态
+        assert_eq!(batch_ep_kind(Some(&dl_hint(1, DlState::Failed, None)), false), Retry);
+        assert_eq!(batch_ep_kind(Some(&dl_hint(1, DlState::Failed, None)), true), Retry);
+        assert!(Retry.selectable());
+        assert_eq!(batch_ep_kind(Some(&dl_hint(2, DlState::Done, Some(100))), false), Done);
+        assert!(!Done.selectable());
+        assert_eq!(batch_ep_kind(Some(&dl_hint(3, DlState::Running, Some(42))), false), Busy(DlState::Running, Some(42)));
+        assert_eq!(batch_ep_kind(Some(&dl_hint(4, DlState::Merging, Some(77))), false), Busy(DlState::Merging, Some(77)));
+        assert_eq!(batch_ep_kind(Some(&dl_hint(5, DlState::Queued, None)), false), Busy(DlState::Queued, None));
+        assert_eq!(batch_ep_kind(Some(&dl_hint(6, DlState::Paused, None)), false), Busy(DlState::Paused, None));
+        for k in [
+            Busy(DlState::Running, Some(1)),
+            Busy(DlState::Merging, None),
+            Busy(DlState::Queued, None),
+            Busy(DlState::Paused, None),
+        ] {
+            assert!(!k.selectable());
+        }
+    }
+
+    #[test]
+    fn batch_selection_all_undownloaded_and_range() {
+        use crate::download::DlState;
+        use BatchEpKind::*;
+        // 0=Free 1=Retry 2=Done 3=Running 4=ParseFailed 5=Free 6=Queued
+        let kinds = vec![
+            Free,
+            Retry,
+            Done,
+            Busy(DlState::Running, Some(10)),
+            ParseFailed,
+            Free,
+            Busy(DlState::Queued, None),
+        ];
+        let all = batch_select_all(&kinds);
+        assert_eq!(all.iter().copied().collect::<Vec<_>>(), vec![0, 1, 4, 5]);
+        let un = batch_select_undownloaded(&kinds);
+        assert_eq!(un.iter().copied().collect::<Vec<_>>(), vec![0, 5]);
+        // Shift 连选 0..=6：只把可选格（0/1/4/5）设为选中，置灰格跳过
+        let mut sel = std::collections::BTreeSet::new();
+        batch_range_select(&mut sel, &kinds, 0, 6);
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![0, 1, 4, 5]);
+        // 反向区间（锚点大于当前格）同样按集序处理，且保留已有选择
+        let mut sel = std::collections::BTreeSet::from([5usize]);
+        batch_range_select(&mut sel, &kinds, 4, 0);
+        assert_eq!(sel.iter().copied().collect::<Vec<_>>(), vec![0, 1, 4, 5]);
+    }
+
+    #[test]
+    fn batch_done_text_messages() {
+        // 全成功
+        assert_eq!(
+            batch_done_text(12, 0, &[], false),
+            "批量下载已加入 12 集（在顶栏「下载」页查看）"
+        );
+        // 部分失败：失败集按集序列出（0 起 → 第 N 集）
+        assert_eq!(
+            batch_done_text(10, 0, &[7, 4], false),
+            "批量下载：已加入 10 集，2 集解析失败（第5、8集）"
+        );
+        // 有已存在任务追加跳过数
+        assert_eq!(
+            batch_done_text(10, 2, &[4], false),
+            "批量下载：已加入 10 集，1 集解析失败（第5集），2 集已有任务已跳过"
+        );
+        assert_eq!(
+            batch_done_text(10, 2, &[], false),
+            "批量下载：已加入 10 集，2 集已有任务已跳过"
+        );
+        // 全失败
+        assert_eq!(
+            batch_done_text(0, 0, &[0, 1, 2], false),
+            "批量下载失败：3 集地址均解析失败"
+        );
+        // 用户停止
+        assert_eq!(batch_done_text(3, 0, &[4], true), "已停止解析（已加入 3 集）");
+        // 失败集很多：只列前 6 个并加「等」
+        let many: Vec<usize> = (0..8).collect();
+        let s = batch_done_text(0, 0, &many, false);
+        assert!(s.starts_with("批量下载失败：8 集地址均解析失败"));
+        let s = batch_done_text(1, 0, &many, false);
+        assert!(s.contains("8 集解析失败（第1、2、3、4、5、6等集）"), "{}", s);
+        // 摘要文案
+        assert_eq!(
+            batch_summary_line1(3),
+            "已选 3 集 · 最多同时下载 2 集，其余自动排队"
+        );
+        assert_eq!(batch_summary_line2(0, 0), None);
+        assert_eq!(batch_summary_line2(2, 0).as_deref(), Some("含 2 集重试"));
+        assert_eq!(batch_summary_line2(1, 3).as_deref(), Some("含 1 集重试 / 3 集重新解析"));
+    }
+
+    #[test]
+    fn batch_popup_geometry_and_columns() {
+        let full = Rect::from_min_size(Pos2::new(0.0, 48.0), Vec2::new(1280.0, 672.0));
+        let card = batch_card_rect(full);
+        assert_eq!(card.width(), 720.0);
+        assert_eq!(card.height(), 560.0);
+        assert!((card.center() - full.center()).length() < 0.01);
+        // 极小可用区：卡片被夹到最小尺寸且不超出边界约束
+        let small = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 300.0));
+        let c2 = batch_card_rect(small);
+        assert_eq!(c2.width(), 300.0);
+        assert_eq!(c2.height(), 300.0);
+        // 列数：默认 6 列；窄卡片依次 5 / 4 列
+        assert_eq!(batch_grid_cols(720.0), 6);
+        assert_eq!(batch_grid_cols(560.0), 5);
+        assert_eq!(batch_grid_cols(460.0), 4);
+        assert_eq!(batch_grid_cols(200.0), 2);
+    }
+
+    #[test]
+    fn focus_tab_cycle_among_modal_buttons() {
+        let mut f = Focus::new();
+        f.begin("batch");
+        let r = |i: usize| Rect::from_min_size(Pos2::new(i as f32 * 60.0, 100.0), Vec2::new(50.0, 28.0));
+        f.push(r(0), Act::BatchDlClose);
+        f.push(r(1), Act::BatchDlClick { idx: 0, shift: false });
+        f.push(r(2), Act::BatchDlClick { idx: 1, shift: false });
+        f.push(r(3), Act::BatchDlSelectAll);
+        f.push(r(4), Act::BatchDlStart);
+        let pred = |a: &Act| {
+            matches!(
+                a,
+                Act::BatchDlClose
+                    | Act::BatchDlSelectAll
+                    | Act::BatchDlSelectUndownloaded
+                    | Act::BatchDlClear
+                    | Act::BatchDlStart
+            )
+        };
+        // 从第一个（关闭）前进：跳过中间网格格，落到「全选」，再前进到「开始下载」，再回绕到「关闭」
+        f.cur = 0;
+        assert!(f.cycle(1, pred));
+        assert_eq!(f.cur, 3);
+        assert!(f.cycle(1, pred));
+        assert_eq!(f.cur, 4);
+        assert!(f.cycle(1, pred));
+        assert_eq!(f.cur, 0);
+        // 反向：从关闭回绕到开始下载，再到全选
+        assert!(f.cycle(-1, pred));
+        assert_eq!(f.cur, 4);
+        assert!(f.cycle(-1, pred));
+        assert_eq!(f.cur, 3);
+        // 从网格格前进：落到后面的「全选」
+        f.cur = 1;
+        assert!(f.cycle(1, pred));
+        assert_eq!(f.cur, 3);
+    }
+
+    #[test]
+    fn focus_move_dir_where_stays_in_modal() {
+        let mut f = Focus::new();
+        f.begin("popup");
+        let r = |x: f32, y: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(50.0, 28.0));
+        // 背景顶栏项（正上方）与底层详情按钮（正下方）都不属于弹窗
+        f.push(r(100.0, 20.0), Act::PlayDetail);
+        f.push(r(100.0, 160.0), Act::Favorite);
+        // 弹窗项：网格两格 + 工具按钮
+        f.push(r(100.0, 100.0), Act::BatchDlClick { idx: 0, shift: false });
+        f.push(r(160.0, 100.0), Act::BatchDlSelectAll);
+        let is_modal = |a: &Act| {
+            matches!(
+                a,
+                Act::BatchDlClose
+                    | Act::BatchDlClick { .. }
+                    | Act::BatchDlSelectAll
+                    | Act::BatchDlSelectUndownloaded
+                    | Act::BatchDlClear
+                    | Act::BatchDlStart
+            )
+        };
+        f.cur = 2;
+        // 弹窗内移动：上 / 下都没有弹窗项可去，不穿透到背景顶栏或底层按钮
+        assert!(!f.move_dir_where(Dir::Up, &is_modal));
+        assert!(!f.move_dir_where(Dir::Down, &is_modal));
+        assert_eq!(f.cur, 2);
+        // 弹窗内移动：右到工具按钮
+        assert!(f.move_dir_where(Dir::Right, &is_modal));
+        assert_eq!(f.cur, 3);
+        // 对照：不过滤时同一位置按「上」会穿到背景顶栏项
+        f.cur = 2;
+        assert!(f.move_dir(Dir::Up));
+        assert_eq!(f.cur, 0);
     }
 }
