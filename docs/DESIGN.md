@@ -558,3 +558,4 @@
 - **子进程设了 `current_dir` 就不要传相对路径**：相对路径会按子进程的新工作目录解析而不是调用方的当前目录——HLS 合并时 ffmpeg 的工作目录已切到 `downloads/.dl_tmp/<id>/`，调用方若传相对数据目录算出的 `downloads/.dl_tmp/<id>/out.part` 会被解析成 `…/.dl_tmp/<id>/downloads/.dl_tmp/<id>/out.part` 而报 `No such file or directory`（下载目录 / 状态文件建管理器时统一 `abs_path` 转绝对，ffmpeg 输入输出只传任务目录内的相对文件名 `index.m3u8` / `out.part`）；凡 `Command::current_dir` 或子进程有独立 cwd 的地方同理，优先传绝对路径或子进程 cwd 内的相对文件名。
 - **本地播放列表不要重复 `#EXTM3U`**：`parse_hls_media` 会把 `#EXTM3U` 放进 `header_tags`，重写本地 `index.m3u8` 时必须跳过它，否则列表出现两个 `#EXTM3U`，ffmpeg 报 `Invalid data found when processing input`。
 - **高频重绘要限时**：淡入淡出等过渡只在过渡期间请求 16ms 重绘，静止后立即降频（80 / 400ms），否则整页 egui 每帧重绘会拖慢低配机。
+- **可点击行内部的小控件命中用 `contains_pointer()` 不用 `hovered()`**：egui 0.29 在点按当帧的 `hovered` 集合只保留被点击的那个控件（`interaction.rs`：`clicked.is_some()` → `hovered = {clicked}`），整行外层是点击控件时，行内「i」图标等子区域的 `hovered()` 会在点它的那一帧变成 `false`——若点选逻辑写「非悬停子区域才触发」，点「i」就会误当成点整行（如误切频道）。`contains_pointer()` 只看指针是否在该矩形内（且未被其它控件盖住），点按当帧仍为真。
