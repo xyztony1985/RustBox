@@ -1545,7 +1545,7 @@ impl App {
             }
             let Some(data) = st.data.clone() else { return };
             let batch_progress = self.batch_active_for_current();
-            // 批量勾选模式（v0.3.64）：剧集区直接变为复选框；kinds / sel_count 供剧集格与按钮使用
+            // 批量勾选模式（v0.3.64；v0.3.65 轻量版）：剧集仍是同一套 94×38 芯片，只把点击改为选中；kinds / sel_count 供可选判断与按钮使用
             let batch_on = st.batch_mode.is_some();
             let batch_sel: std::collections::BTreeSet<usize> = st
                 .batch_mode
@@ -1581,8 +1581,9 @@ impl App {
                     let mut line_label: Option<Rect> = None;
                     let mut ep_label: Option<Rect> = None;
                     let mut ep_badges: Vec<(Rect, Color32)> = Vec::new();
-                    // 批量勾选模式：剧集复选框格（矩形 / 集下标 / 状态 / 是否已勾选）+ 标题行「全选 / 清空」与计数
-                    let mut batch_cells: Vec<(Rect, usize, BatchEpKind, bool)> = Vec::new();
+                    // 剧集芯片（常态与勾选模式同一套 94×38 流式芯片，布局完全一致；v0.3.65）：
+                    // (矩形 / 集下标 / 文案 / 状态 / 勾选模式是否选中)
+                    let mut ep_chips: Vec<(Rect, usize, String, BatchEpKind, bool)> = Vec::new();
                     let mut batch_tools: Vec<(Rect, Act, &'static str)> = Vec::new();
                     let mut batch_count: Option<(Pos2, String)> = None;
 
@@ -1657,33 +1658,28 @@ impl App {
                     }
                     {
                         let mut f = Flow::new(rx0, y, rx0 + rw, 8.0);
-                        if batch_on {
-                            for (i, _e) in eps.iter().enumerate().take(600) {
-                                let r = f.place(118.0, 42.0);
-                                let kind = kinds.get(i).copied().unwrap_or(BatchEpKind::Free);
-                                batch_cells.push((r, i, kind, batch_sel.contains(&i)));
-                            }
-                        } else {
-                            for (i, e) in eps.iter().enumerate().take(600) {
-                                let label = format!("{}{}", if i == st.ep_idx { "▶ " } else { "" }, e.name);
-                                let r = f.place(94.0, 38.0);
-                                chips.push((r, Act::DetailEp(i), label, i == st.ep_idx));
-                                // 下载状态角标（v0.3.63）：绿=已完成 / 黄=下载中·合并中·排队 / 红=失败或解析失败
-                                let badge = match self.dl.hint(&e.url, i, "") {
-                                    Some(h) => match h.state {
-                                        crate::download::DlState::Done => Some(pal.ok),
-                                        crate::download::DlState::Failed => Some(pal.bad),
-                                        crate::download::DlState::Running
-                                        | crate::download::DlState::Merging
-                                        | crate::download::DlState::Queued => Some(pal.warn),
-                                        crate::download::DlState::Paused => Some(pal.dim),
-                                    },
-                                    None if st.batch_failed.contains(&(st.src_idx, i)) => Some(pal.bad),
-                                    None => None,
-                                };
-                                if let Some(c) = badge {
-                                    ep_badges.push((r, c));
-                                }
+                        // 剧集芯片：常态与勾选模式同尺寸同排布（v0.3.65），进入勾选模式不改变每行个数 / 行数 / 芯片大小
+                        for (i, e) in eps.iter().enumerate().take(600) {
+                            let label = format!("{}{}", if i == st.ep_idx { "▶ " } else { "" }, e.name);
+                            let r = f.place(94.0, 38.0);
+                            let kind = kinds.get(i).copied().unwrap_or(BatchEpKind::Free);
+                            let sel = batch_on && batch_sel.contains(&i);
+                            ep_chips.push((r, i, label, kind, sel));
+                            // 下载状态角标（v0.3.63）：绿=已完成 / 黄=下载中·合并中·排队 / 红=失败或解析失败 / 灰=已暂停
+                            let badge = match self.dl.hint(&e.url, i, "") {
+                                Some(h) => match h.state {
+                                    crate::download::DlState::Done => Some(pal.ok),
+                                    crate::download::DlState::Failed => Some(pal.bad),
+                                    crate::download::DlState::Running
+                                    | crate::download::DlState::Merging
+                                    | crate::download::DlState::Queued => Some(pal.warn),
+                                    crate::download::DlState::Paused => Some(pal.dim),
+                                },
+                                None if st.batch_failed.contains(&(st.src_idx, i)) => Some(pal.bad),
+                                None => None,
+                            };
+                            if let Some(c) = badge {
+                                ep_badges.push((r, c));
                             }
                         }
                         y = f.bottom() + 16.0;
@@ -1765,7 +1761,7 @@ impl App {
                         draw_label(r, "剧集");
                     }
 
-                    // 线路 / 剧集 chips（批量勾选模式下 chips 里只有线路芯片，剧集由下方复选框格绘制）
+                    // 线路芯片
                     for (i, (r, act, label, active)) in chips.iter().enumerate() {
                         let resp = theme::hit(ui, *r, ("chip", i));
                         let f = self.focus.push(*r, act.clone());
@@ -1775,133 +1771,64 @@ impl App {
                             self.pending = Some(act.clone());
                         }
                     }
-                    // 剧集下载状态角标（常态芯片）
+                    // 剧集芯片（v0.3.65：常态与勾选模式布局完全一致）
+                    // 常态：点击 = 播放（Act::DetailEp）；勾选模式：点击 = 切换选中（Act::BatchDlClick）。
+                    // 芯片内不写进度 / 排队 / 已完成等文字，状态只在右上角用不同颜色的圆点表示（见下方角标）。
+                    for (r, i, label, kind, sel) in ep_chips.iter() {
+                        let (r, i, sel) = (*r, *i, *sel);
+                        let active = i == st.ep_idx;
+                        if batch_on && !kind.selectable() {
+                            // 已完成 / 下载中 / 合并中 / 排队中 / 已暂停：外观同常态、不进焦点链、点击无反应
+                            let _ = ui.interact(r, ui.id().with(("ep_chip_off", i)), Sense::hover());
+                            theme::draw_chip(&p, r, false, false, label, active, 14.0);
+                            continue;
+                        }
+                        let resp = theme::hit(ui, r, ("ep_chip", i));
+                        let focused = if batch_on {
+                            self.focus.push(r, Act::BatchDlClick { idx: i, shift: false })
+                        } else {
+                            self.focus.push(r, Act::DetailEp(i))
+                        };
+                        let hov = resp.hovered();
+                        if sel {
+                            // 选中：强调底色 + 1px 强调描边 + 左上角圆形勾徽标（文字仍居中，芯片尺寸不变）
+                            let fill = if hov || focused {
+                                theme::mix(pal.accent_deep, pal.accent, 0.16)
+                            } else {
+                                pal.accent_deep
+                            };
+                            p.rect_filled(r, Rounding::same(theme::R_CHIP), fill);
+                            p.rect_stroke(r, Rounding::same(theme::R_CHIP), Stroke::new(1.0, pal.accent));
+                            if focused {
+                                theme::focus_ring(&p, r, theme::R_CHIP, pal.accent);
+                            }
+                            p.text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                theme::truncate(label, r.width() - 16.0, 14.0),
+                                egui::FontId::proportional(14.0),
+                                pal.accent_soft,
+                            );
+                            let bc = Pos2::new(r.left() + 8.5, r.top() + 8.5);
+                            p.circle_filled(bc, 6.0, pal.accent);
+                            theme::icon_check(&p, bc, 9.0, pal.accent_text);
+                        } else {
+                            theme::draw_chip(&p, r, focused, hov, label, active, 14.0);
+                        }
+                        theme::ensure_visible(ui, r, focused, self.focus.moved);
+                        if resp.clicked() {
+                            self.pending = Some(if batch_on {
+                                let shift = ui.input(|inp| inp.modifiers.shift);
+                                Act::BatchDlClick { idx: i, shift }
+                            } else {
+                                Act::DetailEp(i)
+                            });
+                        }
+                    }
+                    // 剧集下载状态角标（常态与勾选模式共用；右上角圆点：
+                    // 绿=已完成 / 黄=下载中·合并中·排队 / 红=失败或上次解析失败 / 灰=已暂停）
                     for (r, c) in &ep_badges {
                         p.circle_filled(Pos2::new(r.right() - 7.0, r.top() + 7.0), 3.0, *c);
-                    }
-                    // 批量勾选模式：剧集复选框格
-                    for (r, i, kind, sel) in batch_cells.iter().copied() {
-                        let name = eps.get(i).map(|e| e.name.as_str()).unwrap_or("");
-                        let rad = Rounding::same(10.0);
-                        if kind.selectable() {
-                            let resp = theme::hit(ui, r, ("bcell", i));
-                            let focused = self.focus.push(r, Act::BatchDlClick { idx: i, shift: false });
-                            let hov = resp.hovered();
-                            let fill = if sel {
-                                if hov || focused {
-                                    theme::mix(pal.accent_deep, pal.accent, 0.16)
-                                } else {
-                                    pal.accent_deep
-                                }
-                            } else if hov || focused {
-                                pal.card_hi
-                            } else {
-                                pal.card
-                            };
-                            p.rect_filled(r, rad, fill);
-                            if !sel {
-                                let border = if hov || focused {
-                                    theme::mix(pal.line, pal.accent, 0.55)
-                                } else {
-                                    pal.line
-                                };
-                                p.rect_stroke(r, rad, Stroke::new(1.0, border));
-                            }
-                            if focused {
-                                theme::focus_ring(&p, r, 10.0, pal.accent);
-                            }
-                            // 复选框
-                            let cb = Rect::from_center_size(
-                                Pos2::new(r.left() + 18.0, r.center().y),
-                                Vec2::new(16.0, 16.0),
-                            );
-                            if sel {
-                                p.rect_filled(cb, Rounding::same(4.0), pal.accent);
-                                theme::icon_check(&p, cb.center(), 11.0, pal.accent_text);
-                            } else {
-                                let edge = if hov || focused { pal.accent } else { pal.dim };
-                                p.rect_stroke(cb, Rounding::same(4.0), Stroke::new(1.4, edge));
-                            }
-                            let nx = cb.right() + 7.0;
-                            let max_w = (r.right() - 8.0 - nx).max(10.0);
-                            let name_col = if sel { pal.accent_soft } else { pal.text };
-                            let sub = match kind {
-                                BatchEpKind::Retry => Some(("失败·可重试", pal.bad)),
-                                BatchEpKind::ParseFailed => Some(("上次解析失败", pal.bad)),
-                                _ => None,
-                            };
-                            if let Some((s, sc)) = sub {
-                                p.text(
-                                    Pos2::new(nx, r.top() + 4.0),
-                                    Align2::LEFT_TOP,
-                                    theme::truncate(name, max_w, 13.0),
-                                    egui::FontId::proportional(13.0),
-                                    name_col,
-                                );
-                                p.text(
-                                    Pos2::new(nx, r.bottom() - 4.0),
-                                    Align2::LEFT_BOTTOM,
-                                    theme::truncate(s, max_w, 10.0),
-                                    egui::FontId::proportional(10.0),
-                                    sc,
-                                );
-                            } else {
-                                p.text(
-                                    Pos2::new(nx, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    theme::truncate(name, max_w, 13.0),
-                                    egui::FontId::proportional(13.0),
-                                    name_col,
-                                );
-                            }
-                            theme::ensure_visible(ui, r, focused, self.focus.moved);
-                            if resp.clicked() {
-                                let shift = ui.input(|inp| inp.modifiers.shift);
-                                self.pending = Some(Act::BatchDlClick { idx: i, shift });
-                            }
-                        } else {
-                            // 不可选（已完成 / 下载中 / 合并中 / 排队中 / 已暂停）：置灰 + 左侧状态竖条 + 状态副标签
-                            let (sub, sub_col, bar_col): (String, Color32, Color32) = match kind {
-                                BatchEpKind::Done => ("已完成".to_string(), pal.ok, pal.ok),
-                                BatchEpKind::Busy(state, pct) => match state {
-                                    crate::download::DlState::Running
-                                    | crate::download::DlState::Merging => {
-                                        let s = match pct {
-                                            Some(x) => format!("下载中 {}%", x),
-                                            None => "下载中".to_string(),
-                                        };
-                                        (s, pal.warn, pal.warn)
-                                    }
-                                    crate::download::DlState::Queued => ("排队中".to_string(), pal.dim, pal.dim),
-                                    crate::download::DlState::Paused => ("已暂停".to_string(), pal.dim, pal.dim),
-                                    _ => (String::new(), pal.dim, pal.dim),
-                                },
-                                _ => (String::new(), pal.dim, pal.dim),
-                            };
-                            p.rect_filled(r, rad, theme::mix(pal.panel, pal.card, 0.55));
-                            p.rect_stroke(r, rad, Stroke::new(1.0, pal.line));
-                            let bar = Rect::from_center_size(
-                                Pos2::new(r.left() + 12.0, r.center().y),
-                                Vec2::new(4.0, 20.0),
-                            );
-                            p.rect_filled(bar, Rounding::same(2.0), bar_col);
-                            let nx = bar.right() + 9.0;
-                            let max_w = (r.right() - 8.0 - nx).max(10.0);
-                            p.text(
-                                Pos2::new(nx, r.top() + 4.0),
-                                Align2::LEFT_TOP,
-                                theme::truncate(name, max_w, 12.5),
-                                egui::FontId::proportional(12.5),
-                                pal.dim,
-                            );
-                            p.text(
-                                Pos2::new(nx, r.bottom() - 4.0),
-                                Align2::LEFT_BOTTOM,
-                                theme::truncate(&sub, max_w, 10.0),
-                                egui::FontId::proportional(10.0),
-                                sub_col,
-                            );
-                        }
                     }
                     // 批量勾选模式：剧集标题行右侧「已选 N / M 集」+「全选」「清空」
                     if let Some((pos, txt)) = &batch_count {
